@@ -9,6 +9,8 @@ at `/run/recab/other`) and is where changes are made. Which is which follows
 only from which root booted. `recab copy` makes the other root a copy of the
 booted root. The boot default is the root that last finished starting.
 Add nothing on top of that contract.
+A new command, flag, file, or program recab runs changes REQUIREMENTS.md in
+the same commit.
 
 Keep this tool:
 

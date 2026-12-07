@@ -19,16 +19,17 @@
 //! default. A failure leaves the other root without a boot entry; the next
 //! `recab update` or `recab copy` overwrites it.
 //!
-//! The programs run are found on `PATH`; `RECAB_RECUPDATE_BIN` and
-//! `RECAB_RECIPE_BIN` name others (stand-ins). `RECUPDATE_CACHE_DIR`, which
-//! recupdate reads, is read here too so both look in the same folder.
+//! `recupdate` and `recipe` are found on `PATH` before any program starts,
+//! run by the paths found, and get recab's environment unchanged. No variable
+//! names a program for recab. `RECUPDATE_CACHE_DIR` names data, not a
+//! program: recupdate reads it too, so both look in the same release folder.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -106,11 +107,45 @@ If it finishes starting it becomes the boot default; if it does not, the machine
     }
 }
 
-/// A program to run: the override variable's value, else `name` on `PATH`.
-fn program(variable: &str, name: &str) -> OsString {
-    std::env::var_os(variable)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| name.into())
+/// The first regular file with an execute bit called `name` on `PATH`, the
+/// same lookup as recupdate's `util::which`, over the absolute entries only;
+/// on a miss, the `PATH` read.
+/// The one place recab reads `PATH`.
+fn find_on_path(name: &str) -> std::result::Result<PathBuf, String> {
+    let searched = std::env::var_os("PATH")
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    searched
+        .split(':')
+        .filter(|dir| dir.starts_with('/'))
+        .map(|dir| Path::new(dir).join(name))
+        .find(|path| {
+            fs::metadata(path)
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        })
+        .ok_or(searched)
+}
+
+/// `name` on `PATH`, or a refusal before anything was started or written.
+fn resolve(name: &str) -> Result<PathBuf> {
+    find_on_path(name).map_err(|searched| {
+        let searched = if searched.split(':').any(|dir| dir.starts_with('/')) {
+            format!("searched: {searched}")
+        } else {
+            "PATH is empty".to_string()
+        };
+        refuse(format!(
+            "recab update needs '{name}' on PATH ({searched}). It is part of the base system; \
+nothing was changed. Run it from a root shell whose PATH includes /usr/bin."
+        ))
+    })
+}
+
+/// The programs `update` runs, found before any of them starts.
+struct Programs {
+    recupdate: PathBuf,
+    recipe: PathBuf,
 }
 
 /// Run `command` with its stdout read line by line. A JSON `progress` line
@@ -180,8 +215,8 @@ struct Fetched {
 }
 
 /// Step 1: `recupdate fetch --json`; its `done` line names the release.
-fn fetch(report: Reporter) -> Result<Fetched> {
-    let mut command = Command::new(program("RECAB_RECUPDATE_BIN", "recupdate"));
+fn fetch(report: Reporter, recupdate: &Path) -> Result<Fetched> {
+    let mut command = Command::new(recupdate);
     command.args(["fetch", "--json"]);
     let mut done = None;
     run(report, command, |value| {
@@ -361,8 +396,20 @@ pub fn update(report: Reporter) -> Result<Updated> {
         ));
     }
 
-    report.step(1, "Downloading and checking the release");
-    let fetched = fetch(report).map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
+    let programs = Programs {
+        recupdate: resolve("recupdate")?,
+        recipe: resolve("recipe")?,
+    };
+
+    report.step(
+        1,
+        &format!(
+            "Downloading and checking the release ({})",
+            programs.recupdate.display()
+        ),
+    );
+    let fetched = fetch(report, &programs.recupdate)
+        .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
     let boot = unpack_boot(&fetched).map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
 
     report.step(2, "Making the other root a copy of the booted root");
@@ -372,8 +419,14 @@ pub fn update(report: Reporter) -> Result<Updated> {
         .remove_entry(to)
         .map_err(|err| other_left(to, err))?;
 
-    report.step(3, "Applying the release to the other root");
-    let mut command = Command::new(program("RECAB_RECIPE_BIN", "recipe"));
+    report.step(
+        3,
+        &format!(
+            "Applying the release to the other root ({})",
+            programs.recipe.display()
+        ),
+    );
+    let mut command = Command::new(&programs.recipe);
     command
         .args(["--system", "apply-release"])
         .arg(&fetched.folder);
