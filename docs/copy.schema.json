@@ -72,9 +72,27 @@
     "from": {
       "$ref": "#/$defs/Slot"
     },
+    "notes": {
+      "description": "Facts about the run: the previous system, the runtime policy.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "overwrote_previous": {
+      "description": "The other root held the previous system, which is gone now.",
+      "type": "boolean"
+    },
     "recreated": {
       "description": "The other root's filesystem was created anew first.",
       "type": "boolean"
+    },
+    "recreated_because": {
+      "description": "Why it was created anew.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "report": {
       "$ref": "#/$defs/SyncReport"
@@ -87,6 +105,8 @@
     "from",
     "to",
     "recreated",
+    "overwrote_previous",
+    "notes",
     "report"
   ],
   "title": "Copied",

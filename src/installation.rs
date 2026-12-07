@@ -52,7 +52,9 @@ impl Installation {
     pub fn require(target: &Target) -> Result<Self> {
         Self::read(target)?.ok_or_else(|| {
             refuse(format!(
-                "'{}' is missing: this is not an A/B installation",
+                "'{}' is missing: this is not an A/B installation. recab is in every system's base, \
+                 but its commands work only on A/B installations; on a mutable installation, update \
+                 with 'recupdate apply'",
                 target.state_dir.join(RECORD).display()
             ))
         })

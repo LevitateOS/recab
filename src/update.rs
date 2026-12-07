@@ -1,6 +1,13 @@
 //! `recab update`: install a release into the other root and start it at the
 //! next boot, once (docs/release-engineering.md §6a and §10).
 //!
+//! Before step 1, `recupdate check --json` names the newest release. When it
+//! is not newer than the booted root's, nothing is touched (`--reinstall`
+//! goes on). When the other root already holds it, unchanged since recab
+//! wrote it, with both entries, only step 5 runs. Otherwise the other root
+//! must not have been changed by hand (`--discard-changes` overrides), and
+//! this computer's settings are saved as `before-<serial>` before step 2.
+//!
 //! 1. `recupdate fetch --json` downloads and verifies the release into
 //!    `/var/cache/recupdate/<serial>/`; recab checks `boot.tar.zst` against
 //!    its `release.json` and unpacks the kernel and initramfs.
@@ -8,7 +15,9 @@
 //!    is then removed again, so the other root cannot be started until step 4
 //!    has written it.
 //! 3. `recipe --system apply-release <folder>` writes the release into the
-//!    other root (Recipe finds it through `recab status --json`).
+//!    other root (Recipe finds it through `recab status --json`; it gets the
+//!    recab lock as descriptor 9). Then recab lists the settings that hide
+//!    what the release ships and applies the runtime policy to that root.
 //! 4. The other root's kernel, initramfs and entry are written; the booted
 //!    root's entry and files are not touched.
 //! 5. `boot-other`: the next start uses the other root once. The existing
@@ -36,7 +45,10 @@ use std::process::{Command, Stdio};
 use crate::ab::{copy_locked, pick_other, Running};
 use crate::entry::{INITRD_FILE, KERNEL_FILE};
 use crate::error::{classified, or_class, refuse, ErrorClass};
-use crate::target::require_root;
+use crate::other::OTHER_MOUNT;
+use crate::other_record::Holds;
+use crate::settings::HiddenSetting;
+use crate::target::{require_root, LOCK_FD_ENV};
 use crate::Slot;
 
 /// The number of steps `update` reports.
@@ -46,9 +58,25 @@ const RECUPDATE_CACHE: &str = "/var/cache/recupdate";
 /// Where the kernel and initramfs of `boot.tar.zst` are unpacked.
 const BOOT_FILES_DIR: &str = "/run/recab/boot-files";
 
-/// What `recab update` installed.
+/// The flags of `recab update`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpdateOptions {
+    /// Apply the newest release also when the booted root has it already.
+    pub reinstall: bool,
+    /// Overwrite the other root although it was changed by hand.
+    pub discard_changes: bool,
+}
+
+/// What `recab update` installed, or that there was nothing newer.
 #[derive(Debug, Clone, Serialize)]
 pub struct Updated {
+    /// Nothing newer: nothing was touched; `version` and `serial` are the
+    /// booted root's.
+    pub up_to_date: bool,
+    /// The OS's name, for the text.
+    pub os_name: String,
+    /// The other root held the previous system (an up-to-date run left it).
+    pub other_is_previous: bool,
     pub version: String,
     pub serial: u64,
     /// The root that holds the release and starts at the next boot, once.
@@ -76,6 +104,32 @@ impl Reporter {
         }
     }
 
+    /// A fact about the run.
+    fn note(self, text: &str) {
+        if self.json {
+            println!("{}", serde_json::json!({"event": "note", "text": text}));
+        } else {
+            println!("{text}");
+        }
+    }
+
+    /// The settings that hide what release `version` ships.
+    fn hidden_settings(self, version: &str, entries: &[HiddenSetting]) {
+        if self.json {
+            println!(
+                "{}",
+                serde_json::json!({"event": "hidden_settings", "version": version, "entries": entries})
+            );
+        } else if !entries.is_empty() {
+            let paths = entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>();
+            println!(
+                "{} of your settings hide files release {version} ships: {}. Your versions stay in use; 'recab settings reset <path>' brings back the shipped file at the next boot.",
+                entries.len(),
+                paths.join(", ")
+            );
+        }
+    }
+
     /// The last line of a finished update.
     pub fn done(self, updated: &Updated) {
         if self.json {
@@ -83,10 +137,19 @@ impl Reporter {
                 "{}",
                 serde_json::json!({
                     "event": "done",
-                    "restart_needed": true,
+                    "restart_needed": !updated.up_to_date,
+                    "up_to_date": updated.up_to_date,
                     "version": updated.version,
                     "serial": updated.serial,
                 })
+            );
+        } else if updated.up_to_date {
+            println!(
+                "{} {} is up to date. Root {}{} was not touched. 'recab update --reinstall' applies the release again.",
+                updated.os_name,
+                updated.version,
+                updated.root,
+                if updated.other_is_previous { " (the previous system)" } else { "" }
             );
         } else {
             println!(
@@ -214,10 +277,65 @@ struct Fetched {
     folder: PathBuf,
 }
 
+/// A release as `recupdate check` names it.
+struct Release {
+    version: String,
+    serial: u64,
+}
+
+/// What `recupdate check --json` says.
+struct Checked {
+    /// The booted root's release.
+    installed: Release,
+    /// The channel's release when it is newer.
+    available: Option<Release>,
+}
+
+/// Before step 1: `recupdate check --json`, which downloads nothing but the
+/// signed channel record.
+fn check(recupdate: &Path) -> Result<Checked> {
+    let mut command = Command::new(recupdate);
+    command
+        .args(["check", "--json"])
+        .env_remove(LOCK_FD_ENV)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit());
+    let shown = format!("{command:?}");
+    let output = command
+        .output()
+        .with_context(|| format!("cannot run {shown}"))?;
+    if !output.status.success() {
+        return Err(refuse(format!(
+            "{shown} failed ({}); nothing was changed. Check the network and the update channel, then run recab update again",
+            target_root::status_text(output.status)
+        )));
+    }
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("{shown} did not print one JSON object"))?;
+    let release = |value: &serde_json::Value, what: &str| -> Result<Release> {
+        Ok(Release {
+            version: value["version"]
+                .as_str()
+                .ok_or_else(|| refuse(format!("{shown}: '{what}' has no version")))?
+                .to_string(),
+            serial: value["serial"]
+                .as_u64()
+                .ok_or_else(|| refuse(format!("{shown}: '{what}' has no serial")))?,
+        })
+    };
+    Ok(Checked {
+        installed: release(&report["installed"], "installed")?,
+        available: match &report["available"] {
+            serde_json::Value::Null => None,
+            value => Some(release(value, "available")?),
+        },
+    })
+}
+
 /// Step 1: `recupdate fetch --json`; its `done` line names the release.
 fn fetch(report: Reporter, recupdate: &Path) -> Result<Fetched> {
     let mut command = Command::new(recupdate);
-    command.args(["fetch", "--json"]);
+    command.args(["fetch", "--json"]).env_remove(LOCK_FD_ENV);
     let mut done = None;
     run(report, command, |value| {
         if value["event"] == "done" {
@@ -376,7 +494,8 @@ fn other_left(to: Slot, err: anyhow::Error) -> anyhow::Error {
     classified(
         ErrorClass::PartialUpdate,
         format!(
-            "{err:#}; nothing on the booted root, its boot entry or the boot default changed. \
+            "{err:#}; the booted root, its boot entry and the boot default did not change; \
+system accounts the release needs may already be added to this computer's settings. \
 Root {to} is half-written and has no boot entry, so it cannot be started; \
 'recab update' again, or 'recab copy', overwrites it"
         ),
@@ -384,10 +503,10 @@ Root {to} is half-written and has no boot entry, so it cannot be started; \
 }
 
 /// `recab update`: see the module documentation.
-pub fn update(report: Reporter) -> Result<Updated> {
+pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     require_root("update")?;
     let running = Running::read()?;
-    let _lock = running.target.lock()?;
+    let lock = running.target.lock()?;
     let (from, to) = (running.booted, running.other());
     if !running.esp.firmware_writable() {
         return Err(classified(
@@ -400,6 +519,68 @@ pub fn update(report: Reporter) -> Result<Updated> {
         recupdate: resolve("recupdate")?,
         recipe: resolve("recipe")?,
     };
+    let os_name = running.target.os_name()?;
+    let record = crate::other_record::read(&running)?;
+    let other_is_previous = record
+        .as_ref()
+        .is_some_and(|r| r.holds == Some(Holds::Previous));
+    let updated = |version: String, serial: u64, up_to_date: bool| Updated {
+        up_to_date,
+        os_name: os_name.clone(),
+        other_is_previous,
+        version,
+        serial,
+        root: to,
+        previous: from,
+    };
+
+    // Rule 1: nothing newer.
+    let checked =
+        check(&programs.recupdate).map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
+    let wanted = match checked.available {
+        Some(release) => release,
+        None if !options.reinstall => {
+            return Ok(updated(
+                checked.installed.version,
+                checked.installed.serial,
+                true,
+            ));
+        }
+        None => checked.installed,
+    };
+
+    // Rule 2: the other root holds that release already, untouched.
+    if !options.reinstall {
+        if let Some(held) = record.as_ref().filter(|r| {
+            r.holds == Some(Holds::Update) && r.serial == Some(wanted.serial) && !r.changed_by_hand
+        }) {
+            let unchanged = match &held.fingerprint {
+                Some(recorded) => crate::other_record::current_fingerprint(&running)?
+                    .is_some_and(|now| &now == recorded),
+                None => false,
+            };
+            if unchanged && running.esp.bootable(to)? {
+                report.note(&format!(
+                    "Root {to} already holds release {} (serial {}) and was not changed since; it is picked for the next boot.",
+                    wanted.version, wanted.serial
+                ));
+                report.step(5, "Starting the other root at the next boot, once");
+                pick_other(&running).map_err(|err| {
+                    classified(
+                        ErrorClass::PartialUpdate,
+                        format!(
+                            "root {to} holds release {} and can be started, but it could not be picked for the next boot ({err:#}); run 'recab boot-other'",
+                            wanted.version
+                        ),
+                    )
+                })?;
+                return Ok(updated(wanted.version, wanted.serial, false));
+            }
+        }
+    }
+
+    // Rule 3: a root changed by hand is not overwritten.
+    let guarded = crate::other_record::guard(&running, options.discard_changes)?;
 
     report.step(
         1,
@@ -411,9 +592,19 @@ pub fn update(report: Reporter) -> Result<Updated> {
     let fetched = fetch(report, &programs.recupdate)
         .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
     let boot = unpack_boot(&fetched).map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
+    for note in crate::settings::save_upper(&running.target, fetched.serial)
+        .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?
+    {
+        report.note(&note);
+    }
 
     report.step(2, "Making the other root a copy of the booted root");
-    copy_locked(&running, report.json)?;
+    copy_locked(
+        &running,
+        &guarded.quiet_about_previous(),
+        false,
+        report.json,
+    )?;
     running
         .esp
         .remove_entry(to)
@@ -430,15 +621,48 @@ pub fn update(report: Reporter) -> Result<Updated> {
     command
         .args(["--system", "apply-release"])
         .arg(&fetched.folder);
+    lock.pass_to(&mut command);
     run(report, command, |_| {}).map_err(|err| other_left(to, err))?;
+    let point = Path::new(OTHER_MOUNT);
+    match crate::settings::hidden(&running.target, &point.join("etc")) {
+        Ok(entries) => report.hidden_settings(&fetched.version, &entries),
+        Err(err) => report.note(&format!(
+            "warning: the settings that hide what release {} ships could not be listed ({err:#}); 'recab compare' lists them after the restart",
+            fetched.version
+        )),
+    }
+    for note in crate::runtime::apply_to_other(point) {
+        report.note(&note);
+    }
 
     report.step(4, "Writing the other root's boot files");
     let to_uuid = running.record.uuid(to).to_string();
     running
         .esp
         .install_boot_files(from, to, &to_uuid, &boot.kernel(), &boot.initrd())
+        .and_then(|()| running.esp.require_bootable(to))
         .map_err(|err| other_left(to, err))?;
     drop(boot);
+    let before = crate::other_record::read(&running)?;
+    let fingerprint = crate::other_record::fingerprint(point)?;
+    let record = crate::other_record::record(
+        &running,
+        before.as_ref(),
+        Some(Holds::Update),
+        Some(fetched.serial),
+        Some(fingerprint),
+        false,
+    );
+    crate::other_record::write(&running, &record, Some(point)).map_err(|err| {
+        classified(
+            ErrorClass::PartialUpdate,
+            format!(
+                "root {to} holds release {} and its boot entries, but recording that failed ({err:#}); \
+                 it was not picked for the next boot. Run 'recab boot-other' to start it once",
+                fetched.version
+            ),
+        )
+    })?;
 
     report.step(5, "Starting the other root at the next boot, once");
     pick_other(&running).map_err(|err| {
@@ -450,10 +674,5 @@ pub fn update(report: Reporter) -> Result<Updated> {
             ),
         )
     })?;
-    Ok(Updated {
-        version: fetched.version,
-        serial: fetched.serial,
-        root: to,
-        previous: from,
-    })
+    Ok(updated(fetched.version, fetched.serial, false))
 }

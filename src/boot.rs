@@ -15,7 +15,8 @@ use std::path::Path;
 use crate::efivars::{EfiVars, Var};
 use crate::entry::{
     cmdline_root, cmdline_root_text, entry_file, entry_name, layout_name, loader_default,
-    loader_with_default, slot_of_entry, Entry, ENTRIES_DIR, INITRD_FILE, KERNEL_FILE, LOADER_CONF,
+    loader_with_default, shipped_entry_name, slot_of_entry, slot_title, Entry, ENTRIES_DIR,
+    INITRD_FILE, KERNEL_FILE, LOADER_CONF,
 };
 use crate::error::{classified, refuse, ErrorClass};
 use crate::target::{partuuid, Kind, Target};
@@ -49,6 +50,19 @@ impl Esp {
 
     fn entry_path(&self, slot: Option<Slot>) -> std::path::PathBuf {
         self.path(ENTRIES_DIR).join(entry_file(&self.prefix, slot))
+    }
+
+    /// `slot`'s shipped-settings entry file.
+    fn shipped_path(&self, slot: Slot) -> std::path::PathBuf {
+        self.path(ENTRIES_DIR)
+            .join(shipped_entry_name(&self.prefix, slot))
+    }
+
+    /// `slot`'s shipped-settings entry, if it exists.
+    pub fn shipped_entry(&self, slot: Slot) -> Result<Option<Entry>> {
+        Ok(target_root::read_optional(&self.shipped_path(slot))?
+            .as_deref()
+            .map(Entry::parse))
     }
 
     /// The entry id of `slot` (`<prefix>-a.conf`).
@@ -141,27 +155,102 @@ impl Esp {
         }
     }
 
-    /// Remove `slot`'s boot entry, so the root cannot be started until it is
-    /// written again.
+    /// Remove `slot`'s two boot entries, the normal one first, so the root
+    /// cannot be started until they are written again.
     pub fn remove_entry(&self, slot: Slot) -> Result<()> {
-        let path = self.entry_path(Some(slot));
-        match fs::remove_file(&path) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                return Err(
-                    anyhow::Error::from(err).context(format!("removing '{}'", path.display()))
-                );
+        for path in [self.entry_path(Some(slot)), self.shipped_path(slot)] {
+            match fs::remove_file(&path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(
+                        anyhow::Error::from(err).context(format!("removing '{}'", path.display()))
+                    );
+                }
+                _ => {}
             }
-            _ => {}
         }
-        if let Some(dir) = path.parent() {
-            target_root::sync_dir(dir)?;
-        }
+        target_root::sync_dir(&self.path(ENTRIES_DIR))?;
         Ok(())
     }
 
-    /// `slot`'s entry exists and every file it loads is on the ESP.
+    /// Both of `slot`'s entries exist and every file they load is on the
+    /// ESP: what a finished copy or update leaves.
     pub fn bootable(&self, slot: Slot) -> Result<bool> {
-        Ok(self.missing_boot_file(slot)?.is_none())
+        if self.missing_boot_file(slot)?.is_some() {
+            return Ok(false);
+        }
+        let Some(shipped) = self.shipped_entry(slot)? else {
+            return Ok(false);
+        };
+        let files = shipped.boot_files();
+        for file in &files {
+            if !target_root::exists(&self.path(file))? {
+                return Ok(false);
+            }
+        }
+        Ok(!files.is_empty())
+    }
+
+    /// The check recab runs on itself after it wrote `slot`'s entries.
+    pub fn require_bootable(&self, slot: Slot) -> Result<()> {
+        if self.bootable(slot)? {
+            return Ok(());
+        }
+        Err(classified(
+            ErrorClass::PartialUpdate,
+            format!(
+                "root {slot}'s two boot entries were written, but '{}' or '{}' is missing or loads a file the ESP lacks; run 'recab copy' again",
+                self.entry_path(Some(slot)).display(),
+                self.shipped_path(slot).display()
+            ),
+        ))
+    }
+
+    /// `recab started`: the booted root gets its shipped-settings entry when
+    /// it lacks one (a root written by an older recab), and its normal entry
+    /// when only the shipped one is left (it started, so it is whole). A
+    /// shipped-settings entry of the other root whose normal entry is gone is
+    /// removed: that root may be half-written. Returns what was done.
+    pub fn reconcile_entries(&self, booted: Slot) -> Result<Vec<String>> {
+        let os = self.target.os_name()?;
+        let mut done = Vec::new();
+        let normal = self.entry(Some(booted))?;
+        let shipped = self.shipped_entry(booted)?;
+        match (&normal, &shipped) {
+            (Some(normal), None) => {
+                let path = self.shipped_path(booted);
+                let entry = normal.as_kind(&slot_title(&os, booted, true), &self.prefix, true);
+                target_root::write_durable(&path, entry.render().as_bytes(), Some(0o644))
+                    .with_context(|| format!("writing '{}'", path.display()))?;
+                done.push(format!(
+                    "wrote root {booted}'s shipped-settings entry {}",
+                    path.display()
+                ));
+            }
+            (None, Some(shipped)) => {
+                let path = self.entry_path(Some(booted));
+                let entry = shipped.as_kind(&slot_title(&os, booted, false), &self.prefix, false);
+                target_root::write_durable(&path, entry.render().as_bytes(), Some(0o644))
+                    .with_context(|| format!("writing '{}'", path.display()))?;
+                done.push(format!(
+                    "wrote root {booted}'s missing entry {} from its shipped-settings entry",
+                    path.display()
+                ));
+            }
+            _ => {}
+        }
+        let other = booted.other();
+        if self.entry(Some(other))?.is_none() && self.shipped_entry(other)?.is_some() {
+            let path = self.shipped_path(other);
+            fs::remove_file(&path).with_context(|| format!("removing '{}'", path.display()))?;
+            done.push(format!(
+                "removed root {other}'s shipped-settings entry {}, whose normal entry is gone",
+                path.display()
+            ));
+        }
+        if !done.is_empty() {
+            target_root::sync_dir(&self.path(ENTRIES_DIR))?;
+        }
+        Ok(done)
     }
 
     /// Pick `slot` for the next boot only, or clear the pick (`None`).
@@ -196,8 +285,9 @@ impl Esp {
     }
 
     /// Write the kernel (and initramfs) into the layout's own directory on
-    /// the ESP, then its entry: `title`, root by `uuid`, `options`. An entry
-    /// names its files only once they are there.
+    /// the ESP, then its entry: root by `uuid`, `options`. An entry names its
+    /// files only once they are there. An A/B root gets two entries, its
+    /// shipped-settings entry first and its normal entry as the last step.
     pub fn write_slot(
         &self,
         slot: Option<Slot>,
@@ -217,18 +307,25 @@ impl Esp {
                 target_root::copy_durable(source, &dest)?;
             }
         }
+        let os = self.target.os_name()?;
         let title = match slot {
-            Some(slot) => format!("{} (root {slot})", self.target.os_name()?),
-            None => self.target.os_name()?,
+            Some(slot) => slot_title(&os, slot, false),
+            None => os.clone(),
         };
         let entry = Entry::new(
             &title,
             &dir_name,
             initrd.is_some(),
             uuid,
-            slot.is_some(),
+            slot.map(|_| self.prefix.as_str()),
             options,
         );
+        if let Some(slot) = slot {
+            let path = self.shipped_path(slot);
+            let shipped = entry.as_kind(&slot_title(&os, slot, true), &self.prefix, true);
+            target_root::write_durable(&path, shipped.render().as_bytes(), Some(0o644))
+                .with_context(|| format!("writing '{}'", path.display()))?;
+        }
         let path = self.entry_path(slot);
         target_root::write_durable(&path, entry.render().as_bytes(), Some(0o644))
             .with_context(|| format!("writing '{}'", path.display()))?;

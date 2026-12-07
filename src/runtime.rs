@@ -1,5 +1,10 @@
 //! What a read-only root needs to run: links and drop-ins that keep
-//! services from writing to it. Installed with recab's package and by `init`.
+//! services from writing to it. Written by `install-unit` and `init`, and
+//! applied to the other root as the last write of every `copy` and `update`.
+//! `/etc` is the computer's settings (REQ-8) and writable, so what services
+//! write there (system accounts, host keys, the clock's drift file) is no
+//! longer kept away from it; the files recab wrote for that earlier are on
+//! the retired list and removed when their text is recab's.
 //! The NetworkManager part (resolv.conf, the conf.d drop-in) applies only to a
 //! root that has NetworkManager, which the `network` group installs; the boot
 //! step runs after the software step, so a desktop install has it by then.
@@ -15,22 +20,42 @@ const NM_STATIC: &str = "[main]\nrc-manager=unmanaged\n";
 /// The `network` group's NetworkManager program, on both OSes (Fedora and
 /// Alpine ship it in usr/sbin; a merged-/usr root may list it in usr/bin).
 const NM_PROGRAMS: &[&str] = &["usr/sbin/NetworkManager", "usr/bin/NetworkManager"];
-const CLOCK: &str = "# recab immutable clock\nclock_adjfile=\"NO\"\n";
 const SKIP_UNITS: &[&str] = &[
     "systemd-remount-fs.service",
     "systemd-update-done.service",
-    "systemd-sysusers.service",
     "systemd-firstboot.service",
     "ldconfig.service",
     "systemd-hwdb-update.service",
-    "sshd-keygen@.service",
 ];
+/// Drop-ins recab wrote earlier, removed when their text is [`DROPIN`]:
+/// these units write machine state, which `/etc` now holds.
+const RETIRED_DROPINS: &[&str] = &["systemd-sysusers.service", "sshd-keygen@.service"];
+/// The block recab appended to OpenRC's `conf.d/hwclock` earlier, cut out
+/// again; the clock's drift file is a setting now.
+const RETIRED_CLOCK: &str = "# recab immutable clock\nclock_adjfile=\"NO\"\n";
+const RETIRED_CLOCK_MARK: &str = "# recab immutable clock";
+const HWCLOCK: &str = "etc/conf.d/hwclock";
+
+fn dropin(unit: &str) -> String {
+    format!("etc/systemd/system/{unit}.d/90-recab-immutable.conf")
+}
+
+enum Action {
+    /// Write this text.
+    Write(String),
+    /// Make a link to this target.
+    Link(&'static str),
+    /// Remove a retired file, and its folder when that is empty then.
+    Remove,
+}
 struct Change {
     path: String,
-    contents: Option<String>,
+    action: Action,
 }
 pub(crate) struct Policy {
     changes: Vec<Change>,
+    /// Retired files left because their text is not recab's, one line each.
+    pub notes: Vec<String>,
 }
 impl Policy {
     pub fn check(root: &Path, init: InitSystem) -> Result<Self> {
@@ -82,7 +107,7 @@ impl Policy {
                 }
                 _ => changes.push(Change {
                     path: p.into(),
-                    contents: None,
+                    action: Action::Link(target),
                 }),
             }
         }
@@ -108,21 +133,46 @@ impl Policy {
                     &[DROPIN],
                 )?;
             }
-        } else {
-            let p = "etc/conf.d/hwclock";
-            if let Some(text) = opened.optional_text(Path::new(p))? {
-                if !text.ends_with(CLOCK) {
-                    if text.contains("# recab immutable clock") {
-                        return Err(refuse("immutable hwclock policy was modified"));
+        }
+        let mut notes = Vec::new();
+        for unit in RETIRED_DROPINS {
+            let p = dropin(unit);
+            match opened.file_type(Path::new(&p)) {
+                Ok(Some(libc::S_IFREG)) => {
+                    if opened.optional_text(Path::new(&p))?.as_deref() == Some(DROPIN) {
+                        changes.push(Change {
+                            path: p,
+                            action: Action::Remove,
+                        });
+                    } else {
+                        notes.push(format!(
+                            "/{p} is not the text recab wrote, so it was left as it is; recab no longer skips {unit} on a locked root. Remove the file if you did not make it."
+                        ));
                     }
+                }
+                Ok(Some(_)) => notes.push(format!(
+                    "/{p} is not a regular file, so it was left as it is; recab no longer skips {unit} on a locked root."
+                )),
+                Ok(None) => {}
+                // A folder on the way is not a folder: nothing recab wrote.
+                Err(_) => {}
+            }
+        }
+        if let Some(text) = opened.optional_text(Path::new(HWCLOCK))? {
+            if text.contains(RETIRED_CLOCK_MARK) {
+                if text.contains(RETIRED_CLOCK) {
                     changes.push(Change {
-                        path: p.into(),
-                        contents: Some(format!("{}\n{CLOCK}", text.trim_end())),
+                        path: HWCLOCK.into(),
+                        action: Action::Write(text.replacen(RETIRED_CLOCK, "", 1)),
                     });
+                } else {
+                    notes.push(format!(
+                        "/{HWCLOCK} holds a changed '{RETIRED_CLOCK_MARK}' block, so it was left as it is; recab no longer turns the clock's drift file off. Remove the block if you did not make it."
+                    ));
                 }
             }
         }
-        Ok(Self { changes })
+        Ok(Self { changes, notes })
     }
     pub fn apply(self, root: &Path) -> Result<()> {
         let opened = Root::open(root)?;
@@ -137,13 +187,19 @@ impl Policy {
                 // Detach before changing configuration: no writes through aliases.
                 entry.remove_file()?;
             }
-            match change.contents {
-                Some(text) => entry.write(text.as_bytes(), 0o644)?,
-                None => entry.symlink(Path::new(if change.path == "etc/mtab" {
-                    "/proc/self/mounts"
-                } else {
-                    "/run/NetworkManager/resolv.conf"
-                }))?,
+            match change.action {
+                Action::Write(text) => entry.write(text.as_bytes(), 0o644)?,
+                Action::Link(target) => entry.symlink(Path::new(target))?,
+                Action::Remove => {
+                    if let Some(folder) = Path::new(&change.path).parent() {
+                        if opened.names(folder)?.is_empty() {
+                            let parent = opened.entry(folder, false)?;
+                            std::fs::remove_dir(parent.path()).with_context(|| {
+                                format!("removing the empty folder /{}", folder.display())
+                            })?;
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -201,7 +257,37 @@ fn add(
     }
     changes.push(Change {
         path: p.into(),
-        contents: Some(wanted.into()),
+        action: Action::Write(wanted.into()),
     });
     Ok(())
+}
+
+/// The init system of the root at `root`, from its os-release.
+fn init_of(root: &Path) -> Result<InitSystem> {
+    let opened = Root::open(root)?;
+    for file in ["etc/os-release", "usr/lib/os-release"] {
+        if let Some(text) = opened.optional_text(Path::new(file))? {
+            return Ok(distro_profile::os_release_fact(&text, "REC_INIT")?);
+        }
+    }
+    Err(refuse(format!("'{}' has no os-release", root.display())))
+}
+
+/// Apply the policy, retired list included, to the other root at `root`
+/// (`copy` and `update`). Never fails the run: what could not be done, and
+/// retired files left because their text is not recab's, come back as one
+/// line each.
+pub(crate) fn apply_to_other(root: &Path) -> Vec<String> {
+    let applied = (|| -> Result<Vec<String>> {
+        let policy = Policy::check(root, init_of(root)?)?;
+        let notes = policy.notes.clone();
+        policy.apply(root)?;
+        Ok(notes)
+    })();
+    applied.unwrap_or_else(|err| {
+        vec![format!(
+            "warning: the locked root's runtime policy could not be applied to {}: {err:#}. That root keeps the policy files it has; fix the file named and run 'recab copy' again.",
+            root.display()
+        )]
+    })
 }

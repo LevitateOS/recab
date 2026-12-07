@@ -1,9 +1,13 @@
 # recab
 
 recab manages the two root filesystems of an A/B installation, root A and
-root B. [REQUIREMENTS.md](REQUIREMENTS.md) is the contract.
+root B. [REQUIREMENTS.md](REQUIREMENTS.md) is the contract. It is in the base
+of every LevitateOS and AcornOS system; on a mutable installation its
+commands refuse and name `recupdate apply` instead.
 
-- The booted root is locked: read-only, its block device read-only.
+- The booted root is locked: read-only, its block device read-only. Its
+  `/etc` is this computer's settings, shared by both roots and kept across
+  every copy and update (`/var/lib/recab/etc/upper`).
 - The other root is unlocked: writable, mounted read-write at
   `/run/recab/other`. Changes are made there.
 - Boot the other root and the roles swap. Nothing else decides which is which.
@@ -16,22 +20,36 @@ root B. [REQUIREMENTS.md](REQUIREMENTS.md) is the contract.
 ```sh
 recab status          # which root is booted, the other one, what boots next
 recab copy            # make the other root a copy of the booted root
+recab copy --fresh    # the same, on a new filesystem
 recab boot-other      # start the other root at the next boot, once
 recab boot-other --cancel
 recab update          # install the newest release into the other root, start it once
+recab settings reset ssh/sshd_config      # at the next boot, back to what the root ships
+recab settings restore before-3           # at the next boot, the settings from before update 3
 ```
+
+Settings are changed in `/etc` as on any system; they apply to both roots.
+`recab status` says how they are this boot. Each root has a second boot entry,
+"(root A, shipped settings)", that starts it with the settings it ships: the
+way back when a setting stops both roots from working. `recab compare` lists
+the settings that hide what the root ships.
 
 To change the system: write into `/run/recab/other` (Recipe does this), then
 `recab boot-other` and reboot. If the other root finishes starting, it becomes
 the boot default and the root you came from is now the unlocked one. If it
 does not, the machine starts the previous root again. To start over from the
 running system, run `recab copy`: it overwrites the other root, and creates
-its filesystem anew when the old one cannot be mounted or read. While a copy
+its filesystem anew when the old one cannot be mounted or read or what it
+holds stops the copy. When the other root was changed by hand after recab or
+Recipe last wrote it, `recab copy` and `recab update` refuse and say so;
+`--discard-changes` overwrites it. While a copy
 runs, the other root has no boot entry; if the copy stops, `recab status`
 says the other root cannot be started and `recab copy` finishes it. Mount
 points inside a root are left alone. If the other root ends in the emergency
 state or does not finish starting within 30 minutes, `recab started` restarts
-the machine into the boot default.
+the machine into the boot default. A boot from a "shipped settings" entry is a
+recovery boot: there `recab started` only reports how startup ended and
+changes nothing (not the boot default, not the boot entries).
 
 `recab compare` shows how the two roots differ. `recab health` shows how
 startup ended.
@@ -41,11 +59,16 @@ startup ended.
 ```sh
 sudo recab update          # A/B only; mutable installs use 'recupdate apply'
 sudo recab update --json   # the JSON lines of docs/release-engineering.md §10
+sudo recab update --reinstall   # also when the booted root already runs the newest release
 ```
 
-`recab update` fetches the newest release, makes the other root a copy of the
-booted root, applies the release to it with Recipe, writes its boot files and
-picks it for the next boot, once. The booted root, its boot entry and the boot
+`recab update` asks `recupdate check` for the newest release and stops when
+the booted root already runs it. When the other root already holds it from an
+update and was not changed since, it only picks it. Otherwise it fetches the
+release, saves the settings (`/var/lib/recab/etc/before-<serial>`), makes the
+other root a copy of the booted root, applies the release to it with Recipe
+(passing it the recab lock), lists the settings that hide what the release
+ships, writes its boot files and picks it for the next boot, once. The booted root, its boot entry and the boot
 default are not touched. The rules are REQ-7 in
 [REQUIREMENTS.md](REQUIREMENTS.md).
 
@@ -58,8 +81,8 @@ sudo env PATH=/tmp/stand-ins:/usr/sbin:/usr/bin recab update
 ```
 
 Status: run once by hand on LevitateOS (1.0 to 1.1, local signed channel,
-2026-11-17); no scenario repeats it yet; never run on AcornOS. Topic 03's
-`update` scenario makes it repeatable.
+2026-11-17). The `update` scenario (`cargo xtask test update <distro> --mode ab`)
+repeats it on both OSes from published releases; it has not run yet.
 
 ## Installing
 
@@ -84,10 +107,16 @@ it on the target, before `init`. It runs `recab started` once per boot.
 
 | | |
 |---|---|
-| `/var/lib/recab/installation.json` | the partitions of root A and root B; recab's only file |
+| `/var/lib/recab/installation.json` | the partitions of root A and root B |
+| `/var/lib/recab/other.json` | what the other root holds (copy, update, previous), its fingerprint, and `writing` while a Recipe write runs |
+| `/var/lib/recab/etc/` | the settings: `upper/`, `work/`, `set-aside/`, `before-<serial>/`, `requests` |
+| `/run/recab/booted` | the booted root as it ships (read-only bind, nothing mounted in it) |
+| `/run/recab/settings` | how this boot's settings are: `shared`, `temporary` or `locked` |
+| `/run/lock/recab.lock` | the lock of every writer of the other root; holds `<pid> <started-at> <command>` |
 | `/run/recab/boot-files/` | `update`: the release's kernel and initramfs, removed when the run ends |
 | `/usr/lib/recab/immutable` (each root) | root marker, three fields: `<A\|B> PARTUUID=<var> PARTUUID=<other root>` |
-| ESP `loader/entries/<id>-a.conf`, `<id>-b.conf` | one entry per root, the same apart from the root |
+| ESP `loader/entries/<id>-a.conf`, `<id>-b.conf` | the entry of each root, the same apart from the root |
+| ESP `loader/entries/<id>-a-shipped.conf`, `<id>-b-shipped.conf` | each root with the settings it ships (`recab.settings=temporary`) |
 | ESP `<id>-a/`, `<id>-b/` | each root's kernel and initramfs |
 | EFI `LoaderEntryDefault`, loader.conf `default` | the boot default |
 | EFI `LoaderEntryOneShot` | the one-time pick |
@@ -98,7 +127,11 @@ it on the target, before `init`. It runs `recab started` once per boot.
 |---|---|
 | `src/main.rs` | the CLI |
 | `src/contract.rs`, `src/error.rs` | the JSON Schemas of `--json` output (`cargo xtask gen`), the error classes |
-| `src/filesystem.rs`, `src/target.rs` | file access confined to one root, the system a run looks at |
+| `src/filesystem.rs`, `src/target.rs` | file access confined to one root, the system a run looks at, the recab lock |
+| `src/booted.rs` | the bare booted root at `/run/recab/booted`, the copy boundaries |
+| `src/other_record.rs` | `other.json`, the fingerprint, the hand-change guard, `other-check`, `other-written` |
+| `src/settings.rs` | the settings: status, hidden settings, saving before an update, `settings reset`, `settings restore` |
+| `src/time.rs` | times in files (UTC) and shown to a person (local) |
 | `src/ab.rs` | `status`, `copy`, `boot-other`, `started` |
 | `src/update.rs` | `update` |
 | `src/installation.rs`, `src/init.rs` | the installation record, `init`, `verify-installation` |
@@ -112,3 +145,9 @@ it on the target, before `init`. It runs `recab started` once per boot.
 
 The installed initramfs that locks and unlocks the roots at boot is recinit's
 `templates/init_installed.template`.
+
+## Known limits
+
+- When a boot sets a path aside under a taken name (`<name>.1`, ...),
+  `recab status` shows that name as if it were the path: `/etc/a.1` for
+  `/etc/a`, and `/etc/upper.1` for settings moved away by a restore.

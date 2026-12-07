@@ -1,7 +1,8 @@
 //! Set a root up for the installed initramfs's locked boot: its fstab
-//! mounts it read-only (including /etc) with the shared /var, and its slot
-//! marker names the root, the shared /var and the other root. User data
-//! stays on the shared /var.
+//! mounts it read-only with the shared /var, and its slot marker names the
+//! root, the shared /var and the other root. User data stays on the shared
+//! /var. The root's /etc is what it ships; the initramfs mounts this
+//! computer's settings over it (an overlay whose upper is on /var, REQ-8).
 
 use anyhow::{Context, Result};
 use recinit::installed::IMMUTABLE_CONFIG;
@@ -153,6 +154,10 @@ pub(crate) fn prepare(root: &Path, slot: Slot, state: &str, other: &str) -> Resu
         .optional_text(Path::new("etc/os-release"))?
         .context("missing os-release")?;
     let init = distro_profile::os_release_fact(&release, "REC_INIT")?;
-    crate::runtime::Policy::check(root, init)?.apply(root)?;
+    let policy = crate::runtime::Policy::check(root, init)?;
+    for note in &policy.notes {
+        eprintln!("recab: {note}");
+    }
+    policy.apply(root)?;
     Ok(())
 }

@@ -16,7 +16,8 @@ use recpart::types::InstallMode;
     after_help = "The booted root is locked: mounted read-only. The other root is unlocked:\n\
 mounted read-write at /run/recab/other, where changes are made. Boot the other\n\
 root and the roles swap. The boot default is the root that last finished\n\
-starting, so a root that does not finish starting is not booted again by default.\n\n\
+starting, so a root that does not finish starting is not booted again by default.\n\
+/etc is this computer's settings, shared by both roots and kept on /var.\n\n\
 Common tasks:\n  recab status        Which root is booted, which is the other, what boots next\n  \
 recab copy          Make the other root a copy of the booted root\n  \
 recab update        Install the newest release into the other root and start it once\n  \
@@ -40,13 +41,51 @@ enum Command {
     Status,
 
     /// Make the other root a copy of the booted root, boot files included.
-    /// Creates its filesystem anew when it cannot be mounted or copied into.
-    Copy,
+    /// Creates its filesystem anew when it cannot be mounted or what it
+    /// holds stops the copy.
+    Copy {
+        /// Overwrite the other root although it was changed by hand since
+        /// recab or Recipe last wrote it.
+        #[arg(long)]
+        discard_changes: bool,
+        /// Create the other root's filesystem anew in any case.
+        #[arg(long)]
+        fresh: bool,
+    },
 
     /// Install the newest release into the other root and start it at the
-    /// next boot, once: recupdate fetch, copy, Recipe's apply-release, the
-    /// other root's boot files, boot-other. The booted root is not touched.
-    Update,
+    /// next boot, once: recupdate check and fetch, copy, Recipe's
+    /// apply-release, the other root's boot files, boot-other. The booted
+    /// root is not touched.
+    Update {
+        /// Apply the newest release also when the booted root has it.
+        #[arg(long)]
+        reinstall: bool,
+        /// Overwrite the other root although it was changed by hand since
+        /// recab or Recipe last wrote it.
+        #[arg(long)]
+        discard_changes: bool,
+    },
+
+    /// Change this computer's settings in /etc at the next boot.
+    Settings {
+        #[command(subcommand)]
+        action: SettingsAction,
+    },
+
+    /// Run by Recipe before its first write into the other root: note when
+    /// the other root was changed by hand since it was last recorded, and
+    /// record that a write begins.
+    OtherCheck {
+        /// The writing Recipe's process id, recorded as `writing.pid` in
+        /// other.json [default: recab's parent process].
+        #[arg(long)]
+        pid: Option<u32>,
+    },
+
+    /// Run by Recipe after its last write into the other root: record what
+    /// the other root is now.
+    OtherWritten,
 
     /// Start the other root at the next boot, once.
     BootOther {
@@ -133,14 +172,42 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum SettingsAction {
+    /// At the next boot, set these settings aside, so the files the root
+    /// ships show again. PATH is relative to /etc or absolute below /etc.
+    Reset {
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
+    },
+    /// At the next boot, bring back the settings `recab update` saved as
+    /// before-<serial>; the current ones are set aside.
+    Restore {
+        /// The saved settings, as `recab status` names them (before-<serial>).
+        #[arg(value_name = "before-<serial>")]
+        name: String,
+        /// Write the request without asking (needed without a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json = cli.json;
     let events = cli.machine_events;
     let operation = match &cli.cmd {
         Command::Status => "status",
-        Command::Copy => "copy",
-        Command::Update => "update",
+        Command::Copy { .. } => "copy",
+        Command::Update { .. } => "update",
+        Command::Settings {
+            action: SettingsAction::Reset { .. },
+        } => "settings reset",
+        Command::Settings {
+            action: SettingsAction::Restore { .. },
+        } => "settings restore",
+        Command::OtherCheck { .. } => "other-check",
+        Command::OtherWritten => "other-written",
         Command::BootOther { .. } => "boot-other",
         Command::Started { .. } => "started",
         Command::Compare { .. } => "compare",
@@ -196,8 +263,17 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 print_status(&status);
             }
         }
-        Command::Copy => {
-            let copied = recab::copy(json || cli.machine_events)?;
+        Command::Copy {
+            discard_changes,
+            fresh,
+        } => {
+            let copied = recab::copy(
+                recab::CopyOptions {
+                    discard_changes,
+                    fresh,
+                },
+                json || cli.machine_events,
+            )?;
             if json {
                 println!("{}", serde_json::to_string(&copied)?);
             } else {
@@ -212,12 +288,49 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     r.entries_removed,
                     r.metadata_updates
                 );
+                if let Some(reason) = &copied.recreated_because {
+                    println!("Its filesystem was created anew because {reason}.");
+                }
             }
         }
-        Command::Update => {
+        Command::Update {
+            reinstall,
+            discard_changes,
+        } => {
             let report = recab::Reporter { json };
-            let updated = recab::update(report)?;
+            let updated = recab::update(
+                report,
+                recab::UpdateOptions {
+                    reinstall,
+                    discard_changes,
+                },
+            )?;
             report.done(&updated);
+        }
+        Command::Settings { action } => {
+            let written = match action {
+                SettingsAction::Reset { paths } => recab::settings_reset(&paths)?,
+                SettingsAction::Restore { name, yes } => recab::settings_restore(&name, yes)?,
+            };
+            if json {
+                println!("{}", serde_json::to_string(&written)?);
+            } else {
+                for note in &written.notes {
+                    println!("{note}");
+                }
+            }
+        }
+        cmd @ (Command::OtherCheck { .. } | Command::OtherWritten) => {
+            let recorded = if let Command::OtherCheck { pid } = cmd {
+                recab::other_check(pid)?
+            } else {
+                recab::other_written()?
+            };
+            if json {
+                println!("{}", serde_json::to_string(&recorded)?);
+            } else if let Some(note) = &recorded.note {
+                println!("{note}");
+            }
         }
         Command::BootOther { cancel } => {
             let other = recab::boot_other(cancel)?;
@@ -236,6 +349,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let started = recab::started(Duration::from_secs(timeout))?;
             if json {
                 println!("{}", serde_json::to_string(&started)?);
+            } else if started.recovery {
+                println!(
+                    "recab: root {} {}",
+                    started.booted,
+                    started.health.describe(Duration::from_secs(timeout))
+                );
+                println!("This boot uses the shipped settings (recovery); the boot default was not changed.");
             } else {
                 println!(
                     "recab: root {} {}{}",
@@ -333,6 +453,16 @@ fn print_status(status: &Status) {
         other_bootable,
         boot_default,
         next_boot_once,
+        settings,
+        settings_reason,
+        settings_set_aside,
+        settings_saved,
+        settings_requests,
+        other_holds,
+        other_serial,
+        other_recorded,
+        other_changed,
+        other_writing,
     } = status;
     println!("Booted root (locked, read-only): {booted}");
     match other_mount {
@@ -352,6 +482,104 @@ fn print_status(status: &Status) {
         Some(slot) => println!("Next boot, once: {slot}"),
         None => println!("Next boot, once: nothing picked"),
     }
+    match (other_holds, other_recorded) {
+        (Some(holds), Some(when)) => {
+            let what = match holds {
+                recab::Holds::Copy => "a copy of the booted root".to_string(),
+                recab::Holds::Update => match other_serial {
+                    Some(serial) => format!("an update (release serial {serial})"),
+                    None => "an update".to_string(),
+                },
+                recab::Holds::Previous => "the previous system".to_string(),
+            };
+            println!("Root {other} holds {what} (recorded {when})");
+        }
+        (None, Some(when)) => println!(
+            "Root {other} holds nothing recorded: a write into it began at {when} and was not recorded as finished"
+        ),
+        _ => println!("Root {other}: nothing recorded about what it holds"),
+    }
+    if let Some(writing) = other_writing {
+        // status takes no lock, so it cannot tell a running write from an
+        // interrupted one; the next writer, under the lock, can.
+        println!(
+            "A Recipe write (process {}) into root {other} began at {} and is not recorded as finished: it is still running, or it was interrupted; what it wrote stays, and 'recab copy' overwrites it.",
+            writing.pid, writing.since
+        );
+    }
+    if *other_changed {
+        println!(
+            "Root {other} was changed by hand since it was last recorded; 'recab copy' and 'recab update' refuse to overwrite it without '--discard-changes' ('recab compare' lists the differences)"
+        );
+    }
+    let upper = format!(
+        "/{}/{}",
+        recinit::installed::SETTINGS_DIR,
+        recinit::installed::SETTINGS_UPPER
+    );
+    match settings.as_deref() {
+        Some(recinit::installed::SETTINGS_SHARED) => {
+            println!("Settings in /etc: shared by both roots (stored in {upper})")
+        }
+        Some(recinit::installed::SETTINGS_TEMPORARY) => {
+            println!("Settings in /etc: temporary: this boot started with the settings the root ships; changes are lost at restart");
+            if let Some(note) = settings_reason {
+                println!("  {note}");
+            }
+            println!("  The stored settings are in {upper}; repair them there or with 'recab settings reset <path>', then restart normally.");
+        }
+        Some(recinit::installed::SETTINGS_LOCKED) => {
+            println!(
+                "Settings in /etc: locked: {}",
+                settings_reason
+                    .as_deref()
+                    .unwrap_or("the boot gave no reason")
+            );
+            println!("  /etc is the root's own and read-only at this boot; the stored settings in {upper} are kept. Restart; if it stays locked, start the root's 'shipped settings' entry and repair {upper}.");
+        }
+        Some(other) => println!("Settings in /etc: '{other}' (a word this recab does not know)"),
+        None => println!("Settings in /etc: not reported by this boot's initramfs"),
+    }
+    if let Some(aside) = settings_set_aside {
+        let when = if aside.this_boot {
+            "at this boot"
+        } else {
+            "at an earlier boot"
+        };
+        if let Some(fstab) = &aside.fstab {
+            println!(
+                "Your change to /etc/fstab was set aside {when}: {fstab}. On an A/B system, mounts are part of the root. Put the line into /run/recab/other/etc/fstab and start that root ('recab boot-other')."
+            );
+        }
+        let rest = aside
+            .paths
+            .iter()
+            .filter(|p| *p != "fstab")
+            .map(|p| {
+                if p == "upper" {
+                    "the whole settings (restored)".to_string()
+                } else {
+                    format!("/etc/{p}")
+                }
+            })
+            .collect::<Vec<_>>();
+        if !rest.is_empty() {
+            println!(
+                "Set aside {when}: {} (in {})",
+                rest.join(", "),
+                aside.folder
+            );
+        }
+    }
+    for saved in settings_saved {
+        println!(
+            "Saved settings: {} (before the update to release serial {}; 'recab settings restore {}')",
+            saved.path, saved.serial, saved.name
+        );
+    }
+    for request in settings_requests {
+        println!("At the next boot: {request}");
+    }
 }
 
 fn print_comparison(comparison: &recab::Comparison) {
@@ -368,6 +596,20 @@ fn print_comparison(comparison: &recab::Comparison) {
         "The same in both: {} files, {} bytes",
         comparison.same.files, comparison.same.bytes
     );
+    if !comparison.hidden_settings.is_empty() {
+        println!("Settings that hide what this root ships:");
+        for hidden in &comparison.hidden_settings {
+            let how = match hidden.kind {
+                recab::HiddenKind::File => "your version replaces the shipped file",
+                recab::HiddenKind::Whiteout => "removed in your settings",
+                recab::HiddenKind::Opaque => "your folder hides every shipped file in it",
+            };
+            println!(
+                "  {}: {how}; 'recab settings reset {}' brings back the shipped one",
+                hidden.path, hidden.path
+            );
+        }
+    }
     if differing == 0 {
         println!("Nothing differs.");
         return;

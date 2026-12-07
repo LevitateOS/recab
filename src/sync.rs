@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use crate::error::refuse;
+use crate::error::{refuse, refuse_destination, DestinationCause};
 use crate::filesystem::{self, Entry, Root};
 use crate::immutable::SLOT_FILES;
 use crate::inventory::{digest, extents, Extent, Inventory, Node, EXCLUDED};
@@ -224,6 +224,69 @@ impl Prepared {
     pub fn boundaries(&self) -> &BTreeSet<Vec<u8>> {
         &self.boundaries
     }
+
+    /// Whether the booted root fits a new, empty filesystem the size of the
+    /// one mounted at `destination` (a new filesystem on that partition has
+    /// the same size): the blocks and inodes of everything the copy writes,
+    /// counted as in [`Synchronization::plan`]'s check with nothing to
+    /// reuse, against that filesystem's blocks and inodes, the reserved ones
+    /// left out.
+    pub fn fits_new_filesystem(&self, destination: &Path) -> Result<Fit> {
+        let root = File::open(destination)
+            .with_context(|| format!("opening '{}'", destination.display()))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: fstatvfs fills the buffer for an open descriptor.
+        if unsafe { libc::fstatvfs(root.as_raw_fd(), &mut stat) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let block = stat.f_frsize.max(1);
+        let round = |bytes: u64| bytes.saturating_add(block - 1) / block * block;
+        let mut bytes = 0u64;
+        let mut inodes = 0u64;
+        for node in &self.desired.entries {
+            if node.hardlink.is_some() || node.path.is_empty() {
+                continue;
+            }
+            inodes += 1;
+            if node.kind == "file" {
+                bytes = bytes.saturating_add(round(allocated(node)));
+            }
+            bytes = bytes.saturating_add(round(
+                node.xattrs
+                    .iter()
+                    .map(|(k, v)| (k.len() + v.len()) as u64)
+                    .sum(),
+            ));
+        }
+        bytes = bytes
+            .saturating_add(inodes.saturating_mul(block))
+            .saturating_add(16 * 1024);
+        // ext4 reports its blocks without its own metadata; the blocks only
+        // root may use are left out, as the in-place check leaves them out.
+        let reserved = stat.f_bfree.saturating_sub(stat.f_bavail);
+        let room_bytes = stat.f_blocks.saturating_sub(reserved).saturating_mul(block);
+        // The first inodes of an ext4 filesystem are its own.
+        let room_inodes = stat
+            .f_files
+            .saturating_sub(stat.f_ffree.saturating_sub(stat.f_favail))
+            .saturating_sub(16);
+        Ok(Fit {
+            fits: bytes <= room_bytes && inodes <= room_inodes,
+            bytes,
+            inodes,
+            room_bytes,
+            room_inodes,
+        })
+    }
+}
+
+/// What [`Prepared::fits_new_filesystem`] found.
+pub(crate) struct Fit {
+    pub fits: bool,
+    pub bytes: u64,
+    pub inodes: u64,
+    pub room_bytes: u64,
+    pub room_inodes: u64,
 }
 
 /// The destination as read: its root and what it holds.
@@ -343,8 +406,12 @@ impl Synchronization {
                     .is_some_and(|m| m.is_dir())
                 && node.kind != "dir"
             {
-                return Err(refuse(
-                    "cannot replace a shared/runtime directory with a system entry",
+                return Err(refuse_destination(
+                    DestinationCause::Contents,
+                    format!(
+                        "'{}' is a folder in the other root, where the booted root has a link or file",
+                        path(&node.path).display()
+                    ),
                 ));
             }
         }
@@ -368,8 +435,12 @@ impl Synchronization {
                     .metadata(path(name))?
                     .is_some_and(|m| !m.is_dir())
                 {
-                    return Err(refuse(
-                        "shared/runtime mount point has an incompatible type",
+                    return Err(refuse_destination(
+                        DestinationCause::Contents,
+                        format!(
+                            "'{}' is a mount point folder in the booted root, but not a folder in the other root",
+                            path(name).display()
+                        ),
                     ));
                 }
                 if destination_root.metadata(path(name))?.is_none() {
@@ -402,10 +473,13 @@ impl Synchronization {
             }
             match destination_root.metadata(path(name)) {
                 Ok(Some(m)) if !m.is_dir() => {
-                    return Err(refuse(format!(
-                        "'{}' is a mount point in the booted root, but not a folder in the other root",
-                        path(name).display()
-                    )));
+                    return Err(refuse_destination(
+                        DestinationCause::Contents,
+                        format!(
+                            "'{}' is a mount point in the booted root, but not a folder in the other root",
+                            path(name).display()
+                        ),
+                    ));
                 }
                 Ok(Some(_)) => {}
                 _ => operations.push(Operation::Directory(name.to_vec())),
@@ -616,11 +690,14 @@ impl Synchronization {
                 .saturating_add(freed_bytes)
             || inodes > stat.f_favail.saturating_add(freed_inodes)
         {
-            return Err(refuse(format!(
-                "synchronization needs up to {bytes} free bytes and {inodes} inodes; destination has {} bytes and {} inodes",
-                stat.f_bavail.saturating_mul(block),
-                stat.f_favail
-            )));
+            return Err(refuse_destination(
+                DestinationCause::Space,
+                format!(
+                    "the copy needs up to {bytes} free bytes and {inodes} inodes in the other root, which has {} bytes and {} inodes free",
+                    stat.f_bavail.saturating_mul(block),
+                    stat.f_favail
+                ),
+            ));
         }
         Ok(())
     }
@@ -693,7 +770,13 @@ impl Synchronization {
         }
         let mut output = options.open(write_target.path())?;
         if !output.metadata()?.is_file() {
-            return Err(refuse("synchronization write target is not a regular file"));
+            return Err(refuse_destination(
+                DestinationCause::Contents,
+                format!(
+                    "'{}' in the other root is not a regular file, so it cannot be written",
+                    path(&node.path).display()
+                ),
+            ));
         }
         if detach || m.is_none() {
             report.files_created += 1;
@@ -819,7 +902,13 @@ impl Synchronization {
                         }
                         let m = e.metadata()?.unwrap();
                         if !m.is_dir() {
-                            return Err(refuse("directory target has an incompatible type"));
+                            return Err(refuse_destination(
+                                DestinationCause::Contents,
+                                format!(
+                                    "'{}' in the other root is not a folder, so it cannot hold the booted root's folder",
+                                    path(p).display()
+                                ),
+                            ));
                         }
                     }
                     Operation::File(p) => self.file(
@@ -894,7 +983,10 @@ impl Synchronization {
 
 fn remove_leaf(entry: &Entry) -> Result<()> {
     match entry.metadata()? {
-        Some(m) if m.is_dir() => Err(refuse("a leaf unexpectedly became a directory")),
+        Some(m) if m.is_dir() => Err(refuse_destination(
+            DestinationCause::Contents,
+            "a file or link of the copy is a folder in the other root",
+        )),
         Some(_) => {
             fs::remove_file(entry.path())?;
             Ok(())

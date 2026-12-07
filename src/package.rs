@@ -103,5 +103,9 @@ pub(crate) fn write(root: &Path, init: InitSystem, bin: &str) -> Result<()> {
     symlink(Path::new("/").join(started_service_path(init)), &link)
         .with_context(|| format!("enabling '{}'", link.display()))?;
 
-    crate::runtime::Policy::check(root, init)?.apply(root)
+    let policy = crate::runtime::Policy::check(root, init)?;
+    for note in &policy.notes {
+        eprintln!("recab: {note}");
+    }
+    policy.apply(root)
 }

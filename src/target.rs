@@ -163,25 +163,169 @@ impl Target {
         })
     }
 
-    /// Wait for, then hold, the exclusive recab lock (released when dropped).
-    pub fn lock(&self) -> Result<std::fs::File> {
+    /// Hold the exclusive recab lock, released when the [`Lock`] is
+    /// dropped. Every writer of the other root holds it, recab or Recipe;
+    /// this is recab's one place that takes it.
+    ///
+    /// - Inherited: when `RECAB_LOCK_FD` names a descriptor that is the
+    ///   lock file (same device and inode) and `flock(LOCK_EX|LOCK_NB)` on
+    ///   it succeeds, the parent's lock is this run's. The descriptor is
+    ///   closed on exec again and never unlocked (that would release the
+    ///   parent's lock too).
+    /// - Otherwise the file is locked here. When another process holds it,
+    ///   recab says who (the holder line) and waits. Once locked it writes
+    ///   its own holder line: `<pid> <started-at RFC 3339> <command>`.
+    pub fn lock(&self) -> Result<Lock> {
+        use std::io::{Read, Seek, Write};
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(lock) = self.inherited_lock() {
+            return Ok(lock);
+        }
         if let Some(parent) = self.lock.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating '{}'", parent.display()))?;
         }
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&self.lock)
             .with_context(|| format!("opening lock '{}'", self.lock.display()))?;
-        // SAFETY: flock on a file descriptor this function owns.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(anyhow::Error::from(std::io::Error::last_os_error())
-                .context(format!("locking '{}'", self.lock.display())));
+        let locked = |file: &std::fs::File, how: libc::c_int| -> std::io::Result<bool> {
+            // SAFETY: flock on a descriptor this function owns.
+            if unsafe { libc::flock(file.as_raw_fd(), how) } == 0 {
+                return Ok(true);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        };
+        let failed = |err: std::io::Error| {
+            anyhow::Error::from(err).context(format!("locking '{}'", self.lock.display()))
+        };
+        if !locked(&file, libc::LOCK_EX | libc::LOCK_NB).map_err(failed)? {
+            let mut holder = String::new();
+            let _ = file.read_to_string(&mut holder);
+            eprintln!("recab: {}", waiting_text(holder.trim(), &self.lock));
+            loop {
+                match locked(&file, libc::LOCK_EX) {
+                    Ok(true) => break,
+                    Ok(false) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(failed(err)),
+                }
+            }
         }
-        Ok(file)
+        let command = std::env::args().collect::<Vec<_>>().join(" ");
+        let line = format!("{} {} {command}\n", std::process::id(), crate::time::now());
+        file.set_len(0)?;
+        file.rewind()?;
+        file.write_all(line.as_bytes())?;
+        Ok(Lock { file })
+    }
+
+    /// The lock a parent passed through `RECAB_LOCK_FD`, when that
+    /// descriptor is this lock file and holds the lock.
+    fn inherited_lock(&self) -> Option<Lock> {
+        use std::os::fd::{FromRawFd, RawFd};
+        use std::os::unix::fs::MetadataExt;
+        let fd: RawFd = std::env::var(LOCK_FD_ENV).ok()?.parse().ok()?;
+        if fd < 0 {
+            return None;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstat only reads the descriptor's status into `st`.
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return None;
+        }
+        let file = std::fs::symlink_metadata(&self.lock).ok()?;
+        if st.st_dev != file.dev() || st.st_ino != file.ino() {
+            return None;
+        }
+        // SAFETY: the descriptor is the lock file (checked above); the
+        // parent's open file description already holds the lock, so this
+        // succeeds at once, and it never blocks.
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return None;
+        }
+        // SAFETY: fcntl on a descriptor checked to be open.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+                return None;
+            }
+        }
+        // SAFETY: the descriptor was passed to this process to own; closing
+        // it at the end leaves the parent's lock in place.
+        Some(Lock {
+            file: unsafe { std::fs::File::from_raw_fd(fd) },
+        })
+    }
+}
+
+/// The variable that names the descriptor of a lock the parent passed on.
+pub(crate) const LOCK_FD_ENV: &str = "RECAB_LOCK_FD";
+/// The descriptor number a holder passes the lock on as.
+const PASSED_FD: libc::c_int = 9;
+
+/// What a process waiting for the lock prints, from the holder line
+/// `<pid> <started-at> <command>`.
+fn waiting_text(holder: &str, lock: &Path) -> String {
+    let mut fields = holder.splitn(3, ' ');
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(pid), Some(since), Some(command))
+            if !command.trim().is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            format!(
+                "waiting for {} (pid {pid}, since {}) to finish",
+                command.trim(),
+                crate::time::local_clock(since)
+            )
+        }
+        _ => format!(
+            "waiting for another recab or Recipe run that holds '{}' to finish",
+            lock.display()
+        ),
+    }
+}
+
+/// The recab lock, held until dropped (see [`Target::lock`]).
+pub(crate) struct Lock {
+    file: std::fs::File,
+}
+
+impl Lock {
+    /// Pass the lock to the one child `command` starts: the child gets it
+    /// as descriptor 9, open across exec, and `RECAB_LOCK_FD=9`. recab's own
+    /// descriptor stays closed on exec, so no other child gets it.
+    pub fn pass_to(&self, command: &mut std::process::Command) {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let fd = self.file.as_raw_fd();
+        command.env(LOCK_FD_ENV, PASSED_FD.to_string());
+        // SAFETY: dup2 and fcntl are async-signal-safe, as pre_exec needs.
+        unsafe {
+            command.pre_exec(move || {
+                if fd != PASSED_FD && libc::dup2(fd, PASSED_FD) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // dup2 leaves the copy open across exec; when the lock is
+                // descriptor 9 already, its close-on-exec flag is cleared here.
+                let flags = libc::fcntl(PASSED_FD, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(PASSED_FD, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 }
 

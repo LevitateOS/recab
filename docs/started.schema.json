@@ -103,6 +103,10 @@
       "description": "The booted root became the boot default.",
       "type": "boolean"
     },
+    "recovery": {
+      "description": "This boot uses the shipped settings (`recab.settings=temporary`): a\nrecovery boot. `started` only reported; it changed nothing.",
+      "type": "boolean"
+    },
     "restarting": {
       "description": "Startup did not finish on a root that is not the boot default, so\nthe machine is restarting into the default.",
       "type": "boolean"
@@ -112,7 +116,8 @@
     "booted",
     "health",
     "made_default",
-    "restarting"
+    "restarting",
+    "recovery"
   ],
   "title": "Started",
   "type": "object"

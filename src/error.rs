@@ -62,6 +62,20 @@ classes! {
 struct ClassifiedError {
     class: ErrorClass,
     message: String,
+    /// Set on a copy's refusal that a new filesystem on the other root can
+    /// remove; `None` for every other error.
+    destination: Option<DestinationCause>,
+}
+
+/// Why a copy refused because of what the other root holds, so that
+/// creating its filesystem anew removes the cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DestinationCause {
+    /// Something in the other root is in the way.
+    Contents,
+    /// The copy does not fit into the other root as it is; it may fit into
+    /// a new filesystem on the same partition.
+    Space,
 }
 
 impl std::fmt::Display for ClassifiedError {
@@ -77,7 +91,28 @@ pub(crate) fn classified(class: ErrorClass, message: impl Into<String>) -> anyho
     anyhow::Error::new(ClassifiedError {
         class,
         message: message.into(),
+        destination: None,
     })
+}
+
+/// A copy's refusal caused by what the other root holds (exit 21, as
+/// [`refuse`]). The copy reads the cause with [`destination_cause`].
+pub(crate) fn refuse_destination(
+    cause: DestinationCause,
+    message: impl Into<String>,
+) -> anyhow::Error {
+    anyhow::Error::new(ClassifiedError {
+        class: ErrorClass::StateOrDetection,
+        message: message.into(),
+        destination: Some(cause),
+    })
+}
+
+/// The cause of a copy's refusal when the other root's contents caused it.
+pub(crate) fn destination_cause(err: &anyhow::Error) -> Option<DestinationCause> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<ClassifiedError>())
+        .and_then(|classified| classified.destination)
 }
 
 /// A request recab refuses (exit 21): nothing was changed.

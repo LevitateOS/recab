@@ -1,6 +1,8 @@
-//! How alike the two roots are. Reads both and changes neither: the other
-//! root is read where it is mounted ([`crate::OTHER_MOUNT`]), else mounted
-//! read-only without replaying its journal, under the run lock.
+//! How alike the two roots are. Reads both and changes neither: the booted
+//! root as it ships (the bare root, without this computer's settings), the
+//! other root where it is mounted ([`crate::OTHER_MOUNT`]), else mounted
+//! read-only without replaying its journal, under the run lock. It also
+//! lists the settings that hide what the booted root ships.
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,11 +11,12 @@ use std::path::Path;
 use crate::ab::Running;
 use crate::inventory::{Inventory, Node};
 use crate::other::{Mounted, OTHER_MOUNT};
+use crate::settings::HiddenSetting;
 use crate::target::require_root;
 use crate::Slot;
 
 /// The schema of [`Comparison`].
-pub const COMPARISON_SCHEMA_VERSION: u32 = 1;
+pub const COMPARISON_SCHEMA_VERSION: u32 = 2;
 
 /// Differences listed one by one; the rest is counted in `more`.
 const LISTED: usize = 5000;
@@ -88,6 +91,10 @@ pub struct Comparison {
     pub differences: Vec<Difference>,
     /// Differences left out of the list.
     pub more: u64,
+    /// Settings in this computer's /etc that hide what the booted root
+    /// ships; the way back for each is `recab settings reset <path>`.
+    /// Empty for `--roots`, which has no settings.
+    pub hidden_settings: Vec<HiddenSetting>,
 }
 
 fn shown(path: &[u8]) -> String {
@@ -313,6 +320,7 @@ pub(crate) fn set_beside(
         own,
         differences,
         more,
+        hidden_settings: Vec::new(),
     }
 }
 
@@ -336,6 +344,8 @@ pub fn compare(events: bool) -> Result<Comparison> {
     require_root("compare")?;
     let running = Running::read()?;
     let _lock = running.target.lock()?;
+    // Before any private mount namespace, so a bind recab makes stays.
+    let source = running.bare_root()?;
     let side = |slot: Slot| -> Result<ComparedSystem> {
         Ok(ComparedSystem {
             slot: Some(slot),
@@ -367,10 +377,10 @@ pub fn compare(events: bool) -> Result<Comparison> {
             (point, Some(mounted))
         }
     };
-    let boundaries = crate::filesystem::boundaries(&[&running.target.root, &point])?;
+    let boundaries = crate::booted::boundaries(Some(&point))?;
 
     step(events, "running", "running");
-    let running_inventory = Inventory::capture(&running.target.root, &boundaries)?;
+    let running_inventory = Inventory::capture(&source, &boundaries)?;
     step(events, "running", "done");
 
     step(events, "other", "running");
@@ -378,7 +388,8 @@ pub fn compare(events: bool) -> Result<Comparison> {
     step(events, "other", "done");
 
     step(events, "compare", "running");
-    let comparison = set_beside(&running_inventory, &other_inventory, booted, other);
+    let mut comparison = set_beside(&running_inventory, &other_inventory, booted, other);
+    comparison.hidden_settings = crate::settings::hidden(&running.target, &source.join("etc"))?;
     step(events, "compare", "done");
     tell(events, serde_json::json!({"event": "done"}));
     Ok(comparison)

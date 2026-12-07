@@ -119,6 +119,43 @@
       ],
       "type": "object"
     },
+    "HiddenKind": {
+      "description": "How a setting hides what a root ships.",
+      "oneOf": [
+        {
+          "const": "file",
+          "description": "The upper holds the path with other content than the root ships.",
+          "type": "string"
+        },
+        {
+          "const": "whiteout",
+          "description": "The upper removed a path the root ships.",
+          "type": "string"
+        },
+        {
+          "const": "opaque",
+          "description": "The upper's folder hides every file the root ships in it, also those\na later release adds.",
+          "type": "string"
+        }
+      ]
+    },
+    "HiddenSetting": {
+      "description": "One setting that hides what a root ships. The way back:\n`recab settings reset <path>`.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/HiddenKind"
+        },
+        "path": {
+          "description": "The path under /etc (`/etc/x`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "kind"
+      ],
+      "type": "object"
+    },
     "Same": {
       "properties": {
         "bytes": {
@@ -162,6 +199,13 @@
       },
       "type": "array"
     },
+    "hidden_settings": {
+      "description": "Settings in this computer's /etc that hide what the booted root\nships; the way back for each is `recab settings reset <path>`.\nEmpty for `--roots`, which has no settings.",
+      "items": {
+        "$ref": "#/$defs/HiddenSetting"
+      },
+      "type": "array"
+    },
     "more": {
       "description": "Differences left out of the list.",
       "format": "uint64",
@@ -198,7 +242,8 @@
     "folders",
     "own",
     "differences",
-    "more"
+    "more",
+    "hidden_settings"
   ],
   "title": "Comparison",
   "type": "object"

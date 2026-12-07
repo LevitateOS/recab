@@ -49,6 +49,32 @@ pub fn entry_name(prefix: &str, slot: Slot) -> String {
     entry_file(prefix, Some(slot))
 }
 
+/// A root's second entry in [`ENTRIES_DIR`], which starts it with the
+/// settings it ships (`<prefix>-a-shipped.conf`).
+pub fn shipped_entry_name(prefix: &str, slot: Slot) -> String {
+    format!("{}-shipped.conf", layout_name(prefix, Some(slot)))
+}
+
+/// The title of a root's entry: `<OS> (root A)`, and for its second entry
+/// `<OS> (root A, shipped settings)`.
+pub(crate) fn slot_title(os: &str, slot: Slot, shipped: bool) -> String {
+    if shipped {
+        format!("{os} (root {slot}, shipped settings)")
+    } else {
+        format!("{os} (root {slot})")
+    }
+}
+
+/// The sort key of an A/B root's entries: every normal entry sorts before
+/// every shipped-settings entry.
+fn sort_key(prefix: &str, shipped: bool) -> String {
+    if shipped {
+        format!("{prefix}-shipped")
+    } else {
+        prefix.to_string()
+    }
+}
+
 /// The root an entry id names, as systemd-boot matches ids: with or without
 /// `.conf`, in any case.
 pub(crate) fn slot_of_entry(prefix: &str, id: &str) -> Option<Slot> {
@@ -124,27 +150,64 @@ impl Entry {
     /// A new entry: `title`, the kernel (and initramfs) in `dir` on the ESP,
     /// the root by `partuuid`, the root options and `extra`. An A/B root's
     /// entry also asks the initramfs for the locked boot.
+    /// An A/B root's entry (`ab`) also gets the layout's sort key
+    /// (`prefix`).
     pub fn new(
         title: &str,
         dir: &str,
         initrd: bool,
         partuuid: &str,
-        ab: bool,
+        ab: Option<&str>,
         extra: &str,
     ) -> Self {
-        let mut lines = vec![
-            format!("title {title}"),
-            format!("linux /{dir}/{KERNEL_FILE}"),
-        ];
+        let mut lines = vec![format!("title {title}")];
+        if let Some(prefix) = ab {
+            lines.push(format!("sort-key {}", sort_key(prefix, false)));
+        }
+        lines.push(format!("linux /{dir}/{KERNEL_FILE}"));
         if initrd {
             lines.push(format!("initrd /{dir}/{INITRD_FILE}"));
         }
         let mut options = vec![format!("root=PARTUUID={partuuid}")];
         options.extend(ROOT_OPTIONS.iter().map(|o| o.to_string()));
-        if ab {
+        if ab.is_some() {
             options.push(recinit::installed::IMMUTABLE_OPTION.to_string());
         }
         options.extend(extra_options(extra).split_whitespace().map(str::to_string));
+        lines.push(format!("options {}", options.join(" ")));
+        Self { lines }
+    }
+
+    /// This A/B root's entry as its normal entry (`shipped` false) or its
+    /// shipped-settings entry: the title and sort key of that kind, and the
+    /// kernel options with [`SETTINGS_TEMPORARY_OPTION`] only in the
+    /// shipped one. The same kernel, initramfs and other options.
+    ///
+    /// [`SETTINGS_TEMPORARY_OPTION`]: recinit::installed::SETTINGS_TEMPORARY_OPTION
+    pub fn as_kind(&self, title: &str, prefix: &str, shipped: bool) -> Self {
+        use recinit::installed::SETTINGS_TEMPORARY_OPTION;
+        let mut options = self
+            .options()
+            .split_whitespace()
+            .filter(|o| *o != SETTINGS_TEMPORARY_OPTION)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if shipped {
+            options.push(SETTINGS_TEMPORARY_OPTION.to_string());
+        }
+        let mut lines = vec![
+            format!("title {title}"),
+            format!("sort-key {}", sort_key(prefix, shipped)),
+        ];
+        lines.extend(
+            self.lines
+                .iter()
+                .filter(|line| {
+                    !key_value(line)
+                        .is_some_and(|(key, _)| matches!(key, "title" | "sort-key" | "options"))
+                })
+                .cloned(),
+        );
         lines.push(format!("options {}", options.join(" ")));
         Self { lines }
     }

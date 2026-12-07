@@ -12,10 +12,16 @@
 //!   starting the other root is a one-time pick (`boot-other`), and
 //!   `started` makes a root the default once it finished starting.
 //!
-//! The initramfs (recinit's installed template) does the locking at boot.
+//! - `/etc` is this computer's settings, shared by both roots: an overlay
+//!   whose upper is on the shared `/var`. recab reads the booted root as it
+//!   ships at `/run/recab/booted`, never at `/`.
+//!
+//! The initramfs (recinit's installed template) does the locking and mounts
+//! the settings at boot.
 
 mod ab;
 mod boot;
+mod booted;
 mod compare;
 #[cfg(feature = "contracts")]
 pub mod contract;
@@ -30,10 +36,13 @@ mod init_system;
 mod installation;
 mod inventory;
 mod other;
+mod other_record;
 mod package;
 mod runtime;
+mod settings;
 mod sync;
 mod target;
+mod time;
 mod update;
 
 use anyhow::Result;
@@ -41,21 +50,28 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
-pub use ab::{boot_other, copy, started, status, Copied, Started, Status, STATUS_SCHEMA_VERSION};
+pub use ab::{
+    boot_other, copy, started, status, Copied, CopyOptions, Started, Status, STATUS_SCHEMA_VERSION,
+};
 pub use compare::{
     compare, compare_roots, ComparedSystem, Comparison, Difference, DifferenceKind, FolderSize,
     Same, COMPARISON_SCHEMA_VERSION,
 };
 pub use distro_profile::InitSystem;
-pub use entry::{entry_name, layout_name, ENTRIES_DIR};
+pub use entry::{entry_name, layout_name, shipped_entry_name, ENTRIES_DIR};
 pub use error::{error_text, stable_exit_code, ErrorClass, ErrorPayload};
 pub use init::{InitLayout, InitRequest};
 pub use init_system::{Health, Startup, STARTUP_TIMEOUT_SECS};
 pub use installation::{installation_file, verify as verify_installation, VerifiedInstallation};
 pub use other::OTHER_MOUNT;
+pub use other_record::{other_check, other_written, Holds, OtherRecorded, Writing};
 pub use package::{started_service_link, RECAB_BIN};
+pub use settings::{
+    reset as settings_reset, restore as settings_restore, HiddenKind, HiddenSetting, Saved,
+    SetAside, SettingsRequests,
+};
 pub use sync::SyncReport;
-pub use update::{update, Reporter, Updated};
+pub use update::{update, Reporter, UpdateOptions, Updated};
 
 /// Root identifier (A/B). Its one spelling (`A`, `B`) is used by the CLI
 /// and the JSON.
