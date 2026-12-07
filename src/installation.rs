@@ -133,7 +133,13 @@ fn homes(target: &Target) -> Result<()> {
 
 /// Set up an A/B installation: root A is the system mounted at
 /// `request.root`, root B (partition `b`) becomes a copy of it.
-pub(crate) fn run(target: Target, request: &InitRequest, a: &Path, b: &Path) -> Result<()> {
+pub(crate) fn run(
+    target: Target,
+    request: &InitRequest,
+    a: &Path,
+    b: &Path,
+    slot_b_erase: Option<&str>,
+) -> Result<()> {
     let roots = [partuuid(a)?, partuuid(b)?];
     if roots[0] == roots[1] {
         return Err(refuse("root A and root B must be different partitions"));
@@ -157,19 +163,21 @@ pub(crate) fn run(target: Target, request: &InitRequest, a: &Path, b: &Path) -> 
     }
     let state = crate::immutable::state_partition(&target)?;
     let esp = Esp::new(&target)?;
-    let esp_uuid = esp.partition()?;
+    let (esp_partition, esp_uuid) = esp.partition(request.esp_type_any)?;
     if roots.contains(&esp_uuid) || roots.contains(&state) || esp_uuid == state {
         return Err(refuse(
             "root A, root B, /var and the ESP must be different partitions",
         ));
     }
-    if let Some(existing) = Installation::read(&target)? {
-        if existing.roots != roots {
+    let recorded = match Installation::read(&target)? {
+        Some(existing) if existing.roots != roots => {
             return Err(refuse(
                 "this /var already records an installation with other root partitions",
             ));
         }
-    }
+        Some(_) => true,
+        None => false,
+    };
     let initrd = request.initrd.as_deref().ok_or_else(|| {
         refuse("an A/B installation boots through its installed initramfs (--initrd)")
     })?;
@@ -194,6 +202,8 @@ pub(crate) fn run(target: Target, request: &InitRequest, a: &Path, b: &Path) -> 
             point.display()
         )));
     }
+    let verdict = crate::slot_b::check(a, b, &roots[0], &roots[1], recorded, slot_b_erase)?;
+    let loader = init::loader_precheck(&target, request)?;
 
     Installation {
         version: 2,
@@ -215,13 +225,35 @@ pub(crate) fn run(target: Target, request: &InitRequest, a: &Path, b: &Path) -> 
     )
     .context("making root A read-only for the copy")?;
 
+    // The partition checked must still be the one written: read its
+    // PARTUUID again right before the read-write mount.
+    let now = partuuid(b)?;
+    if now != roots[1] {
+        return Err(refuse(format!(
+            "root B ('{}') had PARTUUID {} at the root B check and has {now} now, so the disk changed while init ran; nothing was written to it. \
+Look at the disk ('lsblk -o NAME,PARTUUID'), then run recab init again",
+            b.display(),
+            roots[1]
+        )));
+    }
     eprintln!("recab: copying root A to root B ({})", device_b.display());
     let point = Path::new(crate::other::OTHER_MOUNT).with_file_name("install-b");
+    // A new filesystem only on a partition the check found blank or empty,
+    // or that --slot-b-erase named; any other failed mount is an error.
     let destination = match Mounted::new(&device_b, &point, "rw,nosuid,nodev") {
         Ok(mounted) => mounted,
-        Err(_) => {
+        Err(_) if verdict.may_create_filesystem() => {
             crate::other::make_filesystem(&device_b)?;
             Mounted::new(&device_b, &point, "rw,nosuid,nodev")?
+        }
+        Err(err) => {
+            return Err(refuse(format!(
+                "root B ('{}') passed the root B check but does not mount read-write ({err:#}); \
+nothing was erased. Check the partition (e2fsck), or pass {} {} to create its filesystem anew",
+                device_b.display(),
+                recpart::slot::ERASE_FLAG,
+                roots[1]
+            )));
         }
     };
     let boundaries = crate::filesystem::boundaries(&[&target.root, &destination.point])?;
@@ -242,7 +274,7 @@ pub(crate) fn run(target: Target, request: &InitRequest, a: &Path, b: &Path) -> 
     drop(destination);
 
     let result = (|| -> Result<()> {
-        esp.install_loader()?;
+        // A is the default, so B's entries carry the trial option.
         for slot in Slot::ALL {
             esp.write_slot(
                 Some(slot),
@@ -250,10 +282,12 @@ pub(crate) fn run(target: Target, request: &InitRequest, a: &Path, b: &Path) -> 
                 &request.kernel,
                 Some(initrd),
                 &request.options,
+                slot == Slot::B,
             )?;
         }
         let default = esp.id(Slot::A);
         esp.write_loader_default(&default)?;
+        init::install_loader(&target, request, &loader, &esp_partition)?;
         init::point_firmware(&default)
     })();
     result.map_err(|e| {

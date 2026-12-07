@@ -21,7 +21,8 @@ starting, so a root that does not finish starting is not booted again by default
 Common tasks:\n  recab status        Which root is booted, which is the other, what boots next\n  \
 recab copy          Make the other root a copy of the booted root\n  \
 recab update        Install the newest release into the other root and start it once\n  \
-recab boot-other    Start the other root at the next boot, once"
+recab boot-other    Start the other root at the next boot, once\n  \
+recab keep          Make the booted root the boot default now"
 )]
 struct Cli {
     /// Print the result as JSON; a failed command prints one JSON error on stderr.
@@ -75,27 +76,43 @@ enum Command {
 
     /// Run by Recipe before its first write into the other root: note when
     /// the other root was changed by hand since it was last recorded, and
-    /// record that a write begins.
+    /// record that a write begins. Refuses while the booted root is not the
+    /// boot default and the other root can be started ('recab keep').
     OtherCheck {
         /// The writing Recipe's process id, recorded as `writing.pid` in
         /// other.json [default: recab's parent process].
         #[arg(long)]
         pid: Option<u32>,
+        /// The writing command, recorded as `writing.by` [default: that
+        /// process's command line].
+        #[arg(long, value_name = "COMMAND")]
+        by: Option<String>,
     },
 
     /// Run by Recipe after its last write into the other root: record what
     /// the other root is now.
     OtherWritten,
 
-    /// Start the other root at the next boot, once.
+    /// Start the other root at the next boot, once. Its filesystem, slot
+    /// marker, init and unfinished writes are checked first.
     BootOther {
         /// Clear the one-time pick instead.
         #[arg(long)]
         cancel: bool,
+        /// Pick it without the checks (a missing entry or boot file still
+        /// refuses: there is nothing to start).
+        #[arg(long, conflicts_with = "cancel")]
+        unchecked: bool,
     },
 
+    /// Make the booted root the boot default now, whatever its startup said
+    /// (ends a trial or a held-back start). The other root becomes the
+    /// previous system.
+    Keep,
+
     /// Run once per boot by recab-started: wait for startup to finish and,
-    /// if it finished, make the booted root the boot default.
+    /// if it finished with nothing new failing, make the booted root the
+    /// boot default.
     Started {
         /// Seconds to wait for startup to finish.
         #[arg(long, default_value_t = recab::STARTUP_TIMEOUT_SECS)]
@@ -146,6 +163,17 @@ enum Command {
         /// Extra kernel options for the entries (for example consoles).
         #[arg(long, default_value = "")]
         options: String,
+        /// A/B: use root B's partition whatever it holds; the value must be
+        /// its exact PARTUUID.
+        #[arg(long, value_name = "PARTUUID")]
+        slot_b_erase: Option<String>,
+        /// Move another system's fallback loader (EFI/BOOT/BOOT<ARCH>.EFI)
+        /// aside and put this OS's loader there.
+        #[arg(long)]
+        take_fallback: bool,
+        /// Accept a vfat /boot whose partition type is not an ESP's.
+        #[arg(long)]
+        esp_type_any: bool,
     },
 
     /// Check an A/B installation before finishing: both roots, both boot
@@ -209,6 +237,7 @@ fn main() -> ExitCode {
         Command::OtherCheck { .. } => "other-check",
         Command::OtherWritten => "other-written",
         Command::BootOther { .. } => "boot-other",
+        Command::Keep => "keep",
         Command::Started { .. } => "started",
         Command::Compare { .. } => "compare",
         Command::Health { .. } => "health",
@@ -321,8 +350,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
         cmd @ (Command::OtherCheck { .. } | Command::OtherWritten) => {
-            let recorded = if let Command::OtherCheck { pid } = cmd {
-                recab::other_check(pid)?
+            let recorded = if let Command::OtherCheck { pid, by } = cmd {
+                recab::other_check(pid, by)?
             } else {
                 recab::other_written()?
             };
@@ -332,17 +361,33 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("{note}");
             }
         }
-        Command::BootOther { cancel } => {
-            let other = recab::boot_other(cancel)?;
+        Command::BootOther { cancel, unchecked } => {
+            let picked = recab::boot_other(cancel, unchecked)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"next_boot_once": if cancel { None } else { Some(other) }})
-                );
-            } else if cancel {
-                println!("No root is picked for the next boot; the boot default starts.");
+                println!("{}", serde_json::to_string(&picked)?);
             } else {
-                println!("Root {other} starts at the next boot, once. Reboot when ready.");
+                for note in &picked.notes {
+                    println!("{note}");
+                }
+                match picked.next_boot_once {
+                    None => println!("No root is picked for the next boot; the boot default starts."),
+                    Some(other) => println!(
+                        "Root {other} starts at the next boot, once. Reboot when ready. If it does not finish starting, the computer starts the boot default again on its own."
+                    ),
+                }
+            }
+        }
+        Command::Keep => {
+            let kept = recab::keep()?;
+            if json {
+                println!("{}", serde_json::to_string(&kept)?);
+            } else if kept.made_default {
+                println!(
+                    "Root {} is now the boot default. Root {} is the previous system; 'recab copy' or 'recab update' will overwrite it.",
+                    kept.booted, kept.previous
+                );
+            } else {
+                println!("Root {} already is the boot default.", kept.booted);
             }
         }
         Command::Started { timeout } => {
@@ -363,6 +408,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     started.health.describe(Duration::from_secs(timeout)),
                     if started.made_default {
                         "; it is now the boot default"
+                    } else if started.held_back {
+                        "; it is not made the boot default because a service failed that did not fail on the default root ('recab keep' keeps it)"
                     } else if started.restarting {
                         "; restarting into the boot default"
                     } else {
@@ -399,16 +446,21 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             kernel,
             initrd,
             options,
+            slot_b_erase,
+            take_fallback,
+            esp_type_any,
         } => {
-            let layout = match (mode, slot_a, slot_b, root_device) {
-                (InstallMode::Ab, Some(slot_a), Some(slot_b), None) => {
-                    InitLayout::Ab { slot_a, slot_b }
-                }
-                (InstallMode::Mutable, None, None, Some(root_device)) => {
+            let layout = match (mode, slot_a, slot_b, root_device, slot_b_erase) {
+                (InstallMode::Ab, Some(slot_a), Some(slot_b), None, slot_b_erase) => InitLayout::Ab {
+                    slot_a,
+                    slot_b,
+                    slot_b_erase,
+                },
+                (InstallMode::Mutable, None, None, Some(root_device), None) => {
                     InitLayout::Mutable { root_device }
                 }
                 _ => usage(
-                    "--mode ab takes --slot-a and --slot-b; --mode mutable takes --root-device",
+                    "--mode ab takes --slot-a and --slot-b (and optionally --slot-b-erase); --mode mutable takes --root-device",
                 ),
             };
             recab::init(&InitRequest {
@@ -417,6 +469,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 kernel,
                 initrd,
                 options,
+                take_fallback,
+                esp_type_any,
             })?
         }
         Command::VerifyInstallation { root } => {
@@ -463,8 +517,31 @@ fn print_status(status: &Status) {
         other_recorded,
         other_changed,
         other_writing,
+        booted_is_default,
+        startup,
+        new_failures,
+        other_healthy,
+        other_problems,
+        other_notes,
     } = status;
     println!("Booted root (locked, read-only): {booted}");
+    match startup.as_str() {
+        "starting" => println!(
+            "Startup: root {booted} has not finished starting; it is not the boot default yet"
+        ),
+        "held_back" => println!(
+            "Startup: root {booted} finished starting, but {} failed, which did not fail on the default root. It is not the boot default: the next start goes back to it. 'recab keep' keeps root {booted}.",
+            new_failures.join(", ")
+        ),
+        "restarting" => println!("Startup: did not finish; restarting into the boot default"),
+        "unknown" => println!("Startup: not reported at this boot"),
+        word => println!("Startup: {}", word.replace('_', " ")),
+    }
+    if !booted_is_default {
+        println!(
+            "Root {booted} is not the boot default: while root {other} can be started, copy, update and Recipe's system changes refuse ('recab keep' makes root {booted} the default)"
+        );
+    }
     match other_mount {
         Some(point) => println!("Other root (unlocked, read-write): {other}, mounted at {point}"),
         None => println!("Other root (unlocked): {other}, not mounted"),
@@ -506,6 +583,22 @@ fn print_status(status: &Status) {
             "A Recipe write (process {}) into root {other} began at {} and is not recorded as finished: it is still running, or it was interrupted; what it wrote stays, and 'recab copy' overwrites it.",
             writing.pid, writing.since
         );
+        if let Some(by) = &writing.by {
+            println!("  The write: {by}");
+        }
+    }
+    match other_healthy {
+        Some(true) => println!("Root {other}: checked at this boot, no problem found"),
+        Some(false) => {
+            println!("Root {other} should not be started:");
+            for problem in other_problems {
+                println!("  {problem}");
+            }
+        }
+        None => println!("Root {other}: not checked since this boot or the last write into it"),
+    }
+    for note in other_notes {
+        println!("  note: {note}");
     }
     if *other_changed {
         println!(

@@ -27,7 +27,31 @@ this.
 
 **REQ-4. At installation the other root starts as a copy of the installed
 system.** `recab init` copies root A to root B, writes both boot entries and
-makes A the boot default.
+makes A the boot default. Root A's entries are plain; root B's carry the
+trial option (REQ-6).
+- Before it saves its record or writes anything, it checks that the
+  partition given as root B is root B of this install. Structure (recpart's
+  shared check, which `recsetup plan` also runs): on root A's disk, GPT type
+  Linux filesystem, root A's size. Content, one of: the record on `/var`
+  already names it (a retried init); no signature at all; an ext4 whose top
+  level holds only an empty `lost+found`; an ext4 whose slot marker names
+  slot B with root A as its other root. Anything else is refused (exit 21),
+  naming what is there and the partitions that would fit. A filesystem is
+  created on root B only when it was blank or the empty ext4.
+  `--slot-b-erase <PARTUUID>` (exactly root B's PARTUUID) uses it whatever it
+  holds; a wrong PARTUUID is refused.
+- `/boot` must be the ESP: mounted, vfat, GPT type
+  `c12a7328-f81f-11d2-ba4b-00a0c93ec93b` (or MBR type `0xef`).
+  `--esp-type-any` accepts a vfat `/boot` of another type.
+- The boot loader is recboot's (section 3): systemd-boot from the installed
+  root into `EFI/<ID>/`, and into the fallback `EFI/BOOT/BOOT<ARCH>.EFI` when
+  that is absent or this OS's. Another system's fallback is left as it is,
+  unless `--take-fallback` moves it aside (`BOOT<ARCH>.EFI.<ID>-saved`). When
+  this machine's firmware variables cannot be written and the fallback is
+  another system's, init refuses before writing anything: nothing would start
+  this OS. With writable variables, init writes the firmware boot entries
+  (`Boot####`, this OS's loader and its previous copy) and puts them first in
+  `BootOrder`, unless this machine runs its own A/B installation.
 
 **REQ-5. "Make the other root a copy of the booted root" is one standalone
 action** (`recab copy`). It overwrites the other root with a fresh copy of the
@@ -58,10 +82,16 @@ afterwards.
   the copy when something in it is in the way (found when planning, or when
   writing, after which the copy is made again once on the new filesystem) or
   when the copy does not fit into it as it is but fits a new filesystem.
+- First of all the write rule (REQ-9): while the booted root is not the boot
+  default and the other root can be started, the copy refuses (exit 21).
 - The other root's two boot entries are removed before the first write and
   written back as the last step, so a copy that did not finish cannot be
   started. Running `recab copy` again finishes it. After writing them recab
-  checks that both exist and load files that are on the ESP.
+  checks that both exist and load files that are on the ESP. Any failure
+  after the entries were removed ends with class `partial_update` (exit 22):
+  "root B is half-written and has no boot entry, so it cannot be started;
+  nothing on the booted root, its entry or the boot default changed; run
+  'recab copy' again: <cause>". A failure before that keeps its class.
 - After the copy, the runtime policy (section 3) is applied to the other
   root; what cannot be applied is a warning, not a failure.
 - Only the root filesystem is copied: every mount point of the running
@@ -72,41 +102,79 @@ afterwards.
 **REQ-6. The boot default is the root that last finished starting.**
 - Starting the other root is a one-time pick: the person picks it in the boot
   menu, or `recab boot-other` sets it for the next boot.
-- When a root finishes starting, it becomes the boot default
-  (`recab started`, run once per boot by the `recab-started` service), and
+- The trial option: an A/B entry carries `rd.emergency=reboot` only while the
+  other root is the bootable boot default. The default root's entries never
+  carry it; with no bootable A/B default (the default names another system's
+  entry, or its files are missing) both roots' entries stay plain, so the
+  entry systemd-boot falls back to keeps its emergency shell. A root that
+  fails inside the initramfs on a trial (root not found, fsck failure,
+  kernel and initramfs releases differ, no slot marker, no init) prints its
+  error, syncs and restarts; the one-time pick is used up, so the default
+  starts. Without the option the initramfs stops at its emergency shell and
+  says how to start the default and how to repair the root.
+- When a root finishes starting (`recab started`, run once per boot by the
+  `recab-started` service, which does nothing without the root marker) on
+  the boot default, its failed services are recorded as the last good start
+  (`/var/lib/recab/last-good.json`): the norm later trials are judged by.
+- When a root finishes starting and is not the default, its failed services
+  are compared with the last good start of the default root (usable when
+  its slot is the default slot and its init is this one; else the start is
+  judged by finishing alone). Nothing new failed: it becomes the default in
+  three durable steps (its entries lose the trial option, the default
+  changes, the other root's entries get it), the baseline is written, and
   `other.json` records that the other root holds the previous system.
-  `recab started` also writes the booted root's shipped-settings entry when
-  it has none (and its normal entry when only that one is left), removes a
-  shipped-settings entry whose normal entry is gone, and keeps the five
-  newest folders in the settings' `set-aside/`.
+  Something new failed (an unreadable failed list counts as one): it is held
+  back. It stays running, nothing changes and nothing restarts; the next
+  start goes back to the default. The line "recab: root B finished starting,
+  but X failed, which started on root A. Root B stays running until the next
+  start, which goes back to root A. To keep root B, run 'recab keep'." goes to
+  the journal. A service that needs hardware this computer does not have can
+  hold an update back; run `recab keep` if the rest works.
+- `recab keep` makes the booted root the default now, with the same three
+  steps, whatever startup said, and ends a held-back start. It writes the
+  baseline when startup has finished; while startup runs it marks the boot
+  kept and `started` writes the baseline when startup ends, without judging.
+- When startup ends in the init's emergency state or does not finish within
+  30 minutes, and the booted root is not the default, `recab started`
+  restarts the machine when a root or another system's entry is set to start
+  by default. With no default to go to it stays, saying "no other root or
+  system is set to start by default, so the machine stays here for repair.
+  'recab copy' from a working root, or start the live medium." When the
+  booted root is the default, it changes nothing.
+- Every boot, whatever the verdict, `recab started` puts the entries in
+  order: it writes the booted root's shipped-settings entry when it has none
+  (and its normal entry when only that one is left), removes a
+  shipped-settings entry whose normal entry is gone, sets the trial option by
+  the rule above, keeps the five newest folders in the settings'
+  `set-aside/`, and runs the other root's checks (REQ-9) once.
+- `/run/recab/started.json` holds this boot's verdict: `starting` while
+  `started` waits, then `default`, `made_default`, `held_back`, `restarting`
+  or `inconclusive`. `recab status` reads it (`startup`, `new_failures`).
 - A boot from a shipped-settings entry (`recab.settings=temporary` on the
   kernel command line) is a recovery boot. There `recab started` only
   reports how startup ended (`recovery: true`, and the line "This boot uses
   the shipped settings (recovery); the boot default was not changed."). It
-  does not change the boot default, record the previous system, write or
-  remove boot entries, prune `set-aside/` or restart the machine.
-- When it does not finish starting, the default is untouched, so the next boot
-  starts the previous root. When startup ends in the init's emergency state or
-  does not finish within 30 minutes, and the booted root is not the default,
-  `recab started` restarts the machine, so the default starts. When the booted
-  root is the default, it changes nothing. That is the only behaviour for a
-  failed boot. A root that fails inside the initramfs waits at its emergency
-  shell until someone restarts it.
+  does not change the boot default or the baseline, record the previous
+  system, write or remove boot entries, prune `set-aside/` or restart the
+  machine.
+- Not covered: a kernel that hangs without panicking, before the initramfs
+  runs, needs a power cycle; only a hardware watchdog would cover that.
 
 **REQ-7. An update is a copy plus a release, started once** (`recab update`).
 It runs as root, on A/B only. It installs the newest release into the other
 root and picks the other root for the next boot only. Mutable installs use
 `recupdate apply`. Nothing in it touches the booted root, its boot entry or
 the boot default; REQ-6 decides what happens after the reboot.
-- Before any program is started, it checks that the firmware's boot variables
-  are writable and finds `recupdate` and `recipe` on `PATH`.
+- Before any program is started, it finds `recupdate` and `recipe` on
+  `PATH`.
 - Then `recupdate check --json` names the newest release. When its serial is
   not newer than the booted root's, nothing is touched and the run ends with
   exit 0, saying so (`up_to_date: true`); `--reinstall` goes on. When
   `other.json` says the other root holds that release from an update, it was
   not changed since (flag clear, fingerprint equal) and both its entries are
-  there, only step 5 runs. Otherwise REQ-5's guard applies here, before step
-  1 (`--discard-changes` overrides).
+  there, only step 5 runs. Otherwise the write rule (REQ-9) and REQ-5's
+  guard apply here, before step 1 (`--discard-changes` overrides the guard,
+  `recab keep` the write rule).
 - After step 1 and before step 2, it saves a faithful copy of the stored
   settings (REQ-8) as `before-<serial>`; the two newest are kept. The
   account files are copied under the account locks: glibc's
@@ -130,7 +198,11 @@ the boot default; REQ-6 decides what happens after the reboot.
      (`hidden_settings`) and applies the runtime policy to the other root;
   4. the other root's kernel, initramfs and entry, with the booted entry's
      kernel options;
-  5. the one-time pick.
+  5. the other root's checks (REQ-9), then the one-time pick. A problem found
+     ends with `partial_update`. When the firmware variables cannot be
+     written here, the root is not picked: the `done` line says
+     `next_boot: "choose-in-menu"` with the boot-menu way in `menu`
+     (otherwise `next_boot: "picked"`).
 - From step 2 until step 4 the other root has no boot entry, so it cannot be
   started. A failure there ends with class `partial_update` (exit 22): the
   booted root, its boot entry and the boot default did not change; system
@@ -166,7 +238,8 @@ ships; recab reads it at `/run/recab/booted/etc`.
 - `recab compare` and `recab update` list the settings that hide what a
   root ships: files with other content, removals, opaque folders.
 - Recipe brackets its writes into the other root with `recab other-check`
-  (before; marks a hand change, never refuses, records `writing`) and
+  (before; refuses only by the write rule of REQ-9, marks a hand change,
+  records `writing` with the command in `by`, removes the cached checks) and
   `recab other-written` (after; records the fingerprint, keeps the mark,
   clears `writing`), both under the recab lock. When `other-check` finds a
   difference while `writing` names a process that is gone, it prints "A
@@ -177,22 +250,45 @@ ships; recab reads it at `/run/recab/booted/etc`.
   it never stops the boot. `recab settings reset` drops a path below
   another requested one (that request covers it).
 
+**REQ-9. The other root is written only while the booted root is proven.**
+While the booted root is not the boot default and the other root can be
+started, it is the root that starts if the booted one fails, so `copy`,
+`update` and `other-check` (every Recipe system change) refuse (exit 21),
+with text by state: still starting, held back (naming the services), or
+another reason. `recab keep` is the one override. `boot-other` only picks
+and is allowed. Every writer of the other root holds the recab lock.
+- The other root's checks, cheapest first: mounted, else `e2fsck -n` on it
+  (at most 30 seconds; a timeout has its own text); its slot marker names the
+  other slot, this machine's `/var` and the booted root; its `/sbin/init`
+  resolves inside it to an executable file; `other.json` has no `writing`. A
+  hand change is a note. Only `boot-other`, update step 5 and `started` run
+  them, under the lock, and cache the result for this boot in
+  `/run/recab/other-health.json`; `copy`, `update` and `other-check` remove
+  that file when they begin writing. `status` only reads it
+  (`other_healthy`, `other_problems`, `other_notes`).
+- `boot-other` refuses when a check finds a problem, listing each with the
+  way forward; `--unchecked` picks anyway. A missing entry or boot file
+  still refuses: there is nothing to start. When the firmware variables
+  cannot be written it fails with class `backend_unavailable` (exit 20) and
+  says how to pick the root in the boot menu.
+
 ## 2. Commands
 
 | Command | What it does |
 |---|---|
-| `recab status [--json]` | The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick. |
+| `recab status [--json]` | The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick, this boot's startup verdict and the other root's cached checks. |
 | `recab copy [--discard-changes] [--fresh]` | REQ-5. |
 | `recab update [--reinstall] [--discard-changes]` | REQ-7. |
 | `recab settings reset PATH...` | REQ-8: at the next boot, these settings (relative to `/etc`, or absolute below it) go back to what the root ships. |
 | `recab settings restore before-<serial> [--yes]` | REQ-8: at the next boot, the settings saved before that update come back. |
-| `recab other-check [--pid N]` | Recipe, before its first write into the other root: mark it changed by hand when it differs from the record; record `writing` with pid N (default: recab's parent process, the Recipe that runs it). |
+| `recab other-check [--pid N] [--by COMMAND]` | Recipe, before its first write into the other root: refuse by REQ-9; mark it changed by hand when it differs from the record; record `writing` with pid N (default: recab's parent process, the Recipe that runs it) and `by` (default: that process's command line). |
 | `recab other-written` | Recipe, after its last write into the other root: record its fingerprint. |
-| `recab boot-other [--cancel]` | Pick the other root for the next boot only, or clear the pick. |
-| `recab started` | REQ-6: wait for startup; when it finished and the booted root is not the default, make it the default; when it did not finish, restart into the default. On a recovery boot (shipped settings) it only reports. |
+| `recab boot-other [--cancel] [--unchecked]` | Pick the other root for the next boot only after its checks (REQ-9), or clear the pick. |
+| `recab keep` | REQ-6: make the booted root the boot default now; ends a trial or a held-back start. |
+| `recab started` | REQ-6: wait for startup; finished with nothing new failing on a root that is not the default: make it the default; something new failed: hold it back; did not finish: restart into the default when there is one. On a recovery boot (shipped settings) it only reports. |
 | `recab compare [--roots RUNNING OTHER]` | How alike the two roots are, and the settings that hide what the booted root ships; reads only. With `--roots`, two system trees mounted at those paths instead of this computer's two roots. |
 | `recab health` | How startup ended; reads only. |
-| `recab init` | Set up an installed system (REQ-4), or the one entry of a mutable install. It refuses an initramfs that is not recinit's installed init for this boot protocol. |
+| `recab init [--slot-b-erase PARTUUID] [--take-fallback] [--esp-type-any]` | Set up an installed system (REQ-4), or the one entry of a mutable install. It refuses an initramfs that is not recinit's installed init for this boot protocol. |
 | `recab verify-installation` | Check an installation before the installer finishes. |
 | `recab install-unit` | Write the `recab-started` service and the locked root's runtime policy into a package tree. |
 
@@ -203,9 +299,10 @@ Global flags:
 | `--json` | Print the result as JSON (below). |
 | `--machine-events` | Also print `started`, `finished` and `failed` JSON lines on stderr (`docs/event.schema.json`); stdout stays the command's result. Not with `compare --roots`. |
 
-With `--json` every command prints its result as one JSON object, except
-`update`, which prints the JSON lines of `docs/release-engineering.md` §10 on
-stdout, ending in `done` or `failed`. A failure is also one JSON error on
+With `--json` every command prints its result as one JSON object
+(`docs/*.schema.json`), except `update`, which prints JSON lines on stdout
+(`docs/update.schema.json`: `step`, `note`, `hidden_settings`, `progress`
+with `source`, ending in `done` or `failed` with `class` and `code`). A failure is also one JSON error on
 stderr. Exit codes are stable per error class (13 permission, 20 firmware or
 profile unavailable, 21 refused, 22 partly done).
 
@@ -215,30 +312,47 @@ profile unavailable, 21 refused, 22 partly done).
   and its root marker `usr/lib/recab/immutable` (three fields):
   `<A|B> PARTUUID=<var> PARTUUID=<other root>`. `copy` writes them right for
   the root it copies into.
-- The ESP holds systemd-boot, `loader/loader.conf`, one kernel directory per
+- The ESP is mounted private (`umask=0077`; `copy` rewrites a 1.0 root's
+  `fmask=0022,dmask=0022` line). It holds systemd-boot, owned by recboot:
+  `EFI/<ID>/systemd-boot<arch>.efi`, its previous copy `.previous`, and the
+  fallback `EFI/BOOT/BOOT<ARCH>.EFI` when that is this OS's. recboot puts a
+  newer loader from the booted root there only after a proven boot
+  (`recboot refresh --after-boot`, the `recboot-refresh` service). The ESP
+  further holds `loader/loader.conf`, one kernel directory per
   root (`<id>-a`, `<id>-b`) and two entries per root: `<id>-a.conf`
   (title `<OS> (root A)`, `sort-key <id>`) and `<id>-a-shipped.conf` (title
   `<OS> (root A, shipped settings)`, `sort-key <id>-shipped`, the same
   kernel, initramfs and options plus `recab.settings=temporary`). A root's
   two entries are removed together (the normal one first) and written
   together (the normal one last). The entries of A and B are the same apart
-  from the root they boot.
+  from the root they boot, apart from the trial option `rd.emergency=reboot`
+  (REQ-6).
 - The boot default lives in the boot loader: loader.conf's `default` and
   systemd-boot's `LoaderEntryDefault` variable, kept naming the same entry.
   loader.conf is written first; when the firmware refuses the variable, the
-  variable is removed so loader.conf decides. The one-time pick is
+  variable is removed so loader.conf decides. When the variables cannot be
+  written here at all and `LoaderEntryDefault` names another entry, it still
+  wins over loader.conf: changing the default then writes nothing (both keep
+  naming the same entry) and ends with class `partial_update` (exit 22) and
+  the way forward (make efivarfs writable,
+  then `recab keep`); `started` records the start as `inconclusive`, and the
+  other root's entries get the trial option only once the booted root really
+  is the default. The one-time pick is
   `LoaderEntryOneShot`.
 - recab's files on the shared `/var`:
   - `/var/lib/recab/installation.json`: the partitions of root A and root B.
   - `/var/lib/recab/other.json`: what the other root holds
     (`schema_version`, `slot`, `holds`: `copy`, `update`, `previous`, or
     null while it is being overwritten; `serial`, `written`, `fingerprint`,
-    `changed_by_hand`, and `writing`: `{"pid": N, "since": "<RFC 3339>"}`
-    while a Recipe write runs, absent otherwise; set by `other-check`,
+    `changed_by_hand`, and `writing`: `{"pid": N, "since": "<RFC 3339>",
+    "by": "<command>"}` while a Recipe write runs, absent otherwise; set by `other-check`,
     cleared by `other-written`, `copy`, `update` and `started`). Written by recab only, under its lock, by rename, and
     read back after writing; fields it does not know are kept. The
     fingerprint is one `stat` pass over the other root's own filesystem:
     each node's path, kind, size, inode number, change time, mode and owner.
+  - `/var/lib/recab/last-good.json`: the last good start of the default
+    root (`schema_version`, `slot`, `boot_id`, `init`, `failed`, `at`),
+    written by `started` and `keep` under the lock.
   - `/var/lib/recab/etc/`: the settings (REQ-8): `upper/` and `work/` (the
     overlay's), `set-aside/<boot id>/` (what a boot moved out of the upper,
     listed in `.recab-moved`), `before-<serial>/` (saved by `update`) and
@@ -247,7 +361,9 @@ profile unavailable, 21 refused, 22 partly done).
 - On `/run`: `/run/recab/booted` (the bare booted root), `/run/recab/settings`
   (written by the initramfs: `shared`, `temporary` or `locked`, and a second
   line with the reason or a note), `/run/recab/boot-files/` (`update`: the
-  unpacked kernel and initramfs, removed when the run ends). `update` reads
+  unpacked kernel and initramfs, removed when the run ends),
+`/run/recab/started.json` (this boot's startup verdict, REQ-6) and
+`/run/recab/other-health.json` (the other root's checks of this boot, REQ-9). `update` reads
   the release folder recupdate fetched into (`/var/cache/recupdate/<serial>/`,
   or under `$RECUPDATE_CACHE_DIR`).
 - The recab lock, `/run/lock/recab.lock`, is held by every writer of the
@@ -281,14 +397,15 @@ wrong with the other root never stops the boot.
 
 A mutable install has one root and no A/B. recab is in the base of both OSes
 (`/usr/bin/recab`), so a mutable install has the program too, together with
-the Recab app's program; it has no `recab-started` service, no root marker
+the Recab app's program; it runs nothing of it: no `recab-started` service
+(which would also do nothing without the root marker), no root marker
 (`usr/lib/recab/immutable`), no `/var/lib/recab/installation.json` and no
 Recab app launcher. recab decides whether a system is A/B by that marker,
 never by whether `/usr/bin/recab` exists. `/etc` there is the one writable
 root's, so REQ-8 does not apply.
 
 On a mutable install every A/B command (`status`, `copy`, `update`,
-`boot-other`, `started`, `compare` without `--roots`, `settings`,
+`boot-other`, `keep`, `started`, `compare` without `--roots`, `settings`,
 `other-check`, `other-written`) refuses (exit 21): it says this is not an
 A/B system and names the way forward: change `/etc` directly, update with
 `recupdate apply`. `recab init --mode mutable` is what the installer runs to

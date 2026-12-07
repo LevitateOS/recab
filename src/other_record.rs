@@ -12,9 +12,10 @@
 //! - `changed_by_hand`: set by `recab other-check` when the root differs
 //!   from the record; kept by every later record; cleared only by a copy or
 //!   update that overwrites the root.
-//! - `writing`: `{"pid": N, "since": "<RFC 3339>"}` while a Recipe writes
-//!   into the root: set by `recab other-check` (N is the Recipe's pid: the
-//!   `--pid` given, else recab's parent process), cleared by
+//! - `writing`: `{"pid": N, "since": "<RFC 3339>", "by": "<command>"}`
+//!   while a Recipe writes into the root: set by `recab other-check` (N is
+//!   the Recipe's pid: the `--pid` given, else recab's parent process; `by`
+//!   is `--by`, else that process's command line), cleared by
 //!   `recab other-written` and by every copy or update that overwrites the
 //!   root. Left set when that Recipe stopped before `other-written`: then
 //!   the next `other-check` or the guard of `copy` and `update` (which hold
@@ -78,14 +79,18 @@ pub struct Writing {
     pub pid: u32,
     /// When `recab other-check` recorded the write's start (RFC 3339, UTC).
     pub since: String,
+    /// The command that writes (`--by`, else the writer's command line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 impl Writing {
     /// A write by process `pid` that begins now.
-    pub(crate) fn begin(pid: u32) -> Writing {
+    pub(crate) fn begin(pid: u32, by: Option<String>) -> Writing {
         Writing {
             pid,
             since: crate::time::now(),
+            by,
         }
     }
 
@@ -213,12 +218,17 @@ pub(crate) fn begin_overwrite(running: &Running) -> Result<()> {
 /// caller holds the lock): the record `before` with `writing` set, or, with
 /// no record, one that holds nothing recorded. The time the root was last
 /// written stays.
-pub(crate) fn set_writing(running: &Running, before: Option<&Record>, pid: u32) -> Result<Record> {
+pub(crate) fn set_writing(
+    running: &Running,
+    before: Option<&Record>,
+    pid: u32,
+    by: Option<String>,
+) -> Result<Record> {
     let mut after = match before {
         Some(before) => before.clone(),
         None => record(running, None, None, None, None, false),
     };
-    after.writing = Some(Writing::begin(pid));
+    after.writing = Some(Writing::begin(pid, by));
     write(running, &after, None)?;
     Ok(after)
 }
@@ -414,13 +424,21 @@ fn recorded(running: &Running, record: Option<&Record>, note: Option<String>) ->
 /// the record, set the hand-change flag, except when the difference is a
 /// Recipe write that was interrupted (`writing` names another process: no
 /// other write can run while this one holds the lock) or is the caller's
-/// own: that says so and leaves the flag. Never
-/// refuses: Recipe's write destroys nothing.
-pub fn other_check(pid: Option<u32>) -> Result<OtherRecorded> {
+/// own: that says so and leaves the flag. `by` names the writing command
+/// (else the writer's command line from `/proc`).
+///
+/// Refuses (exit 21) only by the write rule: while the booted root is not
+/// the boot default and the other root can be started, the other root is
+/// the one that starts if the booted one fails ('recab keep' ends that).
+/// The other root's cached checks are removed: a write begins.
+pub fn other_check(pid: Option<u32>, by: Option<String>) -> Result<OtherRecorded> {
     require_root("other-check")?;
     let pid = pid.unwrap_or_else(std::os::unix::process::parent_id);
     let running = Running::read()?;
     let _lock = running.target.lock()?;
+    crate::proven::require_proven(&running)?;
+    crate::proven::forget_health();
+    let by = by.or_else(|| command_line(&running, pid));
     let before = read(&running)?;
     let mut note = None;
     let mut after = before.clone();
@@ -454,8 +472,19 @@ pub fn other_check(pid: Option<u32>) -> Result<OtherRecorded> {
         }
     }
     // The time stays: it is when recab or Recipe last wrote the root.
-    let after = set_writing(&running, after.as_ref(), pid)?;
+    let after = set_writing(&running, after.as_ref(), pid, by)?;
     Ok(recorded(&running, Some(&after), note))
+}
+
+/// Process `pid`'s command line, its arguments joined by spaces.
+fn command_line(running: &Running, pid: u32) -> Option<String> {
+    let raw = std::fs::read(running.target.proc_dir.join(pid.to_string()).join("cmdline")).ok()?;
+    let words: Vec<String> = raw
+        .split(|b| *b == 0)
+        .filter(|w| !w.is_empty())
+        .map(|w| String::from_utf8_lossy(w).into_owned())
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 /// `recab other-written`: Recipe runs it after its last write into the

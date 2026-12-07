@@ -91,6 +91,13 @@
     "Writing": {
       "description": "A Recipe write into the other root that began and was not recorded as\nfinished (`other.json` `writing`).",
       "properties": {
+        "by": {
+          "description": "The command that writes (`--by`, else the writer's command line).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "pid": {
           "description": "The writing Recipe's process id.",
           "format": "uint32",
@@ -127,6 +134,17 @@
       "$ref": "#/$defs/Slot",
       "description": "The booted root: locked (read-only)."
     },
+    "booted_is_default": {
+      "description": "The booted root is the boot default. While it is not and the other\nroot can be started, nothing writes the other root ('recab keep').",
+      "type": "boolean"
+    },
+    "new_failures": {
+      "description": "What failed at this start that did not fail at the last good start\nof the default root (a held-back start names them here).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "next_boot_once": {
       "anyOf": [
         {
@@ -150,6 +168,13 @@
       "description": "The record says the other root was changed by hand. Status does not\nread the other root.",
       "type": "boolean"
     },
+    "other_healthy": {
+      "description": "The other root's checks of this boot: `None` when none ran this boot\nor a write into it began since. Status never runs them itself.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "other_holds": {
       "anyOf": [
         {
@@ -167,6 +192,20 @@
         "string",
         "null"
       ]
+    },
+    "other_notes": {
+      "description": "Facts about the other root that do not stop it.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "other_problems": {
+      "description": "Why the other root should not be started, with the way forward.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "other_recorded": {
       "description": "When recab or Recipe last recorded the other root.",
@@ -238,6 +277,10 @@
         }
       ],
       "description": "What the last boot that set something aside moved out of the stored\nsettings."
+    },
+    "startup": {
+      "description": "This boot's startup verdict, from `/run/recab/started.json`:\n`starting`, `default`, `made_default`, `held_back`, `restarting`,\n`inconclusive`, or `unknown` when `recab started` left none.",
+      "type": "string"
     }
   },
   "required": [
@@ -247,7 +290,12 @@
     "other_bootable",
     "settings_saved",
     "settings_requests",
-    "other_changed"
+    "other_changed",
+    "booted_is_default",
+    "startup",
+    "new_failures",
+    "other_problems",
+    "other_notes"
   ],
   "title": "Status",
   "type": "object"

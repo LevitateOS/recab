@@ -32,6 +32,13 @@
     "Writing": {
       "description": "A Recipe write into the other root that began and was not recorded as\nfinished (`other.json` `writing`).",
       "properties": {
+        "by": {
+          "description": "The command that writes (`--by`, else the writer's command line).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "pid": {
           "description": "The writing Recipe's process id.",
           "format": "uint32",

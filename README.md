@@ -13,7 +13,9 @@ commands refuse and name `recupdate apply` instead.
 - Boot the other root and the roles swap. Nothing else decides which is which.
 - The boot default is the root that last finished starting. A root that does
   not finish starting is not booted again by default: the next boot starts
-  the previous root.
+  the previous root. A root that finishes starting with a service failing
+  that worked on the default root is held back: it keeps running, but the
+  next start goes back, unless you run `recab keep`.
 
 ## Using it
 
@@ -23,6 +25,8 @@ recab copy            # make the other root a copy of the booted root
 recab copy --fresh    # the same, on a new filesystem
 recab boot-other      # start the other root at the next boot, once
 recab boot-other --cancel
+recab boot-other --unchecked   # pick it although its checks found a problem
+recab keep            # make the booted root the boot default now
 recab update          # install the newest release into the other root, start it once
 recab settings reset ssh/sshd_config      # at the next boot, back to what the root ships
 recab settings restore before-3           # at the next boot, the settings from before update 3
@@ -37,7 +41,15 @@ the settings that hide what the root ships.
 To change the system: write into `/run/recab/other` (Recipe does this), then
 `recab boot-other` and reboot. If the other root finishes starting, it becomes
 the boot default and the root you came from is now the unlocked one. If it
-does not, the machine starts the previous root again. To start over from the
+does not, the machine starts the previous root again on its own: a trial
+entry carries `rd.emergency=reboot`, so even a failure in the initramfs
+restarts. If it finishes with a service failing that worked on the previous
+root, it stays running but is not made the default; `recab status` says
+"held back" and names the services, and `recab keep` keeps it. Until the
+booted root is the default, `recab copy`, `recab update` and Recipe's system
+changes refuse: the other root is the one that starts if this one fails.
+`recab boot-other` first checks the other root (filesystem, slot marker,
+init, unfinished writes) and refuses on a problem. To start over from the
 running system, run `recab copy`: it overwrites the other root, and creates
 its filesystem anew when the old one cannot be mounted or read or what it
 holds stops the copy. When the other root was changed by hand after recab or
@@ -47,7 +59,8 @@ runs, the other root has no boot entry; if the copy stops, `recab status`
 says the other root cannot be started and `recab copy` finishes it. Mount
 points inside a root are left alone. If the other root ends in the emergency
 state or does not finish starting within 30 minutes, `recab started` restarts
-the machine into the boot default. A boot from a "shipped settings" entry is a
+the machine into the boot default (when there is one; otherwise it stays for
+repair and says so). A boot from a "shipped settings" entry is a
 recovery boot: there `recab started` only reports how startup ended and
 changes nothing (not the boot default, not the boot entries).
 
@@ -58,7 +71,7 @@ startup ended.
 
 ```sh
 sudo recab update          # A/B only; mutable installs use 'recupdate apply'
-sudo recab update --json   # the JSON lines of docs/release-engineering.md §10
+sudo recab update --json   # JSON lines, docs/update.schema.json
 sudo recab update --reinstall   # also when the booted root already runs the newest release
 ```
 
@@ -68,7 +81,9 @@ update and was not changed since, it only picks it. Otherwise it fetches the
 release, saves the settings (`/var/lib/recab/etc/before-<serial>`), makes the
 other root a copy of the booted root, applies the release to it with Recipe
 (passing it the recab lock), lists the settings that hide what the release
-ships, writes its boot files and picks it for the next boot, once. The booted root, its boot entry and the boot
+ships, writes its boot files, checks the other root and picks it for the next
+boot, once. When the firmware variables cannot be changed, it says how to pick
+the root in the boot menu instead. The booted root, its boot entry and the boot
 default are not touched. The rules are REQ-7 in
 [REQUIREMENTS.md](REQUIREMENTS.md).
 
@@ -96,8 +111,15 @@ recab --json verify-installation --root /mnt
 
 with root A mounted at `/mnt`, its ESP at `/mnt/boot` and the shared `/var`
 partition at `/mnt/var`. `init` sets root A up for the locked boot (fstab,
-root marker, runtime policy), copies it to root B, writes systemd-boot, both
-entries and their kernels, and makes A the default.
+root marker, runtime policy), copies it to root B, writes systemd-boot (through
+recboot, into `EFI/<id>/`, with firmware boot entries when this machine's
+variables can be written), both entries and their kernels, and makes A the
+default. Before anything is written it checks that `/boot` is the ESP
+(`--esp-type-any` accepts a vfat partition of another type) and that root B
+is blank, the empty ext4 recpart made, or an earlier copy of this install
+(`--slot-b-erase <PARTUUID>` uses it whatever it holds). Another system's
+fallback loader `EFI/BOOT/BOOT<ARCH>.EFI` is left alone; `--take-fallback`
+moves it aside.
 
 `recab install-unit --root <tree> --init systemd|openrc` writes the
 `recab-started` service, enabled, into a system; recsetup's A/B boot step runs
@@ -114,8 +136,12 @@ it on the target, before `init`. It runs `recab started` once per boot.
 | `/run/recab/settings` | how this boot's settings are: `shared`, `temporary` or `locked` |
 | `/run/lock/recab.lock` | the lock of every writer of the other root; holds `<pid> <started-at> <command>` |
 | `/run/recab/boot-files/` | `update`: the release's kernel and initramfs, removed when the run ends |
+| `/run/recab/started.json` | this boot's startup verdict (`starting`, `made_default`, `held_back`, ...) |
+| `/run/recab/other-health.json` | the other root's checks of this boot (status reads it) |
+| `/var/lib/recab/last-good.json` | the failed services of the default root's last good start |
 | `/usr/lib/recab/immutable` (each root) | root marker, three fields: `<A\|B> PARTUUID=<var> PARTUUID=<other root>` |
-| ESP `loader/entries/<id>-a.conf`, `<id>-b.conf` | the entry of each root, the same apart from the root |
+| ESP `loader/entries/<id>-a.conf`, `<id>-b.conf` | the entry of each root, the same apart from the root and the trial option `rd.emergency=reboot` on the non-default root |
+| ESP `EFI/<id>/` | systemd-boot and its previous copy, owned by recboot (`tools/recboot`) |
 | ESP `loader/entries/<id>-a-shipped.conf`, `<id>-b-shipped.conf` | each root with the settings it ships (`recab.settings=temporary`) |
 | ESP `<id>-a/`, `<id>-b/` | each root's kernel and initramfs |
 | EFI `LoaderEntryDefault`, loader.conf `default` | the boot default |
@@ -132,10 +158,12 @@ it on the target, before `init`. It runs `recab started` once per boot.
 | `src/other_record.rs` | `other.json`, the fingerprint, the hand-change guard, `other-check`, `other-written` |
 | `src/settings.rs` | the settings: status, hidden settings, saving before an update, `settings reset`, `settings restore` |
 | `src/time.rs` | times in files (UTC) and shown to a person (local) |
-| `src/ab.rs` | `status`, `copy`, `boot-other`, `started` |
+| `src/ab.rs` | `status`, `copy`, `boot-other`, `started`, `keep` |
+| `src/proven.rs` | the write rule, `started.json`, `last-good.json`, the other root's checks |
+| `src/slot_b.rs` | `init`'s check that root B is root B of this install |
 | `src/update.rs` | `update` |
 | `src/installation.rs`, `src/init.rs` | the installation record, `init`, `verify-installation` |
-| `src/boot.rs`, `src/entry.rs`, `src/efivars.rs` | the ESP, entries, loader.conf and the boot loader variables |
+| `src/boot.rs`, `src/entry.rs` | the ESP, entries, loader.conf and the boot default (variables through recboot) |
 | `src/other.rs` | finding, unlocking, mounting and recreating the other root |
 | `src/sync.rs`, `src/inventory.rs` | the exact file-level copy |
 | `src/immutable.rs`, `src/runtime.rs`, `src/fstab.rs` | what a root needs for the locked boot |

@@ -28,7 +28,16 @@ const OWN_OPTIONS: &[&str] = &[
     "init=",
     "rdinit=",
     "recab.",
+    "rd.emergency=",
 ];
+
+/// The kernel option that makes the installed initramfs reboot instead of
+/// waiting at its emergency shell. An A/B root's entries carry it only while
+/// the other root is the bootable boot default: a trial (one-time pick, or
+/// a manual menu pick) that fails in the initramfs then reboots, and the
+/// default starts. The default root's entries never carry it, so a real disk
+/// problem there keeps the shell for repair.
+pub const TRIAL_OPTION: &str = recinit::live::FAIL_REBOOT_OPTION;
 
 /// An entry's (and its kernel directory's) name: `<prefix>-a` for an A/B
 /// root, `<prefix>` for the one root of a mutable install.
@@ -151,7 +160,7 @@ impl Entry {
     /// the root by `partuuid`, the root options and `extra`. An A/B root's
     /// entry also asks the initramfs for the locked boot.
     /// An A/B root's entry (`ab`) also gets the layout's sort key
-    /// (`prefix`).
+    /// (`prefix`), and [`TRIAL_OPTION`] when `trial`.
     pub fn new(
         title: &str,
         dir: &str,
@@ -159,6 +168,7 @@ impl Entry {
         partuuid: &str,
         ab: Option<&str>,
         extra: &str,
+        trial: bool,
     ) -> Self {
         let mut lines = vec![format!("title {title}")];
         if let Some(prefix) = ab {
@@ -175,7 +185,48 @@ impl Entry {
         }
         options.extend(extra_options(extra).split_whitespace().map(str::to_string));
         lines.push(format!("options {}", options.join(" ")));
+        Self { lines }.with_trial(trial)
+    }
+
+    /// The entry carries [`TRIAL_OPTION`].
+    pub fn is_trial(&self) -> bool {
+        self.options().split_whitespace().any(|o| o == TRIAL_OPTION)
+    }
+
+    /// This entry with [`TRIAL_OPTION`] (`trial`) or without it: only the
+    /// `options` lines change (joined into one), every other line stays as
+    /// written. Any other `rd.emergency=` word is dropped.
+    pub fn with_trial(&self, trial: bool) -> Self {
+        let mut options = self
+            .options()
+            .split_whitespace()
+            .filter(|o| !o.starts_with("rd.emergency="))
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if trial {
+            options.push(TRIAL_OPTION.to_string());
+        }
+        let mut lines = Vec::new();
+        let mut placed = false;
+        for line in &self.lines {
+            if key_value(line).is_some_and(|(key, _)| key == "options") {
+                if !placed {
+                    lines.push(format!("options {}", options.join(" ")));
+                    placed = true;
+                }
+            } else {
+                lines.push(line.clone());
+            }
+        }
+        if !placed {
+            lines.push(format!("options {}", options.join(" ")));
+        }
         Self { lines }
+    }
+
+    /// The entry's `title` line.
+    pub fn title(&self) -> Option<String> {
+        self.values("title").next().map(str::to_string)
     }
 
     /// This A/B root's entry as its normal entry (`shipped` false) or its

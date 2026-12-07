@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::boot::Esp;
-use crate::error::{classified, destination_cause, refuse, DestinationCause, ErrorClass};
+use crate::error::{
+    classified, destination_cause, error_class, refuse, DestinationCause, ErrorClass,
+};
 use crate::init_system::{Health, Startup};
 use crate::installation::Installation;
 use crate::inventory::Inventory;
@@ -129,12 +131,32 @@ pub struct Status {
     /// as finished: still running, or interrupted (status takes no lock, so
     /// it cannot tell which; a writer under the lock can).
     pub other_writing: Option<Writing>,
+    /// The booted root is the boot default. While it is not and the other
+    /// root can be started, nothing writes the other root ('recab keep').
+    pub booted_is_default: bool,
+    /// This boot's startup verdict, from `/run/recab/started.json`:
+    /// `starting`, `default`, `made_default`, `held_back`, `restarting`,
+    /// `inconclusive`, or `unknown` when `recab started` left none.
+    pub startup: String,
+    /// What failed at this start that did not fail at the last good start
+    /// of the default root (a held-back start names them here).
+    pub new_failures: Vec<String>,
+    /// The other root's checks of this boot: `None` when none ran this boot
+    /// or a write into it began since. Status never runs them itself.
+    pub other_healthy: Option<bool>,
+    /// Why the other root should not be started, with the way forward.
+    pub other_problems: Vec<String>,
+    /// Facts about the other root that do not stop it.
+    pub other_notes: Vec<String>,
 }
 
 pub fn status() -> Result<Status> {
     let running = Running::read()?;
     let settings = crate::settings::state(&running.target)?;
     let record = crate::other_record::read(&running)?;
+    let state = crate::proven::started_state(&running);
+    let health = crate::proven::cached_health(&running);
+    let boot_default = running.esp.default_slot()?;
     Ok(Status {
         schema_version: STATUS_SCHEMA_VERSION,
         booted: running.booted,
@@ -143,7 +165,7 @@ pub fn status() -> Result<Status> {
             .other_mount()?
             .map(|point| point.display().to_string()),
         other_bootable: running.esp.missing_boot_file(running.other())?.is_none(),
-        boot_default: running.esp.default_slot()?,
+        boot_default,
         next_boot_once: running.esp.one_time_pick()?,
         settings: settings.settings,
         settings_reason: settings.reason,
@@ -155,6 +177,14 @@ pub fn status() -> Result<Status> {
         other_recorded: record.as_ref().map(|r| r.written.clone()),
         other_changed: record.as_ref().is_some_and(|r| r.changed_by_hand),
         other_writing: record.and_then(|r| r.writing),
+        booted_is_default: boot_default == Some(running.booted),
+        startup: state
+            .as_ref()
+            .map_or_else(|| "unknown".to_string(), |s| s.verdict.clone()),
+        new_failures: state.map(|s| s.new_failures).unwrap_or_default(),
+        other_healthy: health.as_ref().map(|h| h.healthy),
+        other_problems: health.as_ref().map(|h| h.problems.clone()).unwrap_or_default(),
+        other_notes: health.map(|h| h.notes).unwrap_or_default(),
     })
 }
 
@@ -249,6 +279,7 @@ pub(crate) fn copy_locked(
     fresh: bool,
     quiet: bool,
 ) -> Result<Copied> {
+    crate::proven::require_proven(running)?;
     let (from, to) = (running.booted, running.other());
     let mut notes = Vec::new();
     if guarded.previous {
@@ -342,66 +373,83 @@ pub(crate) fn copy_locked(
         }
     };
 
+    crate::proven::forget_health();
     crate::other_record::begin_overwrite(running)?;
     running.esp.remove_entry(to)?;
-    let recreate = |reason: &str| -> Result<Synchronization> {
+    // From here root `to` has no boot entry: any failure leaves it
+    // half-written and unbootable, with the booted root untouched.
+    let written = (|| -> Result<(SyncReport, Option<String>)> {
+        let recreate = |reason: &str| -> Result<Synchronization> {
+            say(
+                quiet,
+                &format!("creating root {to}'s filesystem anew: {reason}"),
+            );
+            if crate::other::mounted(&device)?.is_some() {
+                crate::other::unmount(point)?;
+            }
+            crate::other::make_filesystem(&device)?;
+            crate::other::mount(&device, point, true)?;
+            let observed = Synchronization::observe(point, prepared.boundaries())?;
+            Synchronization::plan(&prepared, observed)
+        };
+        let (sync, mut recreated_because) = match plan {
+            Plan::InPlace(sync) => {
+                if read_only {
+                    crate::other::remount_writable(point)?;
+                }
+                (sync, None)
+            }
+            Plan::Recreate(reason) => (recreate(&reason)?, Some(reason)),
+        };
         say(
             quiet,
-            &format!("creating root {to}'s filesystem anew: {reason}"),
+            &format!("copying root {from} to root {to} at {OTHER_MOUNT}"),
         );
-        if crate::other::mounted(&device)?.is_some() {
-            crate::other::unmount(point)?;
-        }
-        crate::other::make_filesystem(&device)?;
-        crate::other::mount(&device, point, true)?;
-        let observed = Synchronization::observe(point, prepared.boundaries())?;
-        Synchronization::plan(&prepared, observed)
-    };
-    let (sync, mut recreated_because) = match plan {
-        Plan::InPlace(sync) => {
-            if read_only {
-                crate::other::remount_writable(point)?;
+        let report = match sync.apply() {
+            Ok(report) => {
+                sync.verify(point)?;
+                report
             }
-            (sync, None)
+            Err(err)
+                if recreated_because.is_none()
+                    && destination_cause(&err) == Some(DestinationCause::Contents) =>
+            {
+                drop(sync);
+                let reason =
+                    format!("{err:#}; root {to} is half-written, so it is made anew and copied again");
+                let again = recreate(&reason)?;
+                let report = again.apply()?;
+                again.verify(point)?;
+                recreated_because = Some(reason);
+                report
+            }
+            Err(err) => return Err(err),
+        };
+        for note in crate::runtime::apply_to_other(point) {
+            say(quiet, &note);
+            notes.push(note);
         }
-        Plan::Recreate(reason) => (recreate(&reason)?, Some(reason)),
-    };
-    say(
-        quiet,
-        &format!("copying root {from} to root {to} at {OTHER_MOUNT}"),
-    );
-    let report = match sync.apply() {
-        Ok(report) => {
-            sync.verify(point)?;
-            report
+        say(quiet, &format!("writing root {to}'s boot files on the ESP"));
+        running.esp.copy_slot(from, to, &to_uuid).map_err(|err| {
+            classified(
+                ErrorClass::PartialUpdate,
+                format!("root {to} holds the copy, but its boot entries could not be written; run 'recab copy' again: {err:#}"),
+            )
+        })?;
+        running.esp.require_bootable(to)?;
+        Ok((report, recreated_because))
+    })();
+    let (report, recreated_because) = written.map_err(|err| {
+        if error_class(&err) == Some(ErrorClass::PartialUpdate) {
+            return err;
         }
-        Err(err)
-            if recreated_because.is_none()
-                && destination_cause(&err) == Some(DestinationCause::Contents) =>
-        {
-            drop(sync);
-            let reason =
-                format!("{err:#}; root {to} is half-written, so it is made anew and copied again");
-            let again = recreate(&reason)?;
-            let report = again.apply()?;
-            again.verify(point)?;
-            recreated_because = Some(reason);
-            report
-        }
-        Err(err) => return Err(err),
-    };
-    for note in crate::runtime::apply_to_other(point) {
-        say(quiet, &note);
-        notes.push(note);
-    }
-    say(quiet, &format!("writing root {to}'s boot files on the ESP"));
-    running.esp.copy_slot(from, to, &to_uuid).map_err(|err| {
         classified(
             ErrorClass::PartialUpdate,
-            format!("root {to} holds the copy, but its boot entries could not be written; run 'recab copy' again: {err:#}"),
+            format!(
+                "root {to} is half-written and has no boot entry, so it cannot be started; nothing on the booted root, its entry or the boot default changed; run 'recab copy' again: {err:#}"
+            ),
         )
     })?;
-    running.esp.require_bootable(to)?;
     if let Some(reason) = &recreated_because {
         notes.push(format!("root {to}'s filesystem was created anew: {reason}"));
     }
@@ -416,23 +464,74 @@ pub(crate) fn copy_locked(
     })
 }
 
+/// What `recab boot-other --json` prints.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize)]
+pub struct BootOther {
+    pub schema_version: u32,
+    /// The root picked for the next boot only; `None` after `--cancel`.
+    pub next_boot_once: Option<Slot>,
+    /// Facts about the other root that do not stop it (a hand change, a
+    /// clean unmounted root), and checks skipped by `--unchecked`.
+    pub notes: Vec<String>,
+}
+
 /// Pick the other root for the next boot only (`cancel`: clear the pick).
-/// Returns the other root.
-pub fn boot_other(cancel: bool) -> Result<Slot> {
+/// Unless `unchecked`, the other root's checks run first and any problem
+/// refuses. A machine whose firmware variables cannot be changed gets the
+/// boot-menu way as a BackendUnavailable error.
+pub fn boot_other(cancel: bool, unchecked: bool) -> Result<BootOther> {
     require_root("boot-other")?;
     let running = Running::read()?;
     let _lock = running.target.lock()?;
-    let other = running.other();
     if cancel {
         running.esp.set_one_time_pick(None)?;
-        return Ok(other);
+        return Ok(BootOther {
+            schema_version: 1,
+            next_boot_once: None,
+            notes: Vec::new(),
+        });
     }
-    pick_other(&running)
+    let mut notes = Vec::new();
+    if unchecked {
+        notes.push(format!(
+            "--unchecked: root {}'s filesystem, slot marker, init and unfinished writes were not checked",
+            running.other()
+        ));
+    } else {
+        let health = crate::proven::check_other(&running)?;
+        if !health.healthy {
+            return Err(refuse(format!(
+                "root {} should not be started:\n  {}\n'recab boot-other --unchecked' picks it anyway.",
+                running.other(),
+                health.problems.join("\n  ")
+            )));
+        }
+        notes = health.notes;
+    }
+    match pick_other(&running)? {
+        Picked::Next(slot) => Ok(BootOther {
+            schema_version: 1,
+            next_boot_once: Some(slot),
+            notes,
+        }),
+        Picked::ChooseInMenu(text) => Err(classified(ErrorClass::BackendUnavailable, text)),
+    }
+}
+
+/// How the other root starts at the next boot.
+pub(crate) enum Picked {
+    /// The one-time variable names it.
+    Next(Slot),
+    /// The firmware variables cannot be changed: the person picks it in
+    /// the boot menu, as the text says.
+    ChooseInMenu(String),
 }
 
 /// Pick the other root for the next boot only, with the recab lock already
-/// held by the caller. Refuses when its entry or a file it loads is missing.
-pub(crate) fn pick_other(running: &Running) -> Result<Slot> {
+/// held by the caller. Refuses when its entry or a file it loads is missing:
+/// there is nothing to start. The health checks are the caller's.
+pub(crate) fn pick_other(running: &Running) -> Result<Picked> {
     let other = running.other();
     if running.esp.entry(Some(other))?.is_none() {
         return Err(refuse(format!(
@@ -444,8 +543,22 @@ pub(crate) fn pick_other(running: &Running) -> Result<Slot> {
             "root {other}'s entry loads '{missing}', which is missing; run 'recab copy' to give it the booted root's boot files"
         )));
     }
-    running.esp.set_one_time_pick(Some(other))?;
-    Ok(other)
+    let menu = |why: String| -> Result<Picked> {
+        Ok(Picked::ChooseInMenu(format!(
+            "the firmware variables cannot be changed here ({why}). To start root {other} once: restart, and choose '{}' in the boot menu (it shows for 5 seconds; press any key to stop the timer). If root {other} finishes starting, it becomes the default.",
+            running.esp.title(other)?
+        )))
+    };
+    if let Some(why) = running.esp.firmware_unwritable() {
+        return menu(why);
+    }
+    match running.esp.set_one_time_pick(Some(other)) {
+        Ok(()) => Ok(Picked::Next(other)),
+        Err(err) if error_class(&err) == Some(ErrorClass::BackendUnavailable) => {
+            menu(format!("{err:#}"))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// What `recab started` found and did.
@@ -456,45 +569,92 @@ pub struct Started {
     pub health: Health,
     /// The booted root became the boot default.
     pub made_default: bool,
+    /// Startup finished on a root that is not the boot default, but a
+    /// service failed that did not fail at the default root's last good
+    /// start: the root stays running and is not made the default.
+    pub held_back: bool,
+    /// What failed that did not fail at the default root's last good start.
+    pub new_failures: Vec<String>,
     /// Startup did not finish on a root that is not the boot default, so
     /// the machine is restarting into the default.
     pub restarting: bool,
+    /// A boot entry was written, rewritten or removed to match the rules
+    /// (both entries per root, the trial option only on the non-default).
+    pub entries_reconciled: bool,
     /// This boot uses the shipped settings (`recab.settings=temporary`): a
     /// recovery boot. `started` only reported; it changed nothing.
     pub recovery: bool,
 }
 
 /// Run once per boot after startup: wait (at most `timeout`) for startup to
-/// finish.
-/// - Finished (with or without a failed service): when the booted root is
-///   not the boot default, make it the default.
-/// - Ended in the init's emergency state or did not finish in time: when the
-///   booted root is not the boot default, restart, so the default starts.
-///   When it is the default, change nothing: there is nothing to go back to.
+/// finish. `/run/recab/started.json` says `starting` meanwhile, then the
+/// verdict.
+/// - Finished (with or without a failed service) on the boot default: the
+///   failures are the new norm (the baseline `last-good.json`).
+/// - Finished on a root that is not the default: compared with the default
+///   root's last good start. Nothing new failed: make it the default (three
+///   steps) and write the baseline. Something new failed: held back, no
+///   change and no restart; the next start goes back to the default.
+/// - Ended in the init's emergency state or did not finish in time on a
+///   root that is not the default: restart, when a root or another system
+///   is set to start by default. Otherwise stay for repair.
 /// - Otherwise (shutting down) change nothing.
+///
+/// Then, whatever the verdict, the entries are put in order and the other
+/// root's checks run once.
 ///
 /// A boot from a shipped-settings entry (`recab.settings=temporary` on the
 /// kernel command line) is a recovery boot: it only reports how startup
-/// ended. It does not change the boot default, record the previous system,
-/// write or remove boot entries, prune the set-aside settings or restart.
+/// ended. It does not change the boot default, the baseline, record the
+/// previous system, write or remove boot entries, prune the set-aside
+/// settings or restart.
 pub fn started(timeout: Duration) -> Result<Started> {
+    use crate::proven::{write_started_state, StartedState};
     require_root("started")?;
     let running = Running::read()?;
+    let boot_id = crate::proven::boot_id(&running);
+    let state = |verdict: &str| StartedState {
+        schema_version: 1,
+        boot_id: boot_id.clone(),
+        verdict: verdict.to_string(),
+        ..StartedState::default()
+    };
+    if let Err(err) = write_started_state(&state("starting")) {
+        eprintln!("recab: warning: {err:#}");
+    }
     let health = crate::init_system::health(&running.target, timeout)?;
-    let mut made_default = false;
-    let mut restarting = false;
+    let mut result = Started {
+        booted: running.booted,
+        health,
+        made_default: false,
+        held_back: false,
+        new_failures: Vec::new(),
+        restarting: false,
+        entries_reconciled: false,
+        recovery: false,
+    };
+    let finished = |mut s: StartedState, health: &Health| {
+        s.failed = health.failed.clone();
+        s.failed_unlisted = health.failed_unlisted.clone();
+        s.init = Some(health.init.to_string());
+        s
+    };
     if recovery_boot(&running.target)? {
-        return Ok(Started {
-            booted: running.booted,
-            health,
-            made_default,
-            restarting,
-            recovery: true,
-        });
+        result.recovery = true;
+        let verdict = if running.esp.default_slot()? == Some(running.booted) {
+            "default"
+        } else {
+            "inconclusive"
+        };
+        let _ = write_started_state(&finished(state(verdict), &result.health));
+        return Ok(result);
     }
     let _lock = running.target.lock()?;
+    // `recab keep` may have run while startup ran.
+    let kept = crate::proven::started_state(&running).is_some_and(|s| s.kept);
     match running.esp.reconcile_entries(running.booted) {
         Ok(done) => {
+            result.entries_reconciled |= !done.is_empty();
             for line in done {
                 eprintln!("recab: {line}");
             }
@@ -516,38 +676,199 @@ pub fn started(timeout: Duration) -> Result<Started> {
             eprintln!("recab: warning: older set-aside settings could not be removed: {err:#}")
         }
     }
+    let (booted, other) = (running.booted, running.other());
+    let health = result.health.clone();
+    let init = health.init.to_string();
+    let default = running.esp.default()?;
+    let is_default = matches!(default, crate::boot::Default::Root(slot) if slot == booted);
+    let mut verdict = state("inconclusive");
+    verdict.kept = kept;
     match health.startup {
+        Startup::Running | Startup::Failed if is_default => {
+            verdict = finished(StartedState { verdict: "default".into(), ..verdict }, &health);
+            if let Err(err) = crate::proven::write_last_good(&running, &init, &health.failed) {
+                eprintln!("recab: warning: the baseline of this start could not be written: {err:#}");
+            }
+        }
         Startup::Running | Startup::Failed => {
-            if running.esp.default_slot()? != Some(running.booted) {
-                running.esp.set_default(running.booted)?;
-                made_default = true;
+            let default_slot = match default {
+                crate::boot::Default::Root(slot) => Some(slot),
+                _ => None,
+            };
+            let new = default_slot.and_then(|d| {
+                crate::proven::new_failures(
+                    &running,
+                    d,
+                    &init,
+                    &health.failed,
+                    health.failed_unlisted.as_deref(),
+                )
+            });
+            let new = match (new, &health.failed_unlisted) {
+                (Some(new), _) => new,
+                (None, Some(why)) => vec![format!("(failed services could not be listed: {why})")],
+                (None, None) => Vec::new(),
+            };
+            if !new.is_empty() && !kept {
+                eprintln!(
+                    "recab: root {booted} finished starting, but {} failed, which started on root {other}. Root {booted} stays running until the next start, which goes back to root {other}. To keep root {booted}, run 'recab keep'.",
+                    new.join(", ")
+                );
+                result.held_back = true;
+                result.new_failures = new.clone();
+                verdict = finished(
+                    StartedState {
+                        verdict: "held_back".into(),
+                        new_failures: new,
+                        baseline_slot: default_slot,
+                        ..verdict
+                    },
+                    &health,
+                );
+            } else {
+                if let Err(err) = running.esp.make_default(booted) {
+                    // Say how this start ended and check the other root before
+                    // reporting the failure: status must not keep saying
+                    // `starting`, and the checks run once per boot.
+                    let _ = write_started_state(&finished(verdict, &health));
+                    check_other_once(&running);
+                    return Err(err);
+                }
+                result.made_default = true;
                 if let Err(err) = record_previous(&running) {
                     eprintln!(
-                        "recab: warning: root {} is the previous system now, but recording that failed: {err:#}",
-                        running.other()
+                        "recab: warning: root {other} is the previous system now, but recording that failed: {err:#}"
                     );
+                }
+                if let Err(err) = crate::proven::write_last_good(&running, &init, &health.failed) {
+                    eprintln!("recab: warning: the baseline of this start could not be written: {err:#}");
+                }
+                verdict = finished(StartedState { verdict: "made_default".into(), ..verdict }, &health);
+            }
+        }
+        Startup::Emergency | Startup::TimedOut if !is_default => {
+            let target = match &default {
+                crate::boot::Default::Root(slot) => Some(format!("root {slot}")),
+                crate::boot::Default::Foreign(id) => Some(format!("the entry '{id}'")),
+                crate::boot::Default::None => None,
+            };
+            match target {
+                Some(target) => {
+                    eprintln!(
+                        "recab: root {booted} {}; it is not the boot default, so the machine restarts into the default ({target})",
+                        health.describe(timeout)
+                    );
+                    let _ = write_started_state(&finished(StartedState { verdict: "restarting".into(), ..verdict }, &health));
+                    crate::init_system::reboot(running.target.init()?)?;
+                    result.restarting = true;
+                    return Ok(result);
+                }
+                None => {
+                    eprintln!(
+                        "recab: root {booted} {}; no other root or system is set to start by default, so the machine stays here for repair. 'recab copy' from a working root, or start the live medium.",
+                        health.describe(timeout)
+                    );
+                    verdict = finished(verdict, &health);
                 }
             }
         }
-        Startup::Emergency | Startup::TimedOut => {
-            if running.esp.default_slot()? != Some(running.booted) {
-                eprintln!(
-                    "recab: root {} {}; it is not the boot default, so the machine restarts into the default",
-                    running.booted,
-                    health.describe(timeout)
-                );
-                crate::init_system::reboot(running.target.init()?)?;
-                restarting = true;
+        _ => verdict = finished(verdict, &health),
+    }
+    if let Err(err) = write_started_state(&verdict) {
+        eprintln!("recab: warning: {err:#}");
+    }
+    match running.esp.reconcile_trial() {
+        Ok(changed) => result.entries_reconciled |= changed,
+        Err(err) => eprintln!(
+            "recab: warning: the trial option of the boot entries could not be put in order ({err:#})"
+        ),
+    }
+    check_other_once(&running);
+    Ok(result)
+}
+
+/// `started`'s once-per-boot check of the other root (cached for `status`);
+/// problems and failures are printed, never fatal.
+fn check_other_once(running: &Running) {
+    let other = running.other();
+    match running.esp.entry(Some(other)) {
+        Ok(Some(_)) => {}
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("recab: warning: root {other}'s entry could not be read: {err:#}");
+            return;
+        }
+    }
+    match crate::proven::check_other(running) {
+        Ok(h) => {
+            for problem in &h.problems {
+                eprintln!("recab: root {other}: {problem}");
             }
         }
-        Startup::Inconclusive => {}
+        Err(err) => eprintln!("recab: warning: root {other} could not be checked: {err:#}"),
     }
-    Ok(Started {
-        booted: running.booted,
-        health,
+}
+
+/// What `recab keep` did.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize)]
+pub struct Kept {
+    pub schema_version: u32,
+    pub booted: Slot,
+    /// The root that is the previous system now.
+    pub previous: Slot,
+    /// The booted root became the boot default (`false`: it was already).
+    pub made_default: bool,
+}
+
+/// `recab keep`: make the booted root the boot default now, whatever its
+/// startup said, with the same three steps as `started`, and end a held-back
+/// state. The baseline is written when startup has finished (its failed
+/// list is known); while startup runs, `started` writes it when it ends.
+pub fn keep() -> Result<Kept> {
+    use crate::proven::{started_state, write_started_state, StartedState};
+    require_root("keep")?;
+    let running = Running::read()?;
+    let _lock = running.target.lock()?;
+    let (booted, other) = (running.booted, running.other());
+    let made_default = running.esp.default_slot()? != Some(booted);
+    if made_default {
+        running.esp.make_default(booted)?;
+        if let Err(err) = record_previous(&running) {
+            eprintln!(
+                "recab: warning: root {other} is the previous system now, but recording that failed: {err:#}"
+            );
+        }
+    }
+    let before = started_state(&running);
+    let ended = before
+        .as_ref()
+        .filter(|s| s.verdict != "starting")
+        .and_then(|s| s.init.clone().map(|init| (init, s.failed.clone())));
+    // No state: `recab started` did not run at this boot, so nothing is
+    // waiting for startup; the root is the default now.
+    let mut after = before.unwrap_or_else(|| StartedState {
+        schema_version: 1,
+        boot_id: crate::proven::boot_id(&running),
+        verdict: "made_default".into(),
+        ..StartedState::default()
+    });
+    after.kept = true;
+    after.new_failures.clear();
+    match ended {
+        Some((init, failed)) => {
+            crate::proven::write_last_good(&running, &init, &failed)?;
+            after.verdict = "made_default".into();
+        }
+        None if after.verdict != "starting" => after.verdict = "made_default".into(),
+        None => {}
+    }
+    write_started_state(&after)?;
+    Ok(Kept {
+        schema_version: 1,
+        booted,
+        previous: other,
         made_default,
-        restarting,
-        recovery: false,
     })
 }
 

@@ -18,7 +18,13 @@ use recpart::policy::STATE_MOUNT;
 #[derive(Debug, Clone)]
 pub enum InitLayout {
     /// Root A's partition (holding the installed system) and root B's.
-    Ab { slot_a: PathBuf, slot_b: PathBuf },
+    /// `slot_b_erase`: root B's exact PARTUUID, given to use it whatever it
+    /// holds (`--slot-b-erase`).
+    Ab {
+        slot_a: PathBuf,
+        slot_b: PathBuf,
+        slot_b_erase: Option<String>,
+    },
     /// The one root partition of a mutable install.
     Mutable { root_device: PathBuf },
 }
@@ -34,31 +40,105 @@ pub struct InitRequest {
     pub initrd: Option<PathBuf>,
     /// Extra kernel options for the entries (consoles, for example).
     pub options: String,
+    /// Move a foreign `EFI/BOOT/BOOT<ARCH>.EFI` aside and put the loader
+    /// there (`--take-fallback`).
+    pub take_fallback: bool,
+    /// Accept a vfat `/boot` whose partition type is not an ESP's
+    /// (`--esp-type-any`).
+    pub esp_type_any: bool,
 }
 
 /// Set up the system `target` (installed under `request.root`).
 pub(crate) fn run(target: Target, request: &InitRequest) -> Result<()> {
     match &request.layout {
-        InitLayout::Ab { slot_a, slot_b } => {
-            crate::installation::run(target, request, slot_a, slot_b)
-        }
+        InitLayout::Ab {
+            slot_a,
+            slot_b,
+            slot_b_erase,
+        } => crate::installation::run(target, request, slot_a, slot_b, slot_b_erase.as_deref()),
         InitLayout::Mutable { root_device } => {
             let uuid = partuuid(root_device)?;
             check_mounts(&target, &request.layout, &uuid)?;
             let esp = Esp::new(&target)?;
-            esp.install_loader()?;
+            let (partition, _) = esp.partition(request.esp_type_any)?;
+            let loader = loader_precheck(&target, request)?;
             esp.write_slot(
                 None,
                 &uuid,
                 &request.kernel,
                 request.initrd.as_deref(),
                 &request.options,
+                false,
             )?;
             let id = format!("{}.conf", target.entry_prefix()?);
             esp.write_loader_default(&id)?;
+            install_loader(&target, request, &loader, &partition)?;
             point_firmware(&id)
         }
     }
+}
+
+/// Before anything is written: the loader layout of the installed system,
+/// and the refusal when nothing would start it (the firmware entry cannot
+/// be written here and `EFI/BOOT/BOOT<ARCH>.EFI` belongs to another system;
+/// `--take-fallback` overrides).
+pub(crate) fn loader_precheck(target: &Target, request: &InitRequest) -> Result<recboot::loader::Layout> {
+    let layout = recboot::loader::Layout::new(&target.esp, &target.root)
+        .map_err(|err| if recboot::is_refused(&err) { refuse(format!("{err:#}")) } else { err })?;
+    let host = recboot::vars::Efi::system();
+    if let Err(why) = host.can_write() {
+        if !request.take_fallback && layout.owner(&layout.fallback_rel())? == recboot::loader::Owner::Foreign {
+            return Err(refuse(format!(
+                "the firmware entry cannot be written ({why}) and {} belongs to another system, so nothing would start {}. \
+Fix efivarfs, or pass {} to move the other file to {}.{}-saved and put {}'s loader there",
+                layout.fallback_rel(),
+                layout.os.name,
+                recboot::TAKE_FALLBACK_FLAG,
+                layout.fallback_rel(),
+                layout.os.id,
+                layout.os.name
+            )));
+        }
+    }
+    Ok(layout)
+}
+
+/// Put the installed system's systemd-boot on its ESP (`EFI/<ID>/`, and the
+/// fallback when absent, ours, or `--take-fallback`), then this machine's
+/// firmware entry for it, first in `BootOrder` unless this machine runs an
+/// A/B installation of its own (installing onto another disk).
+pub(crate) fn install_loader(
+    target: &Target,
+    request: &InitRequest,
+    layout: &recboot::loader::Layout,
+    partition: &recboot::esp::Partition,
+) -> Result<()> {
+    let installed = layout
+        .install(&target.root, request.take_fallback)
+        .map_err(|err| if recboot::is_refused(&err) { refuse(format!("{err:#}")) } else { err })?;
+    for note in &installed.notes {
+        eprintln!("recab: {note}");
+    }
+    let host = recboot::vars::Efi::system();
+    let first = Installation::read(&Target::running()?)?.is_none();
+    match layout.firmware(&host, partition, first) {
+        Ok(recboot::firmware::EntryState::Ok { .. }) if !first => eprintln!(
+            "recab: note: the firmware entry '{}' was added last in this machine's boot order, because this machine runs its own A/B installation; \
+choose it in the firmware's boot menu ({}) or move it first in the firmware settings",
+            layout.os.name,
+            recboot::FIRMWARE_MENU_KEYS
+        ),
+        Ok(recboot::firmware::EntryState::Ok { .. }) => {}
+        Ok(recboot::firmware::EntryState::CannotWrite(why)) => {
+            eprintln!("recab: warning: {}", recboot::loader::menu_text(&layout.os.name, &layout.fallback_rel(), &why))
+        }
+        Err(err) if recboot::is_unavailable(&err) => eprintln!(
+            "recab: warning: {}",
+            recboot::loader::menu_text(&layout.os.name, &layout.fallback_rel(), &format!("{err:#}"))
+        ),
+        Err(err) => return Err(err.context("writing the firmware boot entry")),
+    }
+    Ok(())
 }
 
 /// Point this machine's firmware at the installed system's default entry,
@@ -73,7 +153,7 @@ pub(crate) fn point_firmware(default_entry: &str) -> Result<()> {
             "recab: note: this machine runs its own A/B installation, so its firmware variables were left as they are; \
 the installed system boots '{default_entry}' from its own loader.conf"
         );
-    } else if host.firmware_writable() {
+    } else if host.firmware_unwritable().is_none() {
         host.point_firmware_at(default_entry).with_context(|| {
             format!("pointing systemd-boot's firmware variables at '{default_entry}'")
         })?;

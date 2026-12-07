@@ -1,6 +1,7 @@
-//! The installed ESP, which recab alone writes: systemd-boot's EFI binary
-//! (copied from the target), loader.conf, the boot entries and each entry's
-//! kernel directory; which root is the boot default and which, if any, is
+//! The installed ESP's boot entries, which recab alone writes for an A/B
+//! system: loader.conf, the entries and each entry's kernel directory
+//! (systemd-boot itself, its fallback copy and the firmware boot entry are
+//! recboot's); which root is the boot default and which, if any, is
 //! picked for the next boot only.
 //!
 //! systemd-boot boots, in order: `LoaderEntryOneShot` (once; it removes the
@@ -12,7 +13,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
 
-use crate::efivars::{EfiVars, Var};
+use recboot::vars::{Efi, LoaderVar};
 use crate::entry::{
     cmdline_root, cmdline_root_text, entry_file, entry_name, layout_name, loader_default,
     loader_with_default, shipped_entry_name, slot_of_entry, slot_title, Entry, ENTRIES_DIR,
@@ -22,23 +23,31 @@ use crate::error::{classified, refuse, ErrorClass};
 use crate::target::{partuuid, Kind, Target};
 use crate::Slot;
 
-/// Where the target ships systemd-boot's EFI binaries, relative to its root.
-const SYSTEMD_BOOT_SOURCE_DIR: &str = "usr/lib/systemd/boot/efi";
-/// systemd-boot's EFI binary per firmware architecture suffix, and the
-/// firmware's default loader name for it (`EFI/BOOT/BOOT<ARCH>.EFI`).
-const SYSTEMD_BOOT_ARCHES: &[(&str, &str)] = &[("x64", "BOOTX64.EFI"), ("aa64", "BOOTAA64.EFI")];
+/// What the boot loader starts by default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Default {
+    /// A root of this layout whose entry and files are on the ESP.
+    Root(Slot),
+    /// Another system's entry, which exists on the ESP.
+    Foreign(String),
+    /// Nothing that can boot: systemd-boot falls back to some entry.
+    None,
+}
 
 /// The ESP and boot selection of the system the run looks at.
 pub(crate) struct Esp {
     target: Target,
-    vars: EfiVars,
+    vars: Efi,
     prefix: String,
 }
 
 impl Esp {
     pub fn new(target: &Target) -> Result<Self> {
         Ok(Self {
-            vars: EfiVars::new(target.firmware.clone()),
+            vars: match &target.firmware {
+                Some(firmware) => Efi::at(firmware.efi_dir.clone(), firmware.efivars.clone()),
+                None => Efi::none(),
+            },
             prefix: target.entry_prefix()?,
             target: target.clone(),
         })
@@ -95,51 +104,89 @@ impl Esp {
         Ok(None)
     }
 
-    /// The root systemd-boot boots by default: the default variable's entry
-    /// when it can boot, else loader.conf's. `None` when that names no root
-    /// of this layout.
-    pub fn default_slot(&self) -> Result<Option<Slot>> {
+    /// What systemd-boot boots by default: the default variable's entry when
+    /// it can boot, else loader.conf's.
+    pub fn default(&self) -> Result<Default> {
         let conf = target_root::read_optional(&self.path(LOADER_CONF))?
             .as_deref()
             .and_then(loader_default);
-        for id in [self.vars.get(Var::Default)?, conf].into_iter().flatten() {
+        for id in [self.vars.loader_get(LoaderVar::Default)?, conf].into_iter().flatten() {
             match slot_of_entry(&self.prefix, &id) {
-                Some(slot) if self.missing_boot_file(slot)?.is_none() => return Ok(Some(slot)),
+                Some(slot) if self.missing_boot_file(slot)?.is_none() => return Ok(Default::Root(slot)),
                 Some(_) => {}
                 // An entry of another system that can boot is the default.
                 None if target_root::exists(&self.path(ENTRIES_DIR).join(entry_conf(&id)))? => {
-                    return Ok(None);
+                    return Ok(Default::Foreign(id));
                 }
                 None => {}
             }
         }
-        Ok(None)
+        Ok(Default::None)
+    }
+
+    /// The root systemd-boot boots by default; `None` when the default names
+    /// no root of this layout that can boot.
+    pub fn default_slot(&self) -> Result<Option<Slot>> {
+        Ok(match self.default()? {
+            Default::Root(slot) => Some(slot),
+            _ => None,
+        })
+    }
+
+    /// The title of `slot`'s entry, as the boot menu shows it.
+    pub fn title(&self, slot: Slot) -> Result<String> {
+        let os = self.target.os_name()?;
+        Ok(self
+            .entry(Some(slot))?
+            .and_then(|e| e.title())
+            .unwrap_or_else(|| slot_title(&os, slot, false)))
+    }
+
+    /// Why the firmware variables cannot be written here; `None` when they can.
+    pub fn firmware_unwritable(&self) -> Option<String> {
+        self.vars.can_write().err()
     }
 
     /// The root picked for the next boot only, if any.
     pub fn one_time_pick(&self) -> Result<Option<Slot>> {
         Ok(self
             .vars
-            .get(Var::OneShot)?
+            .loader_get(LoaderVar::OneShot)?
             .as_deref()
             .and_then(|id| slot_of_entry(&self.prefix, id)))
     }
 
     /// Make `slot` the boot default: loader.conf first, then the firmware's
-    /// default variable (when this machine's firmware variables can be
-    /// changed). When the variable cannot be written, it is removed so
-    /// loader.conf decides; only when neither works is the default left on
-    /// the variable's old entry, and that is a partial result.
+    /// default variable. When the variable cannot be written here, loader.conf
+    /// decides only while the variable is unset or names `slot` already: a
+    /// variable naming another entry wins over loader.conf in systemd-boot, so
+    /// nothing is written and that is a partial result. When the firmware refuses the write, the
+    /// variable is removed so loader.conf decides; only when neither works is
+    /// the default left on the variable's old entry, again a partial result.
     pub fn set_default(&self, slot: Slot) -> Result<()> {
         let id = self.id(slot);
-        self.write_loader_default(&id)?;
-        if self.vars.can_change().is_err() {
-            return Ok(());
+        // A variable that cannot be changed and names another entry wins over
+        // loader.conf: nothing is written, so loader.conf and the variable
+        // keep naming the same entry.
+        if let Err(why) = self.vars.can_write() {
+            if let Ok(Some(set)) = self.vars.loader_get(LoaderVar::Default) {
+                if set != id {
+                    return Err(classified(
+                        ErrorClass::PartialUpdate,
+                        format!(
+                            "the boot default was not changed: the firmware's LoaderEntryDefault names '{set}', wins over loader.conf, and cannot be changed here ({why}), so loader.conf was left naming the same entry. \
+Make efivarfs writable (`mount -o remount,rw /sys/firmware/efi/efivars`), then run 'recab keep'"
+                        ),
+                    ));
+                }
+            }
+            return self.write_loader_default(&id);
         }
-        let Err(write) = self.vars.set(Var::Default, Some(&id)) else {
+        self.write_loader_default(&id)?;
+        let Err(write) = self.vars.loader_set(LoaderVar::Default, Some(&id)) else {
             return Ok(());
         };
-        match self.vars.set(Var::Default, None) {
+        match self.vars.loader_set(LoaderVar::Default, None) {
             Ok(()) => {
                 eprintln!(
                     "recab: warning: the firmware refused LoaderEntryDefault ({write:#}); it was removed, so loader.conf's default '{id}' decides"
@@ -149,7 +196,8 @@ impl Esp {
             Err(remove) => Err(classified(
                 ErrorClass::PartialUpdate,
                 format!(
-                    "loader.conf now defaults to '{id}', but the firmware's LoaderEntryDefault could neither be set ({write:#}) nor removed ({remove:#}), and it still decides the default"
+                    "loader.conf now defaults to '{id}', but the firmware's LoaderEntryDefault could neither be set ({write:#}) nor removed ({remove:#}), and it still decides the default. \
+Make efivarfs writable, then run 'recab keep'"
                 ),
             )),
         }
@@ -253,23 +301,93 @@ impl Esp {
         Ok(done)
     }
 
-    /// Pick `slot` for the next boot only, or clear the pick (`None`).
+    /// Pick `slot` for the next boot only, or clear the pick (`None`). A
+    /// machine whose variables cannot be written is BackendUnavailable.
     pub fn set_one_time_pick(&self, slot: Option<Slot>) -> Result<()> {
-        self.vars.can_change()?;
+        if let Err(why) = self.vars.can_write() {
+            return Err(classified(ErrorClass::BackendUnavailable, why));
+        }
         let id = slot.map(|slot| self.id(slot));
-        self.vars.set(Var::OneShot, id.as_deref())
+        self.vars
+            .loader_set(LoaderVar::OneShot, id.as_deref())
+            .map_err(|err| crate::error::or_class(err, ErrorClass::BackendUnavailable))
     }
 
     /// Point this machine's firmware at entry `id`: the default variable
     /// names it and no one-time pick is left.
     pub fn point_firmware_at(&self, id: &str) -> Result<()> {
-        self.vars.set(Var::Default, Some(id))?;
-        self.vars.set(Var::OneShot, None)
+        self.vars
+            .loader_set(LoaderVar::Default, Some(id))
+            .and_then(|()| self.vars.loader_set(LoaderVar::OneShot, None))
+            .map_err(|err| crate::error::or_class(err, ErrorClass::BackendUnavailable))
     }
 
-    /// The firmware variables can be changed here.
-    pub fn firmware_writable(&self) -> bool {
-        self.vars.can_change().is_ok()
+
+
+    /// Rewrite `slot`'s two entries with or without [`TRIAL_OPTION`],
+    /// durably; only an entry that differs is written. Returns whether one was.
+    ///
+    /// [`TRIAL_OPTION`]: crate::entry::TRIAL_OPTION
+    fn set_trial(&self, slot: Slot, trial: bool) -> Result<bool> {
+        let mut changed = false;
+        for path in [self.shipped_path(slot), self.entry_path(Some(slot))] {
+            let Some(text) = target_root::read_optional(&path)? else {
+                continue;
+            };
+            let entry = Entry::parse(&text);
+            if entry.is_trial() == trial {
+                continue;
+            }
+            target_root::write_durable(&path, entry.with_trial(trial).render().as_bytes(), Some(0o644))
+                .with_context(|| format!("writing '{}'", path.display()))?;
+            changed = true;
+        }
+        if changed {
+            target_root::sync_dir(&self.path(ENTRIES_DIR))?;
+        }
+        Ok(changed)
+    }
+
+    /// Make `booted` the boot default in three durable steps: its entries
+    /// lose the trial option, the default changes, the other root's entries
+    /// get it. A crash between steps leaves an order the next `started`
+    /// repairs (see REQUIREMENTS REQ-6).
+    pub fn make_default(&self, booted: Slot) -> Result<()> {
+        self.set_trial(booted, false)?;
+        let changed = self.set_default(booted);
+        // The other root's entries get the trial option only once the booted
+        // root really is the default, or the real default would carry it.
+        // Otherwise the entries are put back by the trial rule.
+        if changed.is_err() || self.default_slot()? != Some(booted) {
+            if let Err(err) = self.reconcile_trial() {
+                eprintln!("recab: warning: the trial option could not be put back in order ({err:#})");
+            }
+            changed?;
+            return Err(classified(
+                ErrorClass::PartialUpdate,
+                format!(
+                    "loader.conf names root {booted}, but systemd-boot's default still is not root {booted} (the default variable or the entry's boot files decide otherwise), so root {}'s entries were left as they were. Run 'recab status' to see the default, then 'recab keep'",
+                    booted.other()
+                ),
+            ));
+        }
+        self.set_trial(booted.other(), true)?;
+        Ok(())
+    }
+
+    /// Make the entries match the trial rule: while a root of this layout is
+    /// the bootable default, its entries are plain and the other root's carry
+    /// the trial option; with no bootable A/B default, both stay plain (the
+    /// entry systemd-boot falls back to must keep its shell). Returns whether
+    /// an entry was rewritten.
+    pub fn reconcile_trial(&self) -> Result<bool> {
+        let default = self.default_slot()?;
+        let mut changed = false;
+        for slot in Slot::ALL {
+            let trial = default.is_some_and(|d| d != slot);
+            changed |= self.set_trial(slot, trial)?;
+        }
+        Ok(changed)
     }
 
     /// loader.conf with `id` as its default.
@@ -288,6 +406,8 @@ impl Esp {
     /// the ESP, then its entry: root by `uuid`, `options`. An entry names its
     /// files only once they are there. An A/B root gets two entries, its
     /// shipped-settings entry first and its normal entry as the last step.
+    /// `trial`: its entries carry the trial option (the other root is the
+    /// default).
     pub fn write_slot(
         &self,
         slot: Option<Slot>,
@@ -295,6 +415,7 @@ impl Esp {
         kernel: &Path,
         initrd: Option<&Path>,
         options: &str,
+        trial: bool,
     ) -> Result<()> {
         let dir_name = layout_name(&self.prefix, slot);
         let dir = self.path(&dir_name);
@@ -319,6 +440,7 @@ impl Esp {
             uuid,
             slot.map(|_| self.prefix.as_str()),
             options,
+            trial && slot.is_some(),
         );
         if let Some(slot) = slot {
             let path = self.shipped_path(slot);
@@ -350,6 +472,7 @@ impl Esp {
             &kernel,
             initrd.as_deref(),
             &entry.options(),
+            true,
         )
     }
 
@@ -378,54 +501,24 @@ impl Esp {
                 "root {from}'s entry loads '{shared}' from root {to}'s directory on the ESP, so root {to}'s boot files cannot be replaced without changing root {from}'s"
             )));
         }
-        self.write_slot(Some(to), to_uuid, kernel, Some(initrd), &entry.options())
+        self.write_slot(Some(to), to_uuid, kernel, Some(initrd), &entry.options(), true)
     }
 
-    /// Copy the target's own systemd-boot onto its ESP, under its own name
-    /// (`EFI/systemd/`) and as the firmware's default loader (`EFI/BOOT/`).
-    pub fn install_loader(&self) -> Result<()> {
-        let source_dir = self.target.root.join(SYSTEMD_BOOT_SOURCE_DIR);
-        let mut found = Vec::new();
-        for (arch, fallback) in SYSTEMD_BOOT_ARCHES {
-            let name = format!("systemd-boot{arch}.efi");
-            if target_root::exists(&source_dir.join(&name))? {
-                found.push((name, *fallback));
-            }
+    /// The ESP, checked at install level (a separate vfat mount with an ESP's
+    /// partition type; `type_any` skips the type), and its PARTUUID.
+    pub fn partition(&self, type_any: bool) -> Result<(recboot::esp::Partition, String)> {
+        let checked = recboot::esp::check(&self.target.esp, recboot::esp::Level::Install, type_any)
+            .map_err(|err| if recboot::is_refused(&err) { refuse(format!("{err:#}")) } else { err })?;
+        for warning in &checked.warnings {
+            eprintln!("recab: warning: {warning}");
         }
-        let [(name, fallback)] = found.as_slice() else {
-            return Err(refuse(format!(
-                "'{}' must hold systemd-boot for exactly one architecture",
-                source_dir.display()
-            )));
+        let uuid = match &checked.partition.partuuid {
+            Some(uuid) => uuid.clone(),
+            None => partuuid(&checked.partition.device)?,
         };
-        let source = source_dir.join(name);
-        for dest in [
-            self.path("EFI/systemd").join(name),
-            self.path("EFI/BOOT").join(fallback),
-        ] {
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("creating '{}'", parent.display()))?;
-            }
-            target_root::copy_durable(&source, &dest)?;
-        }
-        Ok(())
+        Ok((checked.partition, uuid))
     }
 
-    /// The ESP's PARTUUID; it must be a separately mounted vfat partition.
-    pub fn partition(&self) -> Result<String> {
-        let path = fs::canonicalize(&self.target.esp)?;
-        let table = self.target.mount_table()?;
-        let mount = target_root::mount_holding(&table, &path)?
-            .ok_or_else(|| refuse("the ESP is not mounted"))?;
-        if mount.mount_point != path || mount.fstype != "vfat" {
-            return Err(refuse(format!(
-                "'{}' must be a separately mounted vfat ESP",
-                path.display()
-            )));
-        }
-        partuuid(Path::new(&mount.source))
-    }
 
     /// The PARTUUID of the booted root: the kernel command line's `root=`,
     /// or the partition mounted at an install target.

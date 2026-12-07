@@ -4,7 +4,9 @@
 //! Before step 1, `recupdate check --json` names the newest release. When it
 //! is not newer than the booted root's, nothing is touched (`--reinstall`
 //! goes on). When the other root already holds it, unchanged since recab
-//! wrote it, with both entries, only step 5 runs. Otherwise the other root
+//! wrote it, with both entries, only step 5 runs. Otherwise the write rule
+//! applies (the booted root must be the boot default, or the other root
+//! unbootable; 'recab keep' overrides), and the other root
 //! must not have been changed by hand (`--discard-changes` overrides), and
 //! this computer's settings are saved as `before-<serial>` before step 2.
 //!
@@ -20,9 +22,14 @@
 //!    what the release ships and applies the runtime policy to that root.
 //! 4. The other root's kernel, initramfs and entry are written; the booted
 //!    root's entry and files are not touched.
-//! 5. `boot-other`: the next start uses the other root once. The existing
-//!    rule decides the rest: if it finishes starting it becomes the default,
-//!    otherwise the machine starts the previous root again.
+//! 5. The other root's checks (filesystem, slot marker, init, no unfinished
+//!    write; a problem ends the update as a partial update), then
+//!    `boot-other`: the next start uses the other root once. When the
+//!    firmware variables cannot be changed here, the `done` line says how to
+//!    pick it in the boot menu instead (`next_boot: choose-in-menu`). Then
+//!    REQ-6 decides: if it does not finish starting, the previous root starts
+//!    again; if it finishes with a service failing that worked on the
+//!    previous root, it is held back; otherwise it becomes the default.
 //!
 //! Nothing before step 5 touches the booted root, its entry or the boot
 //! default. A failure leaves the other root without a boot entry; the next
@@ -42,7 +49,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::ab::{copy_locked, pick_other, Running};
+use crate::ab::{copy_locked, pick_other, Picked, Running};
 use crate::entry::{INITRD_FILE, KERNEL_FILE};
 use crate::error::{classified, or_class, refuse, ErrorClass};
 use crate::other::OTHER_MOUNT;
@@ -84,21 +91,77 @@ pub struct Updated {
     /// The root that keeps running until the reboot (and starts again if
     /// the updated one does not finish starting).
     pub previous: Slot,
+    /// How the updated root starts: `picked` (for the next boot, once) or
+    /// `choose-in-menu` (the firmware variables cannot be changed here; the
+    /// person picks it, as `menu` says). `None` when up to date.
+    pub next_boot: Option<String>,
+    /// The boot-menu way, with `choose-in-menu`.
+    pub menu: Option<String>,
 }
 
-/// How `update` reports: human lines, or the JSON lines of §10 on stdout.
+/// One line of `recab update --json` on stdout.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum UpdateLine {
+    /// recab's step `n` of `of` begins.
+    Step { n: u32, of: u32, text: String },
+    /// A fact about the run.
+    Note { text: String },
+    /// The settings that hide what release `version` ships.
+    HiddenSettings {
+        version: String,
+        entries: Vec<HiddenSetting>,
+    },
+    /// A progress line of recupdate or Recipe, passed through as it came,
+    /// with `source` (the program's file name) added.
+    Progress {
+        source: String,
+        #[serde(flatten)]
+        #[cfg_attr(feature = "contracts", schemars(with = "serde_json::Map<String, serde_json::Value>"))]
+        rest: serde_json::Map<String, serde_json::Value>,
+    },
+    /// The update finished.
+    Done {
+        restart_needed: bool,
+        up_to_date: bool,
+        version: String,
+        serial: u64,
+        /// The root that holds the release.
+        root: Slot,
+        /// The root that keeps running until the restart.
+        previous: Slot,
+        /// `picked`, `choose-in-menu`, or `None` when up to date.
+        next_boot: Option<String>,
+        /// The boot-menu way, with `choose-in-menu`.
+        menu: Option<String>,
+    },
+    /// The update failed; the error's class and exit status.
+    Failed {
+        error: String,
+        class: Option<ErrorClass>,
+        code: u8,
+    },
+}
+
+/// How `update` reports: human lines, or [`UpdateLine`]s on stdout.
 #[derive(Clone, Copy)]
 pub struct Reporter {
     pub json: bool,
 }
 
 impl Reporter {
+    fn line(self, line: &UpdateLine) {
+        println!("{}", serde_json::to_string(line).expect("plain data"));
+    }
+
     fn step(self, n: u32, text: &str) {
         if self.json {
-            println!(
-                "{}",
-                serde_json::json!({"event": "step", "n": n, "of": STEPS, "text": text})
-            );
+            self.line(&UpdateLine::Step {
+                n,
+                of: STEPS,
+                text: text.to_string(),
+            });
         } else {
             println!("Step {n} of {STEPS}: {text}");
         }
@@ -107,7 +170,9 @@ impl Reporter {
     /// A fact about the run.
     fn note(self, text: &str) {
         if self.json {
-            println!("{}", serde_json::json!({"event": "note", "text": text}));
+            self.line(&UpdateLine::Note {
+                text: text.to_string(),
+            });
         } else {
             println!("{text}");
         }
@@ -116,10 +181,10 @@ impl Reporter {
     /// The settings that hide what release `version` ships.
     fn hidden_settings(self, version: &str, entries: &[HiddenSetting]) {
         if self.json {
-            println!(
-                "{}",
-                serde_json::json!({"event": "hidden_settings", "version": version, "entries": entries})
-            );
+            self.line(&UpdateLine::HiddenSettings {
+                version: version.to_string(),
+                entries: entries.to_vec(),
+            });
         } else if !entries.is_empty() {
             let paths = entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>();
             println!(
@@ -133,16 +198,16 @@ impl Reporter {
     /// The last line of a finished update.
     pub fn done(self, updated: &Updated) {
         if self.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "event": "done",
-                    "restart_needed": !updated.up_to_date,
-                    "up_to_date": updated.up_to_date,
-                    "version": updated.version,
-                    "serial": updated.serial,
-                })
-            );
+            self.line(&UpdateLine::Done {
+                restart_needed: !updated.up_to_date,
+                up_to_date: updated.up_to_date,
+                version: updated.version.clone(),
+                serial: updated.serial,
+                root: updated.root,
+                previous: updated.previous,
+                next_boot: updated.next_boot.clone(),
+                menu: updated.menu.clone(),
+            });
         } else if updated.up_to_date {
             println!(
                 "{} {} is up to date. Root {}{} was not touched. 'recab update --reinstall' applies the release again.",
@@ -152,11 +217,22 @@ impl Reporter {
                 if updated.other_is_previous { " (the previous system)" } else { "" }
             );
         } else {
-            println!(
-                "Root {} holds release {} (serial {}) and starts at the next boot, once. Reboot when ready. \
-If it finishes starting it becomes the boot default; if it does not, the machine starts root {} again.",
-                updated.root, updated.version, updated.serial, updated.previous
+            let promise = format!(
+                "If it does not finish starting, the computer starts root {prev} again on its own. \
+If it finishes starting with a service failing that worked on root {prev}, it stays running but is not kept: \
+the next start goes back to root {prev}, unless you choose to keep it ('recab keep').",
+                prev = updated.previous
             );
+            match &updated.menu {
+                Some(menu) => println!(
+                    "Root {} holds release {} (serial {}). It was not picked for the next boot: {menu} {promise}",
+                    updated.root, updated.version, updated.serial
+                ),
+                None => println!(
+                    "Root {} holds release {} (serial {}) and starts at the next boot, once. Reboot when ready. {promise}",
+                    updated.root, updated.version, updated.serial
+                ),
+            }
         }
     }
 
@@ -164,8 +240,11 @@ If it finishes starting it becomes the boot default; if it does not, the machine
     /// printed on stderr as for every command).
     pub fn failed(self, err: &anyhow::Error) {
         if self.json {
-            let line = format!("{err:#}").replace('\n', " ");
-            println!("{}", serde_json::json!({"event": "failed", "error": line}));
+            self.line(&UpdateLine::Failed {
+                error: format!("{err:#}").replace('\n', " "),
+                class: crate::error::error_class(err),
+                code: crate::error::stable_exit_code(err),
+            });
         }
     }
 }
@@ -223,6 +302,10 @@ fn run(
     mut event: impl FnMut(&serde_json::Value),
 ) -> Result<()> {
     let shown = format!("{command:?}");
+    let source = Path::new(command.get_program())
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -239,7 +322,13 @@ fn run(
             Some(value) => match value["event"].as_str() {
                 Some("progress") => {
                     if report.json {
-                        println!("{line}");
+                        let mut rest = value.as_object().cloned().unwrap_or_default();
+                        rest.remove("event");
+                        rest.remove("source");
+                        report.line(&UpdateLine::Progress {
+                            source: source.clone(),
+                            rest,
+                        });
                     }
                 }
                 Some("step") => {
@@ -508,12 +597,6 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     let running = Running::read()?;
     let lock = running.target.lock()?;
     let (from, to) = (running.booted, running.other());
-    if !running.esp.firmware_writable() {
-        return Err(classified(
-            ErrorClass::BackendUnavailable,
-            "the firmware's boot variables cannot be changed here, so the updated root could not be picked for the next boot",
-        ));
-    }
 
     let programs = Programs {
         recupdate: resolve("recupdate")?,
@@ -524,14 +607,22 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     let other_is_previous = record
         .as_ref()
         .is_some_and(|r| r.holds == Some(Holds::Previous));
-    let updated = |version: String, serial: u64, up_to_date: bool| Updated {
-        up_to_date,
+    let updated = |version: String, serial: u64, picked: Option<Picked>| Updated {
+        up_to_date: picked.is_none(),
         os_name: os_name.clone(),
         other_is_previous,
         version,
         serial,
         root: to,
         previous: from,
+        next_boot: picked.as_ref().map(|p| match p {
+            Picked::Next(_) => "picked".to_string(),
+            Picked::ChooseInMenu(_) => "choose-in-menu".to_string(),
+        }),
+        menu: match picked {
+            Some(Picked::ChooseInMenu(text)) => Some(text),
+            _ => None,
+        },
     };
 
     // Rule 1: nothing newer.
@@ -543,7 +634,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
             return Ok(updated(
                 checked.installed.version,
                 checked.installed.serial,
-                true,
+                None,
             ));
         }
         None => checked.installed,
@@ -564,20 +655,15 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
                     "Root {to} already holds release {} (serial {}) and was not changed since; it is picked for the next boot.",
                     wanted.version, wanted.serial
                 ));
-                report.step(5, "Starting the other root at the next boot, once");
-                pick_other(&running).map_err(|err| {
-                    classified(
-                        ErrorClass::PartialUpdate,
-                        format!(
-                            "root {to} holds release {} and can be started, but it could not be picked for the next boot ({err:#}); run 'recab boot-other'",
-                            wanted.version
-                        ),
-                    )
-                })?;
-                return Ok(updated(wanted.version, wanted.serial, false));
+                let picked = start_once(report, &running, &wanted.version)?;
+                return Ok(updated(wanted.version, wanted.serial, Some(picked)));
             }
         }
     }
+
+    // The write rule: the other root is not written while it is the root
+    // that starts if the booted one fails.
+    crate::proven::require_proven(&running)?;
 
     // Rule 3: a root changed by hand is not overwritten.
     let guarded = crate::other_record::guard(&running, options.discard_changes)?;
@@ -664,15 +750,38 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         )
     })?;
 
-    report.step(5, "Starting the other root at the next boot, once");
-    pick_other(&running).map_err(|err| {
+    let picked = start_once(report, &running, &fetched.version)?;
+    Ok(updated(fetched.version, fetched.serial, Some(picked)))
+}
+
+/// Step 5: the other root's checks, then pick it for the next boot once
+/// (or the boot-menu way when the firmware variables cannot be changed).
+/// A problem found is a partial update: root `to` holds the release.
+fn start_once(report: Reporter, running: &Running, version: &str) -> Result<Picked> {
+    let to = running.other();
+    report.step(5, "Checking the other root and starting it at the next boot, once");
+    let partial = |what: String| {
         classified(
             ErrorClass::PartialUpdate,
             format!(
-                "root {to} holds release {} and can be started, but it could not be picked for the next boot ({err:#}); run 'recab boot-other'",
-                fetched.version
+                "root {to} holds release {version} and its boot entries, but {what}; it was not picked for the next boot"
             ),
         )
-    })?;
-    Ok(updated(fetched.version, fetched.serial, false))
+    };
+    let health = crate::proven::check_other(running)
+        .map_err(|err| partial(format!("its checks failed ({err:#})")))?;
+    for note in &health.notes {
+        report.note(note);
+    }
+    if !health.healthy {
+        return Err(partial(format!(
+            "its checks found problems: {}. After fixing them, 'recab boot-other' starts it once",
+            health.problems.join("; ")
+        )));
+    }
+    pick_other(running).map_err(|err| {
+        partial(format!(
+            "picking it failed ({err:#}); run 'recab boot-other'"
+        ))
+    })
 }

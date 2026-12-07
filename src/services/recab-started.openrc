@@ -12,6 +12,12 @@ error_log="/dev/kmsg"
 extra_commands="run_started"
 
 run_started() {
+    # Only an A/B root has the root marker; on a one-root system recab has
+    # nothing to judge.
+    if [ ! -e /usr/lib/recab/immutable ]; then
+        mark_service_inactive
+        return 0
+    fi
     "@RECAB@" started &
     started_pid=$!
     # Stopping the service also stops recab.

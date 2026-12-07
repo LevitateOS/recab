@@ -50,6 +50,13 @@
       },
       "type": "array"
     },
+    "failed_unlisted": {
+      "description": "Why the failed units or services could not be listed; `None` when\n`failed` is the whole list. An unreadable list proves nothing, so\n`recab started` counts it as a new failure.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "finished": {
       "description": "Startup ran to its end, healthy or not (`startup` is `running` or\n`failed`).",
       "type": "boolean"

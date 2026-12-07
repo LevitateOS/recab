@@ -25,7 +25,6 @@ mod booted;
 mod compare;
 #[cfg(feature = "contracts")]
 pub mod contract;
-mod efivars;
 mod entry;
 mod error;
 mod filesystem;
@@ -38,8 +37,10 @@ mod inventory;
 mod other;
 mod other_record;
 mod package;
+mod proven;
 mod runtime;
 mod settings;
+mod slot_b;
 mod sync;
 mod target;
 mod time;
@@ -51,7 +52,8 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use ab::{
-    boot_other, copy, started, status, Copied, CopyOptions, Started, Status, STATUS_SCHEMA_VERSION,
+    boot_other, copy, keep, started, status, BootOther, Copied, CopyOptions, Kept, Started, Status,
+    STATUS_SCHEMA_VERSION,
 };
 pub use compare::{
     compare, compare_roots, ComparedSystem, Comparison, Difference, DifferenceKind, FolderSize,
@@ -71,7 +73,8 @@ pub use settings::{
     SetAside, SettingsRequests,
 };
 pub use sync::SyncReport;
-pub use update::{update, Reporter, UpdateOptions, Updated};
+pub use proven::OtherHealth;
+pub use update::{update, Reporter, UpdateLine, UpdateOptions, Updated};
 
 /// Root identifier (A/B). Its one spelling (`A`, `B`) is used by the CLI
 /// and the JSON.

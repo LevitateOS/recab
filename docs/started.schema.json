@@ -11,6 +11,13 @@
           },
           "type": "array"
         },
+        "failed_unlisted": {
+          "description": "Why the failed units or services could not be listed; `None` when\n`failed` is the whole list. An unreadable list proves nothing, so\n`recab started` counts it as a new failure.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "finished": {
           "description": "Startup ran to its end, healthy or not (`startup` is `running` or\n`failed`).",
           "type": "boolean"
@@ -96,12 +103,27 @@
     "booted": {
       "$ref": "#/$defs/Slot"
     },
+    "entries_reconciled": {
+      "description": "A boot entry was written, rewritten or removed to match the rules\n(both entries per root, the trial option only on the non-default).",
+      "type": "boolean"
+    },
     "health": {
       "$ref": "#/$defs/Health"
+    },
+    "held_back": {
+      "description": "Startup finished on a root that is not the boot default, but a\nservice failed that did not fail at the default root's last good\nstart: the root stays running and is not made the default.",
+      "type": "boolean"
     },
     "made_default": {
       "description": "The booted root became the boot default.",
       "type": "boolean"
+    },
+    "new_failures": {
+      "description": "What failed that did not fail at the default root's last good start.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "recovery": {
       "description": "This boot uses the shipped settings (`recab.settings=temporary`): a\nrecovery boot. `started` only reported; it changed nothing.",
@@ -116,7 +138,10 @@
     "booted",
     "health",
     "made_default",
+    "held_back",
+    "new_failures",
     "restarting",
+    "entries_reconciled",
     "recovery"
   ],
   "title": "Started",

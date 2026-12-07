@@ -13,6 +13,7 @@ clap = { version = "4", features = ["derive"] }
 distro-profile = { path = "../../distro/profile" }
 target-root = { path = "../recstrap/target-root" }
 recpart = { path = "../recpart" }
+recboot = { path = "../recboot" }
 recinit = { path = "../recinit", default-features = false, features = ["inspect"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,3 +29,7 @@ tool-contract = { path = "../recstrap/tool-contract", optional = true }
 [features]
 # Derive the JSON Schemas of the JSON output (`cargo xtask gen`); the shipped tool does not need them.
 contracts = ["dep:schemars", "dep:tool-contract", "distro-profile/contracts"]
+
+[dev-dependencies]
+# tests/slot_b_guard.rs: the root B guard on loop disks (root only).
+tempfile = { workspace = true }

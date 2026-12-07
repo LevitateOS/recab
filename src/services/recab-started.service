@@ -6,6 +6,9 @@ DefaultDependencies=no
 Conflicts=shutdown.target
 Before=shutdown.target
 IgnoreOnIsolate=yes
+# Only an A/B root has the root marker; on a one-root system recab has
+# nothing to judge.
+ConditionPathExists=/usr/lib/recab/immutable
 
 [Service]
 Type=exec

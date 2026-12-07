@@ -59,20 +59,26 @@ pub struct Health {
     /// The units or services that failed (and, on OpenRC, crashed daemons),
     /// sorted, by bare name; listed even when startup did not finish.
     pub failed: Vec<String>,
+    /// Why the failed units or services could not be listed; `None` when
+    /// `failed` is the whole list. An unreadable list proves nothing, so
+    /// `recab started` counts it as a new failure.
+    pub failed_unlisted: Option<String>,
 }
 
 impl Health {
-    fn new(init: InitSystem, startup: Startup, state: String, mut failed: Vec<String>) -> Self {
+    fn new(init: InitSystem, startup: Startup, state: String, listed: Listed) -> Self {
+        let (mut failed, failed_unlisted) = listed;
         failed.sort();
         failed.dedup();
         let finished = matches!(startup, Startup::Running | Startup::Failed);
         Self {
-            schema_version: 1,
+            schema_version: 2,
             init,
             startup,
             finished,
             state,
             failed,
+            failed_unlisted,
         }
     }
 
@@ -85,10 +91,14 @@ impl Health {
             Startup::TimedOut => format!("did not finish starting within {}s", timeout.as_secs()),
             Startup::Inconclusive => format!("ended without a verdict ('{}')", self.state),
         };
-        if self.failed.is_empty() {
+        let how = if self.failed.is_empty() {
             how
         } else {
             format!("{how} (failed: {})", self.failed.join(", "))
+        };
+        match &self.failed_unlisted {
+            Some(why) => format!("{how} (the failed services could not be listed: {why})"),
+            None => how,
         }
     }
 }
@@ -113,13 +123,13 @@ pub(crate) fn health(target: &Target, timeout: Duration) -> Result<Health> {
             init,
             Startup::Inconclusive,
             "assessment stopped for shutdown".into(),
-            vec![],
+            (vec![], None),
         )),
         Err(e) if e.is::<AssessmentTimeout>() => Ok(Health::new(
             init,
             Startup::TimedOut,
             TIMED_OUT.into(),
-            vec![],
+            (vec![], None),
         )),
         other => other,
     }
@@ -272,7 +282,7 @@ fn systemd_startup(systemctl: &str, deadline: Instant) -> Result<Health> {
                 InitSystem::Systemd,
                 Startup::Inconclusive,
                 answer.into(),
-                vec![],
+                (vec![], None),
             ));
         }
         _ => anyhow::bail!(
@@ -283,7 +293,7 @@ fn systemd_startup(systemctl: &str, deadline: Instant) -> Result<Health> {
         ),
     };
     let failed = listed(systemd_failed_units(systemctl, deadline));
-    let startup = if startup == Startup::Running && !failed.is_empty() {
+    let startup = if startup == Startup::Running && (!failed.0.is_empty() || failed.1.is_some()) {
         Startup::Failed
     } else {
         startup
@@ -337,7 +347,7 @@ fn openrc_startup(target: &Target, deadline: Instant) -> Result<Health> {
                     && !openrc_running(target)? =>
             {
                 let failed = listed(openrc_failed(target, deadline));
-                let startup = if failed.is_empty() {
+                let startup = if failed.0.is_empty() && failed.1.is_none() {
                     Startup::Running
                 } else {
                     Startup::Failed
@@ -354,7 +364,7 @@ fn openrc_startup(target: &Target, deadline: Instant) -> Result<Health> {
                 startup,
                 level,
                 if startup == Startup::Inconclusive {
-                    vec![]
+                    (vec![], None)
                 } else {
                     listed(openrc_failed(target, deadline))
                 },
@@ -372,13 +382,20 @@ fn openrc_startup(target: &Target, deadline: Instant) -> Result<Health> {
     }
 }
 
-/// The failed services, or none when they cannot be listed: the list only
-/// informs, the startup verdict decides.
-fn listed(result: Result<Vec<String>>) -> Vec<String> {
-    result.unwrap_or_else(|err| {
-        eprintln!("recab: warning: listing the failed services failed: {err:#}");
-        Vec::new()
-    })
+/// The failed services, and why they could not be listed.
+type Listed = (Vec<String>, Option<String>);
+
+/// The failed services; when they cannot be listed, none and the reason:
+/// an unreadable list is not a healthy one (`recab started` holds the
+/// default back on it).
+fn listed(result: Result<Vec<String>>) -> Listed {
+    match result {
+        Ok(failed) => (failed, None),
+        Err(err) => {
+            eprintln!("recab: warning: listing the failed services failed: {err:#}");
+            (Vec::new(), Some(format!("{err:#}")))
+        }
+    }
 }
 
 /// The service names in `dir` (a runlevel or an OpenRC state directory).
