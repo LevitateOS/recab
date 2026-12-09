@@ -13,15 +13,15 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
 
-use recboot::vars::{Efi, LoaderVar};
 use crate::entry::{
     cmdline_root, cmdline_root_text, entry_file, entry_name, layout_name, loader_default,
-    loader_with_default, shipped_entry_name, slot_of_entry, slot_title, Entry, ENTRIES_DIR,
-    INITRD_FILE, KERNEL_FILE, LOADER_CONF,
+    loader_with_default, safe_entry_name, safe_title, shipped_entry_name, slot_of_entry,
+    slot_title, Entry, ENTRIES_DIR, INITRD_FILE, KERNEL_FILE, LOADER_CONF,
 };
 use crate::error::{classified, refuse, ErrorClass};
 use crate::target::{partuuid, Kind, Target};
 use crate::Slot;
+use recboot::vars::{Efi, LoaderVar};
 
 /// What the boot loader starts by default.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,9 +67,22 @@ impl Esp {
             .join(shipped_entry_name(&self.prefix, slot))
     }
 
+    /// `slot`'s safe-graphics entry file.
+    fn safe_path(&self, slot: Slot) -> std::path::PathBuf {
+        self.path(ENTRIES_DIR)
+            .join(safe_entry_name(&self.prefix, slot))
+    }
+
     /// `slot`'s shipped-settings entry, if it exists.
     pub fn shipped_entry(&self, slot: Slot) -> Result<Option<Entry>> {
         Ok(target_root::read_optional(&self.shipped_path(slot))?
+            .as_deref()
+            .map(Entry::parse))
+    }
+
+    /// `slot`'s safe-graphics entry, if it exists.
+    pub fn safe_entry(&self, slot: Slot) -> Result<Option<Entry>> {
+        Ok(target_root::read_optional(&self.safe_path(slot))?
             .as_deref()
             .map(Entry::parse))
     }
@@ -110,9 +123,14 @@ impl Esp {
         let conf = target_root::read_optional(&self.path(LOADER_CONF))?
             .as_deref()
             .and_then(loader_default);
-        for id in [self.vars.loader_get(LoaderVar::Default)?, conf].into_iter().flatten() {
+        for id in [self.vars.loader_get(LoaderVar::Default)?, conf]
+            .into_iter()
+            .flatten()
+        {
             match slot_of_entry(&self.prefix, &id) {
-                Some(slot) if self.missing_boot_file(slot)?.is_none() => return Ok(Default::Root(slot)),
+                Some(slot) if self.missing_boot_file(slot)?.is_none() => {
+                    return Ok(Default::Root(slot))
+                }
                 Some(_) => {}
                 // An entry of another system that can boot is the default.
                 None if target_root::exists(&self.path(ENTRIES_DIR).join(entry_conf(&id)))? => {
@@ -203,10 +221,14 @@ Make efivarfs writable, then run 'recab keep'"
         }
     }
 
-    /// Remove `slot`'s two boot entries, the normal one first, so the root
+    /// Remove `slot`'s three boot entries, the normal one first, so the root
     /// cannot be started until they are written again.
     pub fn remove_entry(&self, slot: Slot) -> Result<()> {
-        for path in [self.entry_path(Some(slot)), self.shipped_path(slot)] {
+        for path in [
+            self.entry_path(Some(slot)),
+            self.shipped_path(slot),
+            self.safe_path(slot),
+        ] {
             match fs::remove_file(&path) {
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                     return Err(
@@ -220,22 +242,27 @@ Make efivarfs writable, then run 'recab keep'"
         Ok(())
     }
 
-    /// Both of `slot`'s entries exist and every file they load is on the
-    /// ESP: what a finished copy or update leaves.
+    /// All three of `slot`'s entries exist and every file they load is on
+    /// the ESP: what a finished copy or update leaves.
     pub fn bootable(&self, slot: Slot) -> Result<bool> {
         if self.missing_boot_file(slot)?.is_some() {
             return Ok(false);
         }
-        let Some(shipped) = self.shipped_entry(slot)? else {
-            return Ok(false);
-        };
-        let files = shipped.boot_files();
-        for file in &files {
-            if !target_root::exists(&self.path(file))? {
+        for entry in [self.shipped_entry(slot)?, self.safe_entry(slot)?] {
+            let Some(entry) = entry else {
+                return Ok(false);
+            };
+            let files = entry.boot_files();
+            if files.is_empty() {
                 return Ok(false);
             }
+            for file in &files {
+                if !target_root::exists(&self.path(file))? {
+                    return Ok(false);
+                }
+            }
         }
-        Ok(!files.is_empty())
+        Ok(true)
     }
 
     /// The check recab runs on itself after it wrote `slot`'s entries.
@@ -246,18 +273,20 @@ Make efivarfs writable, then run 'recab keep'"
         Err(classified(
             ErrorClass::PartialUpdate,
             format!(
-                "root {slot}'s two boot entries were written, but '{}' or '{}' is missing or loads a file the ESP lacks; run 'recab copy' again",
+                "root {slot}'s three boot entries were written, but '{}', '{}' or '{}' is missing or loads a file the ESP lacks; run 'recab copy' again",
                 self.entry_path(Some(slot)).display(),
-                self.shipped_path(slot).display()
+                self.shipped_path(slot).display(),
+                self.safe_path(slot).display()
             ),
         ))
     }
 
-    /// `recab started`: the booted root gets its shipped-settings entry when
-    /// it lacks one (a root written by an older recab), and its normal entry
-    /// when only the shipped one is left (it started, so it is whole). A
-    /// shipped-settings entry of the other root whose normal entry is gone is
-    /// removed: that root may be half-written. Returns what was done.
+    /// `recab started`: the booted root gets its shipped-settings and
+    /// safe-graphics entries when they lack one (a root written by an older
+    /// recab), and its normal entry when only the other two are left (it
+    /// started, so it is whole). A shipped-settings or safe-graphics entry
+    /// of the other root whose normal entry is gone is removed: that root
+    /// may be half-written. Returns what was done.
     pub fn reconcile_entries(&self, booted: Slot) -> Result<Vec<String>> {
         let os = self.target.os_name()?;
         let mut done = Vec::new();
@@ -286,14 +315,33 @@ Make efivarfs writable, then run 'recab keep'"
             }
             _ => {}
         }
-        let other = booted.other();
-        if self.entry(Some(other))?.is_none() && self.shipped_entry(other)?.is_some() {
-            let path = self.shipped_path(other);
-            fs::remove_file(&path).with_context(|| format!("removing '{}'", path.display()))?;
+        // The safe-graphics entry follows the normal one, whatever wrote it.
+        let normal = self.entry(Some(booted))?;
+        if let (Some(normal), None) = (&normal, self.safe_entry(booted)?) {
+            let path = self.safe_path(booted);
+            let entry = normal.as_safe(&safe_title(&os, booted), &self.prefix);
+            target_root::write_durable(&path, entry.render().as_bytes(), Some(0o644))
+                .with_context(|| format!("writing '{}'", path.display()))?;
             done.push(format!(
-                "removed root {other}'s shipped-settings entry {}, whose normal entry is gone",
+                "wrote root {booted}'s safe-graphics entry {}",
                 path.display()
             ));
+        }
+        let other = booted.other();
+        if self.entry(Some(other))?.is_none() {
+            for (kind, path) in [
+                ("shipped-settings", self.shipped_path(other)),
+                ("safe-graphics", self.safe_path(other)),
+            ] {
+                if target_root::exists(&path)? {
+                    fs::remove_file(&path)
+                        .with_context(|| format!("removing '{}'", path.display()))?;
+                    done.push(format!(
+                        "removed root {other}'s {kind} entry {}, whose normal entry is gone",
+                        path.display()
+                    ));
+                }
+            }
         }
         if !done.is_empty() {
             target_root::sync_dir(&self.path(ENTRIES_DIR))?;
@@ -322,15 +370,17 @@ Make efivarfs writable, then run 'recab keep'"
             .map_err(|err| crate::error::or_class(err, ErrorClass::BackendUnavailable))
     }
 
-
-
-    /// Rewrite `slot`'s two entries with or without [`TRIAL_OPTION`],
+    /// Rewrite `slot`'s three entries with or without [`TRIAL_OPTION`],
     /// durably; only an entry that differs is written. Returns whether one was.
     ///
     /// [`TRIAL_OPTION`]: crate::entry::TRIAL_OPTION
     fn set_trial(&self, slot: Slot, trial: bool) -> Result<bool> {
         let mut changed = false;
-        for path in [self.shipped_path(slot), self.entry_path(Some(slot))] {
+        for path in [
+            self.safe_path(slot),
+            self.shipped_path(slot),
+            self.entry_path(Some(slot)),
+        ] {
             let Some(text) = target_root::read_optional(&path)? else {
                 continue;
             };
@@ -338,8 +388,12 @@ Make efivarfs writable, then run 'recab keep'"
             if entry.is_trial() == trial {
                 continue;
             }
-            target_root::write_durable(&path, entry.with_trial(trial).render().as_bytes(), Some(0o644))
-                .with_context(|| format!("writing '{}'", path.display()))?;
+            target_root::write_durable(
+                &path,
+                entry.with_trial(trial).render().as_bytes(),
+                Some(0o644),
+            )
+            .with_context(|| format!("writing '{}'", path.display()))?;
             changed = true;
         }
         if changed {
@@ -360,7 +414,9 @@ Make efivarfs writable, then run 'recab keep'"
         // Otherwise the entries are put back by the trial rule.
         if changed.is_err() || self.default_slot()? != Some(booted) {
             if let Err(err) = self.reconcile_trial() {
-                eprintln!("recab: warning: the trial option could not be put back in order ({err:#})");
+                eprintln!(
+                    "recab: warning: the trial option could not be put back in order ({err:#})"
+                );
             }
             changed?;
             return Err(classified(
@@ -403,9 +459,10 @@ Make efivarfs writable, then run 'recab keep'"
     }
 
     /// Write the kernel (and initramfs) into the layout's own directory on
-    /// the ESP, then its entry: root by `uuid`, `options`. An entry names its
-    /// files only once they are there. An A/B root gets two entries, its
-    /// shipped-settings entry first and its normal entry as the last step.
+    /// the ESP, then its entries: root by `uuid`, `options`. An entry names its
+    /// files only once they are there. An A/B root gets three entries, the
+    /// safe-graphics entry first, then the shipped-settings entry, and the
+    /// normal entry as the last step.
     /// `trial`: its entries carry the trial option (the other root is the
     /// default).
     pub fn write_slot(
@@ -443,6 +500,10 @@ Make efivarfs writable, then run 'recab keep'"
             trial && slot.is_some(),
         );
         if let Some(slot) = slot {
+            let path = self.safe_path(slot);
+            let safe = entry.as_safe(&safe_title(&os, slot), &self.prefix);
+            target_root::write_durable(&path, safe.render().as_bytes(), Some(0o644))
+                .with_context(|| format!("writing '{}'", path.display()))?;
             let path = self.shipped_path(slot);
             let shipped = entry.as_kind(&slot_title(&os, slot, true), &self.prefix, true);
             target_root::write_durable(&path, shipped.render().as_bytes(), Some(0o644))
@@ -453,6 +514,41 @@ Make efivarfs writable, then run 'recab keep'"
             .with_context(|| format!("writing '{}'", path.display()))?;
         target_root::sync_dir(&dir)?;
         Ok(())
+    }
+
+    /// Refuse before writing boot files when the ESP lacks room for
+    /// `needed` bytes: twice that (a durable write keeps a temporary copy
+    /// beside the file) plus room for the entries. Nothing is changed.
+    pub fn require_esp_room(&self, needed: u64) -> Result<()> {
+        let free = recboot::esp::free_bytes(&self.target.esp)?;
+        let want = needed.saturating_mul(2).saturating_add(64 * 1024);
+        if free < want {
+            return Err(refuse(format!(
+                "the ESP at '{}' has {free} bytes free, but writing the boot files needs {want}; nothing was changed. \
+Free space on the ESP (remove the kernel directory of a root that no longer exists, for example 'rm -r /boot/<id>-a' for a removed install), then run the command again",
+                self.target.esp.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The size of `slot`'s boot files on the ESP, for the room check before
+    /// they are replaced.
+    pub fn boot_file_sizes(&self, slot: Slot) -> Result<u64> {
+        let mut total = 0;
+        if let Some(entry) = self.entry(Some(slot))? {
+            for file in entry.boot_files() {
+                total += fs::metadata(self.path(&file))
+                    .with_context(|| {
+                        format!(
+                            "reading '{}' for the ESP room check",
+                            self.path(&file).display()
+                        )
+                    })?
+                    .len();
+            }
+        }
+        Ok(total)
     }
 
     /// Give `to` the boot files `from` boots (its kernel, initramfs and
@@ -501,14 +597,27 @@ Make efivarfs writable, then run 'recab keep'"
                 "root {from}'s entry loads '{shared}' from root {to}'s directory on the ESP, so root {to}'s boot files cannot be replaced without changing root {from}'s"
             )));
         }
-        self.write_slot(Some(to), to_uuid, kernel, Some(initrd), &entry.options(), true)
+        self.write_slot(
+            Some(to),
+            to_uuid,
+            kernel,
+            Some(initrd),
+            &entry.options(),
+            true,
+        )
     }
 
     /// The ESP, checked at install level (a separate vfat mount with an ESP's
     /// partition type; `type_any` skips the type), and its PARTUUID.
     pub fn partition(&self, type_any: bool) -> Result<(recboot::esp::Partition, String)> {
         let checked = recboot::esp::check(&self.target.esp, recboot::esp::Level::Install, type_any)
-            .map_err(|err| if recboot::is_refused(&err) { refuse(format!("{err:#}")) } else { err })?;
+            .map_err(|err| {
+                if recboot::is_refused(&err) {
+                    refuse(format!("{err:#}"))
+                } else {
+                    err
+                }
+            })?;
         for warning in &checked.warnings {
             eprintln!("recab: warning: {warning}");
         }
@@ -518,7 +627,6 @@ Make efivarfs writable, then run 'recab keep'"
         };
         Ok((checked.partition, uuid))
     }
-
 
     /// The PARTUUID of the booted root: the kernel command line's `root=`,
     /// or the partition mounted at an install target.

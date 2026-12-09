@@ -132,7 +132,7 @@ pub struct Event {
 }
 
 /// Set up a freshly installed system: for A/B, root B becomes a copy of
-/// root A, both boot entries are written and A is the default; for a
+/// root A, the boot entries are written and A is the default; for a
 /// mutable install, its one entry.
 pub fn init(request: &InitRequest) -> Result<()> {
     target::require_root("init")?;

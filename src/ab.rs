@@ -183,7 +183,10 @@ pub fn status() -> Result<Status> {
             .map_or_else(|| "unknown".to_string(), |s| s.verdict.clone()),
         new_failures: state.map(|s| s.new_failures).unwrap_or_default(),
         other_healthy: health.as_ref().map(|h| h.healthy),
-        other_problems: health.as_ref().map(|h| h.problems.clone()).unwrap_or_default(),
+        other_problems: health
+            .as_ref()
+            .map(|h| h.problems.clone())
+            .unwrap_or_default(),
         other_notes: health.map(|h| h.notes).unwrap_or_default(),
     })
 }
@@ -222,12 +225,14 @@ fn say(quiet: bool, text: &str) {
 
 /// Make the other root a copy of the booted root, and its boot files the
 /// booted root's. Works when the other root is stale, damaged or cannot be
-/// mounted or read: then its filesystem is created anew and filled.
+/// mounted or read: then its filesystem is created anew and filled. A
+/// filesystem that is not this installation's ext4 is never reformatted
+/// without `--fresh`.
 ///
 /// First the guard: a root changed by hand since recab or Recipe last wrote
 /// it is not overwritten without `--discard-changes`. Then everything is
-/// read and checked before anything is written. Then the other root's two
-/// boot entries are removed, the copy is made, and the entries are written
+/// read and checked before anything is written. Then the other root's boot
+/// entries are removed, the copy is made, and the entries are written
 /// back as the last step: a copy that did not finish cannot be started. An
 /// error about the booted root, or a copy that does not fit even a new
 /// filesystem, leaves the other root as it was. At the end the record says
@@ -269,10 +274,11 @@ enum Plan {
 }
 
 /// [`copy`] after the guard, with the recab lock held by the caller: read
-/// and plan, remove both entries, write (creating the filesystem anew when
-/// what the other root holds stops the copy, at plan or at write time,
-/// once), apply the runtime policy to the other root, write both entries.
-/// The record is the caller's.
+/// and plan, refuse a foreign filesystem without `--fresh`, check the ESP
+/// has room for the boot files, remove the entries, write (creating the
+/// filesystem anew when what the other root holds stops the copy, at plan
+/// or at write time, once), apply the runtime policy to the other root,
+/// write the entries. The record is the caller's.
 pub(crate) fn copy_locked(
     running: &Running,
     guarded: &Guarded,
@@ -372,6 +378,19 @@ pub(crate) fn copy_locked(
             return Err(err);
         }
     };
+
+    // A filesystem that is not this installation's ext4 may be someone's
+    // files (reformatting in place keeps the PARTUUID): refuse before
+    // anything is removed or written, unless `--fresh` names the erase.
+    // An unreadable blkid and an ext4 pass, here and below.
+    if matches!(plan, Plan::Recreate(_)) && !fresh {
+        crate::other::require_fresh_or_ext4(&device, to)?;
+    }
+    // The ESP must hold the boot files before the entries go: refuse before
+    // anything is removed or written.
+    running
+        .esp
+        .require_esp_room(running.esp.boot_file_sizes(from)?)?;
 
     crate::proven::forget_health();
     crate::other_record::begin_overwrite(running)?;
@@ -685,7 +704,13 @@ pub fn started(timeout: Duration) -> Result<Started> {
     verdict.kept = kept;
     match health.startup {
         Startup::Running | Startup::Failed if is_default => {
-            verdict = finished(StartedState { verdict: "default".into(), ..verdict }, &health);
+            verdict = finished(
+                StartedState {
+                    verdict: "default".into(),
+                    ..verdict
+                },
+                &health,
+            );
             if let Err(err) = crate::proven::write_last_good(&running, &init, &health.failed) {
                 eprintln!("recab: warning: the baseline of this start could not be written: {err:#}");
             }

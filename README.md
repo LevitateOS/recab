@@ -113,7 +113,7 @@ with root A mounted at `/mnt`, its ESP at `/mnt/boot` and the shared `/var`
 partition at `/mnt/var`. `init` sets root A up for the locked boot (fstab,
 root marker, runtime policy), copies it to root B, writes systemd-boot (through
 recboot, into `EFI/<id>/`, with firmware boot entries when this machine's
-variables can be written), both entries and their kernels, and makes A the
+variables can be written), the boot entries and their kernels, and makes A the
 default. Before anything is written it checks that `/boot` is the ESP
 (`--esp-type-any` accepts a vfat partition of another type) and that root B
 is blank, the empty ext4 recpart made, or an earlier copy of this install

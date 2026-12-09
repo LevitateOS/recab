@@ -73,6 +73,9 @@ pub struct UpdateOptions {
     pub reinstall: bool,
     /// Overwrite the other root although it was changed by hand.
     pub discard_changes: bool,
+    /// Create the other root's filesystem anew in any case (also over a
+    /// filesystem that is not this installation's ext4).
+    pub fresh: bool,
 }
 
 /// What `recab update` installed, or that there was nothing newer.
@@ -695,6 +698,18 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     )
     .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
     let boot = unpack_boot(&fetched).map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
+    // The ESP must hold the new boot files: refuse before anything is
+    // copied, removed or written.
+    {
+        let need = fs::metadata(boot.kernel())
+            .and_then(|m| fs::metadata(boot.initrd()).map(|i| m.len() + i.len()))
+            .with_context(|| "reading the new boot files for the ESP room check")
+            .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
+        running
+            .esp
+            .require_esp_room(need)
+            .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
+    }
     for note in crate::settings::save_upper(&running.target, fetched.serial)
         .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?
     {
@@ -705,7 +720,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     copy_locked(
         &running,
         &guarded.quiet_about_previous(),
-        false,
+        options.fresh,
         report.json,
     )?;
     running

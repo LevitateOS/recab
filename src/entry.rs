@@ -64,6 +64,14 @@ pub fn shipped_entry_name(prefix: &str, slot: Slot) -> String {
     format!("{}-shipped.conf", layout_name(prefix, Some(slot)))
 }
 
+/// A root's safe-graphics entry in [`ENTRIES_DIR`], which starts it with
+/// `nomodeset` for displays that stay black otherwise
+/// (`<prefix>-a-safe.conf`). It changes nothing else: the same kernel,
+/// initramfs and settings as the normal entry.
+pub fn safe_entry_name(prefix: &str, slot: Slot) -> String {
+    format!("{}-safe.conf", layout_name(prefix, Some(slot)))
+}
+
 /// The title of a root's entry: `<OS> (root A)`, and for its second entry
 /// `<OS> (root A, shipped settings)`.
 pub(crate) fn slot_title(os: &str, slot: Slot, shipped: bool) -> String {
@@ -74,14 +82,25 @@ pub(crate) fn slot_title(os: &str, slot: Slot, shipped: bool) -> String {
     }
 }
 
+/// The title of a root's safe-graphics entry: `<OS> (root A, safe graphics)`.
+pub(crate) fn safe_title(os: &str, slot: Slot) -> String {
+    format!("{os} (root {slot}, safe graphics)")
+}
+
 /// The sort key of an A/B root's entries: every normal entry sorts before
-/// every shipped-settings entry.
+/// every safe-graphics entry, and every safe-graphics entry before every
+/// shipped-settings entry.
 fn sort_key(prefix: &str, shipped: bool) -> String {
     if shipped {
         format!("{prefix}-shipped")
     } else {
         prefix.to_string()
     }
+}
+
+/// The sort key of an A/B root's safe-graphics entries.
+fn safe_sort_key(prefix: &str) -> String {
+    format!("{prefix}-safe")
 }
 
 /// The root an entry id names, as systemd-boot matches ids: with or without
@@ -249,6 +268,36 @@ impl Entry {
         let mut lines = vec![
             format!("title {title}"),
             format!("sort-key {}", sort_key(prefix, shipped)),
+        ];
+        lines.extend(
+            self.lines
+                .iter()
+                .filter(|line| {
+                    !key_value(line)
+                        .is_some_and(|(key, _)| matches!(key, "title" | "sort-key" | "options"))
+                })
+                .cloned(),
+        );
+        lines.push(format!("options {}", options.join(" ")));
+        Self { lines }
+    }
+
+    /// This A/B root's entry as its safe-graphics entry: the safe title and
+    /// sort key, and the kernel options with `nomodeset` (a `nomodeset`
+    /// already there stays a single one). The same kernel, initramfs and
+    /// other options, so it boots like the normal entry on any display.
+    pub fn as_safe(&self, title: &str, prefix: &str) -> Self {
+        use recinit::installed::SETTINGS_TEMPORARY_OPTION;
+        let mut options = self
+            .options()
+            .split_whitespace()
+            .filter(|o| *o != SETTINGS_TEMPORARY_OPTION && *o != "nomodeset")
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        options.push("nomodeset".to_string());
+        let mut lines = vec![
+            format!("title {title}"),
+            format!("sort-key {}", safe_sort_key(prefix)),
         ];
         lines.extend(
             self.lines

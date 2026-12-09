@@ -592,8 +592,16 @@ pub(crate) fn save_upper(target: &Target, serial: u64) -> Result<Vec<String>> {
         )]);
     }
     let name = format!("{SETTINGS_SAVED_PREFIX}{serial}");
-    let saving = dir.join(format!("{SAVING_PREFIX}{name}"));
     let done = dir.join(&name);
+    // A re-run for the same release keeps the first snapshot: replacing it
+    // would overwrite the good pre-update settings with the current, possibly
+    // broken, ones, and delete the copy a restore comes from.
+    if target_root::exists(&done)? {
+        return Ok(vec![format!(
+            "The settings saved as {name} from the earlier run were kept ('recab settings restore {name}' brings them back); the current settings were not saved again."
+        )]);
+    }
+    let saving = dir.join(format!("{SAVING_PREFIX}{name}"));
     if target_root::exists(&saving)? {
         fs::remove_dir_all(&saving).with_context(|| format!("removing '{}'", saving.display()))?;
     }
@@ -612,9 +620,6 @@ pub(crate) fn save_upper(target: &Target, serial: u64) -> Result<Vec<String>> {
         set_attributes(&saving, &meta, &crate::filesystem::xattrs(&upper)?)?;
     }
     target_root::sync_dir(&saving)?;
-    if target_root::exists(&done)? {
-        fs::remove_dir_all(&done).with_context(|| format!("removing '{}'", done.display()))?;
-    }
     fs::rename(&saving, &done)
         .with_context(|| format!("renaming '{}' to '{}'", saving.display(), done.display()))?;
     target_root::sync_dir(&dir)?;
@@ -789,8 +794,9 @@ pub fn reset(paths: &[String]) -> Result<SettingsRequests> {
 }
 
 /// `recab settings restore before-<serial>`: at the next boot the saved
-/// upper replaces the current one, which is moved to the set-aside folder.
-/// Asks first; without a terminal it needs `yes`.
+/// upper is copied over the current one, which is moved to the set-aside
+/// folder; the saved copy stays, so it can be restored again. Asks first;
+/// without a terminal it needs `yes`.
 pub fn restore(name: &str, yes: bool) -> Result<SettingsRequests> {
     require_root("settings restore")?;
     let running = Running::read()?;
@@ -817,7 +823,7 @@ pub fn restore(name: &str, yes: bool) -> Result<SettingsRequests> {
     let question = format!(
         "Restoring {name} brings back the settings in /etc as they were before the update to release serial {} (saved {saved_at}). \
 At the next boot every change to /etc made since then is given up: a password changed since is the old one again, and \
-networks, users and other settings added since are gone. Nothing is deleted: the current settings are moved to {}/<boot id>/{SETTINGS_UPPER}.",
+networks, users and other settings added since are gone. The saved settings stay in place, so they can be restored again; the current settings are moved to {}/<boot id>/{SETTINGS_UPPER} (set-aside keeps the 5 newest folders).",
         chosen.serial,
         aside.display()
     );
@@ -843,7 +849,7 @@ networks, users and other settings added since are gone. Nothing is deleted: the
         .collect::<Vec<_>>();
     lines.push(format!("restore {name}"));
     let notes = vec![
-        format!("At the next boot the settings saved as {name} replace the current ones; the current ones are moved to {}/<boot id>/{SETTINGS_UPPER}.", aside.display()),
+        format!("At the next boot the settings saved as {name} are copied over the current ones and stay saved for another restore; the current ones are moved to {}/<boot id>/{SETTINGS_UPPER} (set-aside keeps the 5 newest folders).", aside.display()),
         "Restart when ready.".into(),
     ];
     write_requests(target, &lines, notes)

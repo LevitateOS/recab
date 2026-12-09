@@ -26,7 +26,7 @@ and B is locked, A unlocked; boot A and it reverses. No stored state decides
 this.
 
 **REQ-4. At installation the other root starts as a copy of the installed
-system.** `recab init` copies root A to root B, writes both boot entries and
+system.** `recab init` copies root A to root B, writes the boot entries and
 makes A the boot default. Root A's entries are plain; root B's carry the
 trial option (REQ-6).
 - Before it saves its record or writes anything, it checks that the
@@ -81,10 +81,18 @@ afterwards.
   what it holds stops the copy, or `--fresh` is given. What it holds stops
   the copy when something in it is in the way (found when planning, or when
   writing, after which the copy is made again once on the new filesystem) or
-  when the copy does not fit into it as it is but fits a new filesystem.
+  when the copy does not fit into it as it is but fits a new filesystem. A
+  filesystem that is not this installation's ext4 (a reformatted root B
+  keeps its PARTUUID, so blkid may show another type there) is never
+  reformatted without `--fresh`: the copy refuses, naming what it holds and
+  the way forward, before anything is removed or written.
 - First of all the write rule (REQ-9): while the booted root is not the boot
   default and the other root can be started, the copy refuses (exit 21).
-- The other root's two boot entries are removed before the first write and
+- Before the other root's entries go, the ESP must have room for the boot
+  files (twice their size plus room for the entries): otherwise the copy
+  refuses with the fact and the way forward, before anything is removed or
+  written.
+- The other root's three boot entries are removed before the first write and
   written back as the last step, so a copy that did not finish cannot be
   started. Running `recab copy` again finishes it. After writing them recab
   checks that both exist and load files that are on the ESP. Any failure
@@ -176,7 +184,8 @@ the boot default; REQ-6 decides what happens after the reboot.
   guard apply here, before step 1 (`--discard-changes` overrides the guard,
   `recab keep` the write rule).
 - After step 1 and before step 2, it saves a faithful copy of the stored
-  settings (REQ-8) as `before-<serial>`; the two newest are kept. The
+  settings (REQ-8) as `before-<serial>`; the two newest are kept, and a
+  re-run for the same serial keeps the first snapshot. The
   account files are copied under the account locks: glibc's
   `/etc/.pwd.lock` (shadow-utils, LevitateOS; waited for at most 15
   seconds) and busybox's `/etc/group+`, `/etc/gshadow+`, `/etc/passwd+`
@@ -190,9 +199,12 @@ the boot default; REQ-6 decides what happens after the reboot.
   and `initramfs.img`. These checks write only the release cache
   (`/var/cache/recupdate/<serial>/`) and `/run/recab/boot-files/`. A failure
   here leaves the other root, its entry and the boot default as they were.
+  After the fetch it checks the ESP has room for the new boot files (twice
+  their size plus room for the entries): without room it refuses with the
+  way forward before step 2, changing nothing.
 - Steps:
   1. fetch (`recupdate fetch`);
-  2. REQ-5's copy, then the other root's entry is removed again;
+  2. REQ-5's copy (with `--fresh` when given), then the other root's entries are removed again;
   3. `recipe --system apply-release <folder>`, with the recab lock passed to
      it; then recab lists the settings that hide what the new root ships
      (`hidden_settings`) and applies the runtime policy to the other root;
@@ -226,7 +238,8 @@ ships; recab reads it at `/run/recab/booted/etc`.
 - recab never writes the upper while it is mounted. The next boot applies
   what `recab settings reset PATH...` (set these aside, so the root's own
   files show) and `recab settings restore before-<serial>` (bring back the
-  settings `recab update` saved; the current ones are set aside) write into
+  settings `recab update` saved; the saved copy stays, so it can be used
+  again, and the current ones are set aside) write into
   `requests`. `restore` asks first; without a terminal it needs `--yes`.
 - Each A/B root has a second boot entry that starts it with the settings it
   ships plus the stored account files (`recab.settings=temporary`): the way
@@ -278,7 +291,7 @@ and is allowed. Every writer of the other root holds the recab lock.
 |---|---|
 | `recab status [--json]` | The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick, this boot's startup verdict and the other root's cached checks. |
 | `recab copy [--discard-changes] [--fresh]` | REQ-5. |
-| `recab update [--reinstall] [--discard-changes]` | REQ-7. |
+| `recab update [--reinstall] [--discard-changes] [--fresh]` | REQ-7. |
 | `recab settings reset PATH...` | REQ-8: at the next boot, these settings (relative to `/etc`, or absolute below it) go back to what the root ships. |
 | `recab settings restore before-<serial> [--yes]` | REQ-8: at the next boot, the settings saved before that update come back. |
 | `recab other-check [--pid N] [--by COMMAND]` | Recipe, before its first write into the other root: refuse by REQ-9; mark it changed by hand when it differs from the record; record `writing` with pid N (default: recab's parent process, the Recipe that runs it) and `by` (default: that process's command line). |
@@ -319,11 +332,13 @@ profile unavailable, 21 refused, 22 partly done).
   newer loader from the booted root there only after a proven boot
   (`recboot refresh --after-boot`, the `recboot-refresh` service). The ESP
   further holds `loader/loader.conf`, one kernel directory per
-  root (`<id>-a`, `<id>-b`) and two entries per root: `<id>-a.conf`
-  (title `<OS> (root A)`, `sort-key <id>`) and `<id>-a-shipped.conf` (title
+  root (`<id>-a`, `<id>-b`) and three entries per root: `<id>-a.conf`
+  (title `<OS> (root A)`, `sort-key <id>`), `<id>-a-safe.conf` (title
+  `<OS> (root A, safe graphics)`, `sort-key <id>-safe`, the same kernel,
+  initramfs and options plus `nomodeset`) and `<id>-a-shipped.conf` (title
   `<OS> (root A, shipped settings)`, `sort-key <id>-shipped`, the same
   kernel, initramfs and options plus `recab.settings=temporary`). A root's
-  two entries are removed together (the normal one first) and written
+  three entries are removed together (the normal one first) and written
   together (the normal one last). The entries of A and B are the same apart
   from the root they boot, apart from the trial option `rd.emergency=reboot`
   (REQ-6).

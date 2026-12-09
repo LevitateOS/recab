@@ -43,7 +43,8 @@ enum Command {
 
     /// Make the other root a copy of the booted root, boot files included.
     /// Creates its filesystem anew when it cannot be mounted or what it
-    /// holds stops the copy.
+    /// holds stops the copy. A filesystem that is not this installation's
+    /// ext4 is kept: pass --fresh to erase it.
     Copy {
         /// Overwrite the other root although it was changed by hand since
         /// recab or Recipe last wrote it.
@@ -66,6 +67,10 @@ enum Command {
         /// recab or Recipe last wrote it.
         #[arg(long)]
         discard_changes: bool,
+        /// Create the other root's filesystem anew in any case (also over a
+        /// filesystem that is not this installation's ext4).
+        #[arg(long)]
+        fresh: bool,
     },
 
     /// Change this computer's settings in /etc at the next boot.
@@ -137,7 +142,7 @@ enum Command {
     },
 
     /// Set up a freshly installed system: for A/B, root B becomes a copy of
-    /// root A, both boot entries are written and A is the default.
+    /// root A, its boot entries are written and A is the default.
     Init {
         /// The installed system's root, with its ESP at boot/ and its /var partition at var/.
         #[arg(long)]
@@ -176,7 +181,7 @@ enum Command {
         esp_type_any: bool,
     },
 
-    /// Check an A/B installation before finishing: both roots, both boot
+    /// Check an A/B installation before finishing: both roots, their boot
     /// entries and A the default.
     VerifyInstallation {
         /// The installed system's root, mounted as for init.
@@ -325,6 +330,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Update {
             reinstall,
             discard_changes,
+            fresh,
         } => {
             let report = recab::Reporter { json };
             let updated = recab::update(
@@ -332,6 +338,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 recab::UpdateOptions {
                     reinstall,
                     discard_changes,
+                    fresh,
                 },
             )?;
             report.done(&updated);
@@ -628,7 +635,7 @@ fn print_status(status: &Status) {
                     .as_deref()
                     .unwrap_or("the boot gave no reason")
             );
-            println!("  /etc is the root's own and read-only at this boot; the stored settings in {upper} are kept. Restart; if it stays locked, start the root's 'shipped settings' entry and repair {upper}.");
+            println!("  /etc is the root's own and read-only at this boot: accounts and passwords are the root's own as installed (users created and passwords changed since are missing at this boot). The stored settings in {upper} are kept. Restart; if it stays locked, start the root's 'shipped settings' entry and repair {upper}.");
         }
         Some(other) => println!("Settings in /etc: '{other}' (a word this recab does not know)"),
         None => println!("Settings in /etc: not reported by this boot's initramfs"),

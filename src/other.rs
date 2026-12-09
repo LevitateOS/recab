@@ -120,6 +120,36 @@ pub(crate) fn make_filesystem(device: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The other root's filesystem type and label from blkid (`None` when it has
+/// no signature at all). The type is lower case (`ext4`, `ntfs`, `swap`).
+pub(crate) fn filesystem_type(device: &Path) -> Result<(Option<String>, Option<String>)> {
+    let fs = target_root::blkid_tag(device, "TYPE")
+        .ok()
+        .flatten()
+        .map(|t| t.to_ascii_lowercase());
+    let label = target_root::blkid_tag(device, "LABEL").ok().flatten();
+    Ok((fs, label))
+}
+
+/// Refuse to create the other root `slot`'s filesystem anew when blkid shows
+/// a filesystem that is not the ext4 recab manages: reformatting the
+/// partition in place keeps its PARTUUID, so this may be someone's files,
+/// and `mkfs.ext4 -F` would erase them. An empty partition (no signature)
+/// and a damaged ext4 pass. `--fresh` is the explicit erase.
+pub(crate) fn require_fresh_or_ext4(device: &Path, slot: crate::Slot) -> Result<()> {
+    let (fs, label) = filesystem_type(device)?;
+    match fs.as_deref() {
+        None | Some("ext4") => Ok(()),
+        Some(other) => Err(refuse(format!(
+            "root {slot} ('{}') holds a {other} filesystem{}, not the ext4 filesystem of this installation. \
+'recab copy' and 'recab update' make the other root a copy of the booted root, erasing that filesystem. \
+Back up anything you keep there, then pass --fresh to create its filesystem anew",
+            device.display(),
+            label.map(|l| format!(" labelled '{l}'")).unwrap_or_default(),
+        ))),
+    }
+}
+
 /// A temporary mount, unmounted (and its directory removed) when dropped.
 pub(crate) struct Mounted {
     pub point: PathBuf,

@@ -113,13 +113,13 @@ pub(crate) fn install_loader(
     layout: &recboot::loader::Layout,
     partition: &recboot::esp::Partition,
 ) -> Result<()> {
+    let host = recboot::vars::Efi::system();
     let installed = layout
-        .install(&target.root, request.take_fallback)
+        .install(&target.root, &host, partition, request.take_fallback)
         .map_err(|err| if recboot::is_refused(&err) { refuse(format!("{err:#}")) } else { err })?;
     for note in &installed.notes {
         eprintln!("recab: {note}");
     }
-    let host = recboot::vars::Efi::system();
     let first = Installation::read(&Target::running()?)?.is_none();
     match layout.firmware(&host, partition, first) {
         Ok(recboot::firmware::EntryState::Ok { .. }) if !first => eprintln!(

@@ -1,6 +1,6 @@
 //! An A/B installation: its record (which partition is root A and which is
 //! root B), setting it up (`init`: root A as installed, root B a copy of it,
-//! both boot entries, A the default) and checking it (`verify-installation`).
+//! the boot entries, A the default) and checking it (`verify-installation`).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -347,6 +347,11 @@ pub fn verify(root: &Path) -> Result<VerifiedInstallation> {
         if entry.root_partuuid().as_deref() != Some(record.uuid(slot)) {
             return Err(refuse(format!(
                 "root {slot}'s entry boots another partition"
+            )));
+        }
+        if esp.safe_entry(slot)?.is_none() {
+            return Err(refuse(format!(
+                "root {slot} has no safe-graphics boot entry"
             )));
         }
         if let Some(missing) = esp.missing_boot_file(slot)? {
