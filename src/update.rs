@@ -52,7 +52,7 @@ use std::process::{Command, Stdio};
 
 use crate::ab::{copy_locked, pick_other, Picked, Running};
 use crate::entry::{INITRD_FILE, KERNEL_FILE};
-use crate::error::{classified, or_class, refuse, ErrorClass};
+use crate::error::{classified, error_class, or_class, refuse, ErrorClass};
 use crate::other::OTHER_MOUNT;
 use crate::other_record::Holds;
 use crate::settings::HiddenSetting;
@@ -156,7 +156,9 @@ pub struct Reporter {
 
 impl Reporter {
     fn line(self, line: &UpdateLine) {
-        println!("{}", serde_json::to_string(line).expect("plain data"));
+        // Never panics: a failed write means the front end is gone, which is
+        // itself a stop.
+        crate::stop::output(&serde_json::to_string(line).expect("plain data"));
     }
 
     fn step(self, n: u32, text: &str) {
@@ -167,7 +169,7 @@ impl Reporter {
                 text: text.to_string(),
             });
         } else {
-            println!("Step {n} of {STEPS}: {text}");
+            crate::stop::output(&format!("Step {n} of {STEPS}: {text}"));
         }
     }
 
@@ -178,7 +180,7 @@ impl Reporter {
                 text: text.to_string(),
             });
         } else {
-            println!("{text}");
+            crate::stop::output(text);
         }
     }
 
@@ -191,11 +193,11 @@ impl Reporter {
             });
         } else if !entries.is_empty() {
             let paths = entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>();
-            println!(
+            crate::stop::output(&format!(
                 "{} of your settings hide files release {version} ships: {}. Your versions stay in use; 'recab settings reset <path>' brings back the shipped file at the next boot.",
                 entries.len(),
                 paths.join(", ")
-            );
+            ));
         }
     }
 
@@ -213,13 +215,13 @@ impl Reporter {
                 menu: updated.menu.clone(),
             });
         } else if updated.up_to_date {
-            println!(
+            crate::stop::output(&format!(
                 "{} {} is up to date. Root {}{} was not touched. 'recab update --reinstall' applies the release again.",
                 updated.os_name,
                 updated.version,
                 updated.root,
                 if updated.other_is_previous { " (the previous system)" } else { "" }
-            );
+            ));
         } else {
             let promise = format!(
                 "If it does not finish starting, the computer starts root {prev} again on its own. \
@@ -228,14 +230,14 @@ the next start goes back to root {prev}, unless you choose to keep it ('recab ke
                 prev = updated.previous
             );
             match &updated.menu {
-                Some(menu) => println!(
+                Some(menu) => crate::stop::output(&format!(
                     "Root {} holds release {} (serial {}). It was not picked for the next boot: {menu} {promise}",
                     updated.root, updated.version, updated.serial
-                ),
-                None => println!(
+                )),
+                None => crate::stop::output(&format!(
                     "Root {} holds release {} (serial {}) and starts at the next boot, once. Reboot when ready. {promise}",
                     updated.root, updated.version, updated.serial
-                ),
+                )),
             }
         }
     }
@@ -294,12 +296,16 @@ struct Programs {
     recipe: PathBuf,
 }
 
-/// Run `command` with its stdout read line by line. A JSON `progress` line
-/// is passed through (JSON) or dropped (text); a JSON `step` line is shown
-/// indented (text) or dropped (JSON, where recab's own steps count); every
-/// other JSON object goes to `event`; any other line goes to stdout (text)
-/// or stderr (JSON). Stderr is recab's. Fails when the program does: with
-/// its `failed` line's error when it printed one.
+/// Run `command` with its stdout read line by line, and with null standard
+/// input: with `--stop-on-stdin-close` the command's own standard input is
+/// the stop pipe, and a child that inherited it would wait on it forever.
+/// A JSON `progress` line is passed through (JSON) or dropped (text); a JSON
+/// `step` line is shown indented (text) or dropped (JSON, where recab's own
+/// steps count); every other JSON object goes to `event`; any other line
+/// goes to stdout (text) or stderr (JSON). Stderr is recab's. Fails when the
+/// program does: with its `failed` line's error when it printed one. A stop
+/// asked while the child is silent signals it at once, so the check after
+/// its last line takes effect.
 fn run(
     report: Reporter,
     mut command: Command,
@@ -315,42 +321,54 @@ fn run(
         .stdout(Stdio::piped())
         .spawn()
         .with_context(|| format!("cannot run {shown}"))?;
+    crate::stop::set_child(Some(child.id()));
     let stdout = child.stdout.take().expect("stdout is piped");
-    let mut failure = None;
-    for line in BufReader::new(stdout).lines() {
-        let line = line.with_context(|| format!("reading the output of {shown}"))?;
-        let parsed = serde_json::from_str::<serde_json::Value>(&line)
-            .ok()
-            .filter(serde_json::Value::is_object);
-        match parsed {
-            Some(value) => match value["event"].as_str() {
-                Some("progress") => {
-                    if report.json {
-                        let mut rest = value.as_object().cloned().unwrap_or_default();
-                        rest.remove("event");
-                        rest.remove("source");
-                        report.line(&UpdateLine::Progress {
-                            source: source.clone(),
-                            rest,
-                        });
-                    }
-                }
-                Some("step") => {
-                    if !report.json {
-                        if let Some(text) = value["text"].as_str() {
-                            println!("  {text}");
+    // The child's `failed` line, when it printed one. Read in a closure so
+    // the pid slot below is cleared whatever the read says: a later stop
+    // must never signal a reused pid.
+    let read: Result<Option<String>> = (|| {
+        let mut failure = None;
+        for line in BufReader::new(stdout).lines() {
+            let line = line.with_context(|| format!("reading the output of {shown}"))?;
+            let parsed = serde_json::from_str::<serde_json::Value>(&line)
+                .ok()
+                .filter(serde_json::Value::is_object);
+            match parsed {
+                Some(value) => match value["event"].as_str() {
+                    Some("progress") => {
+                        if report.json {
+                            let mut rest = value.as_object().cloned().unwrap_or_default();
+                            rest.remove("event");
+                            rest.remove("source");
+                            report.line(&UpdateLine::Progress {
+                                source: source.clone(),
+                                rest,
+                            });
                         }
                     }
-                }
-                Some("failed") => {
-                    failure = value["error"].as_str().map(str::to_string);
-                }
-                _ => event(&value),
-            },
-            None if report.json => eprintln!("{line}"),
-            None => println!("{line}"),
+                    Some("step") => {
+                        if !report.json {
+                            if let Some(text) = value["text"].as_str() {
+                                crate::stop::output(&format!("  {text}"));
+                            }
+                        }
+                    }
+                    Some("failed") => {
+                        failure = value["error"].as_str().map(str::to_string);
+                    }
+                    _ => event(&value),
+                },
+                None if report.json => crate::stop::emit(&line),
+                None => crate::stop::output(&line),
+            }
         }
-    }
+        Ok(failure)
+    })();
+    crate::stop::set_child(None);
+    let failure = read?;
+    // A stop asked while the child was silent ends here, with the `stopped`
+    // class rather than the child's signal.
+    crate::stop::check()?;
     let status = child
         .wait()
         .with_context(|| format!("waiting for {shown}"))?;
@@ -593,8 +611,12 @@ fn unpack_boot(fetched: &Fetched) -> Result<BootFiles> {
 }
 
 /// A failure after the other root was changed: the booted root, its entry
-/// and the boot default are as they were.
+/// and the boot default are as they were. A stop asked on the way keeps its
+/// `stopped` class instead.
 fn other_left(to: Slot, err: anyhow::Error) -> anyhow::Error {
+    if error_class(&err) == Some(ErrorClass::Stopped) {
+        return err;
+    }
     classified(
         ErrorClass::PartialUpdate,
         format!(
@@ -683,6 +705,9 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     // Rule 3: a root changed by hand is not overwritten.
     let guarded = crate::other_record::guard(&running, options.discard_changes)?;
 
+    // A stop asked on the way takes effect between the steps; steps 4 and 5
+    // hold no check, so a stop asked there finishes the update instead.
+    crate::stop::check()?;
     report.step(
         1,
         &format!(
@@ -717,6 +742,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     }
 
     report.step(2, "Making the other root a copy of the booted root");
+    crate::stop::check()?;
     copy_locked(
         &running,
         &guarded.quiet_about_previous(),
@@ -735,6 +761,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
             programs.recipe.display()
         ),
     );
+    crate::stop::check()?;
     let mut command = Command::new(&programs.recipe);
     command
         .args(["--system", "apply-release"])
@@ -757,6 +784,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     }
 
     report.step(4, "Writing the other root's boot files");
+    crate::stop::check()?;
     let to_uuid = running.record.uuid(to).to_string();
     running
         .esp

@@ -173,11 +173,13 @@ impl Mounted {
 
 impl Drop for Mounted {
     fn drop(&mut self) {
+        // Never panics: at the end of a stopped compare the front end may be
+        // gone already.
         match unmount(&self.point) {
             Ok(()) => {
                 let _ = fs::remove_dir(&self.point);
             }
-            Err(err) => eprintln!("recab: warning: {err:#}"),
+            Err(err) => crate::stop::emit(&format!("recab: warning: {err:#}")),
         }
     }
 }

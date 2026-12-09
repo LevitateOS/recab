@@ -311,13 +311,15 @@ Global flags:
 |---|---|
 | `--json` | Print the result as JSON (below). |
 | `--machine-events` | Also print `started`, `finished` and `failed` JSON lines on stderr (`docs/event.schema.json`); stdout stays the command's result. Not with `compare --roots`. |
+| `--stop-on-stdin-close` | `copy`, `update` and `compare` stop at their next safe point when their standard input closes (how a front end stops a run through the root helper); only with `--machine-events` or `--json`. A stop fails with the `stopped` class. |
 
 With `--json` every command prints its result as one JSON object
 (`docs/*.schema.json`), except `update`, which prints JSON lines on stdout
 (`docs/update.schema.json`: `step`, `note`, `hidden_settings`, `progress`
 with `source`, ending in `done` or `failed` with `class` and `code`). A failure is also one JSON error on
 stderr. Exit codes are stable per error class (13 permission, 20 firmware or
-profile unavailable, 21 refused, 22 partly done).
+profile unavailable, 21 refused, 22 partly done, 23 stopped: the window that
+started the change asked it to stop).
 
 ## 3. Layout
 

@@ -126,6 +126,9 @@ fn scan(
     links: &mut BTreeMap<(u64, u64), Vec<u8>>,
     entries: &mut Vec<Node>,
 ) -> Result<()> {
+    // A stop asked while reading takes effect at the next folder, before
+    // anything is written: reading changes neither root.
+    crate::stop::check()?;
     for name in root.names(relative)? {
         let path = relative.join(&name);
         if boundaries.contains(path.as_os_str().as_bytes()) {

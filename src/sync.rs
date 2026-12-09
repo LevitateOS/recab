@@ -866,6 +866,10 @@ impl Synchronization {
         let mut report = SyncReport::default();
         let mut removed = false;
         for op in &self.operations {
+            // A stop asked mid-copy takes effect at the next operation; the
+            // boot files after the sync hold no check, so a stop asked there
+            // finishes the copy instead.
+            crate::stop::check()?;
             if removed && !matches!(op, Operation::Remove(_)) {
                 // Make reclaimed blocks/inodes available before allocation.
                 filesystem::flush(&self.destination)?;

@@ -31,6 +31,15 @@ struct Cli {
     /// Emit start/finish/failure JSON lines on stderr; stdout remains the command result.
     #[arg(long, global = true)]
     machine_events: bool,
+    /// Stop a changing command at its next safe point when its standard
+    /// input closes: how a graphical front end stops a run through the root
+    /// helper, which cannot signal it. Bytes read on standard input are
+    /// reserved and thrown away. Only `copy`, `update` and `compare` take
+    /// it, and only with `--machine-events` or `--json`, so the front end
+    /// can tell a stop from a failure; a stop fails with the `stopped`
+    /// class and exit 23.
+    #[arg(long, global = true)]
+    stop_on_stdin_close: bool,
     #[command(subcommand)]
     cmd: Command,
 }
@@ -229,6 +238,16 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let json = cli.json;
     let events = cli.machine_events;
+    if cli.stop_on_stdin_close {
+        match &cli.cmd {
+            Command::Copy { .. } | Command::Update { .. } | Command::Compare { .. } => {}
+            _ => usage("--stop-on-stdin-close is for `copy`, `update` and `compare`"),
+        }
+        if !json && !events {
+            usage("--stop-on-stdin-close needs --machine-events or --json");
+        }
+        recab::stop::arm();
+    }
     let operation = match &cli.cmd {
         Command::Status => "status",
         Command::Copy { .. } => "copy",

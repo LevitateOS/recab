@@ -41,6 +41,7 @@ mod proven;
 mod runtime;
 mod settings;
 mod slot_b;
+pub mod stop;
 mod sync;
 mod target;
 mod time;

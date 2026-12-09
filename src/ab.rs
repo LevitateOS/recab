@@ -218,9 +218,7 @@ pub struct CopyOptions {
 }
 
 fn say(quiet: bool, text: &str) {
-    if !quiet {
-        eprintln!("recab: {text}");
-    }
+    crate::stop::say(quiet, text);
 }
 
 /// Make the other root a copy of the booted root, and its boot files the
@@ -292,7 +290,7 @@ pub(crate) fn copy_locked(
         let line = format!(
             "root {to} holds the previous system; after this there is no previous system to start"
         );
-        eprintln!("recab: {line}");
+        crate::stop::emit(&format!("recab: {line}"));
         notes.push(line);
     }
     let to_uuid = running.record.uuid(to).to_string();
@@ -459,7 +457,11 @@ pub(crate) fn copy_locked(
         Ok((report, recreated_because))
     })();
     let (report, recreated_because) = written.map_err(|err| {
-        if error_class(&err) == Some(ErrorClass::PartialUpdate) {
+        // A stop asked mid-copy is not a half-written root to describe: the
+        // `stopped` class travels on, and the front end says "Stopped".
+        if error_class(&err) == Some(ErrorClass::PartialUpdate)
+            || error_class(&err) == Some(ErrorClass::Stopped)
+        {
             return err;
         }
         classified(
