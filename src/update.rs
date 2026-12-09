@@ -11,7 +11,8 @@
 //! this computer's settings are saved as `before-<serial>` before step 2.
 //!
 //! 1. `recupdate fetch --json` downloads and verifies the release into
-//!    `/var/cache/recupdate/<serial>/`; recab checks `boot.tar.zst` against
+//!    `/var/cache/recupdate/<serial>/`; it must be the serial `check` named.
+//!    recab checks `boot.tar.zst` against
 //!    its `release.json` and unpacks the kernel and initramfs.
 //! 2. `copy`: the other root becomes a copy of the booted root. Its boot entry
 //!    is then removed again, so the other root cannot be started until step 4
@@ -421,10 +422,16 @@ fn check(recupdate: &Path) -> Result<Checked> {
     })
 }
 
-/// Step 1: `recupdate fetch --json`; its `done` line names the release.
-fn fetch(report: Reporter, recupdate: &Path) -> Result<Fetched> {
+/// Step 1: `recupdate fetch --json`; its `done` line names the release. The fetched serial
+/// must be the one `check` reported (`wanted`): the check and the fetch are two independent
+/// channel downloads, and a fetched release at or below the installed serial would overwrite
+/// the other root with nothing newer.
+fn fetch(report: Reporter, recupdate: &Path, wanted: u64, reinstall: bool) -> Result<Fetched> {
     let mut command = Command::new(recupdate);
     command.args(["fetch", "--json"]).env_remove(LOCK_FD_ENV);
+    if reinstall {
+        command.arg("--reinstall");
+    }
     let mut done = None;
     run(report, command, |value| {
         if value["event"] == "done" {
@@ -441,6 +448,11 @@ fn fetch(report: Reporter, recupdate: &Path) -> Result<Fetched> {
     let serial = done["serial"]
         .as_u64()
         .ok_or_else(|| refuse("recupdate fetch's 'done' line has no serial"))?;
+    if serial != wanted {
+        return Err(refuse(format!(
+            "recupdate fetch returned release serial {serial}, but the check named serial {wanted}; refusing to write the other root with a release the check did not name"
+        )));
+    }
     let cache = std::env::var_os("RECUPDATE_CACHE_DIR")
         .filter(|value| !value.is_empty())
         .map_or_else(|| PathBuf::from(RECUPDATE_CACHE), PathBuf::from);
@@ -675,8 +687,13 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
             programs.recupdate.display()
         ),
     );
-    let fetched = fetch(report, &programs.recupdate)
-        .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
+    let fetched = fetch(
+        report,
+        &programs.recupdate,
+        wanted.serial,
+        options.reinstall,
+    )
+    .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
     let boot = unpack_boot(&fetched).map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
     for note in crate::settings::save_upper(&running.target, fetched.serial)
         .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?
@@ -707,6 +724,9 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     command
         .args(["--system", "apply-release"])
         .arg(&fetched.folder);
+    if options.reinstall {
+        command.arg("--reinstall");
+    }
     lock.pass_to(&mut command);
     run(report, command, |_| {}).map_err(|err| other_left(to, err))?;
     let point = Path::new(OTHER_MOUNT);
