@@ -1,5 +1,7 @@
-//! The other root's partition: finding it, unlocking its block device,
-//! mounting it and, when it cannot be used, creating its filesystem anew.
+//! The other root's partition: finding it, opening its LUKS container when it
+//! has one, unlocking its block device, mounting it and, when it cannot be
+//! used, creating its filesystem anew (inside the container, never over the
+//! LUKS header).
 
 use anyhow::{Context, Result};
 use std::fs;
@@ -48,7 +50,8 @@ pub(crate) fn device(uuid: &str) -> Result<PathBuf> {
     }
 }
 
-/// Where `device` is mounted, and whether that mount is read-only.
+/// Where `device` is mounted, and whether that mount is read-only. `device`
+/// is the filesystem device: the open mapping of an encrypted root.
 pub(crate) fn mounted(device: &Path) -> Result<Option<(PathBuf, bool)>> {
     let rdev = fs::metadata(device)?.rdev();
     let table = target_root::mount_table()?;
@@ -64,7 +67,8 @@ pub(crate) fn mounted(device: &Path) -> Result<Option<(PathBuf, bool)>> {
         }))
 }
 
-/// Clear `device`'s read-only flag (the initramfs sets it on the booted root).
+/// Clear `device`'s read-only flag (the initramfs sets it on the booted
+/// root's mapping). `device` is the filesystem device.
 pub(crate) fn unlock(device: &Path) -> Result<()> {
     let file = fs::File::open(device).with_context(|| format!("opening '{}'", device.display()))?;
     let value: libc::c_int = 0;
@@ -105,10 +109,17 @@ pub(crate) fn unmount(point: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Create a new, empty ext4 filesystem on `device`, keeping its label. Its
-/// PARTUUID, which names it in the boot entries, is the partition's and
-/// stays.
+/// Create a new, empty ext4 filesystem on `device` (the filesystem device:
+/// the open mapping of an encrypted root), keeping its label. Its PARTUUID,
+/// which names it in the boot entries, is the partition's and stays. A LUKS
+/// container itself is never formatted: its header and keyslots stay.
 pub(crate) fn make_filesystem(device: &Path) -> Result<()> {
+    if crate::luks::is_luks(device)? {
+        return Err(refuse(format!(
+            "'{}' is a LUKS container, not a filesystem; recab makes the filesystem inside its open mapping",
+            device.display()
+        )));
+    }
     let label = target_root::blkid_tag(device, "LABEL").ok().flatten();
     let mut command = Command::new("mkfs.ext4");
     command.args(["-F", "-q"]);

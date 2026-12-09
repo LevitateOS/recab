@@ -3,10 +3,23 @@
 //! options hold exactly what recfstab 1.0 copied (`fmask=0022` and
 //! `dmask=0022`) gets `umask=0077` in their place, so the root this copy
 //! writes mounts the ESP readable by root only. Other lines stay as written.
+//! An encrypted root's line names its mapping (`/dev/mapper/luks-<partuuid>`),
+//! the device the initramfs mounts, not the LUKS container.
 use crate::error::refuse;
 use anyhow::Result;
 
-pub(crate) fn for_slot(machine: &str, partuuid: &str, fs: &str) -> Result<String> {
+/// The root mount reference of the root with PARTUUID `uuid`: its mapping
+/// when it is a LUKS container, else `PARTUUID=<uuid>`.
+pub(crate) fn root_spec(uuid: &str) -> Result<String> {
+    let partition = crate::other::device(uuid)?;
+    if crate::luks::is_luks(&partition)? {
+        Ok(crate::luks::mapper_device(uuid).display().to_string())
+    } else {
+        Ok(format!("PARTUUID={uuid}"))
+    }
+}
+
+pub(crate) fn for_slot(machine: &str, spec: &str, fs: &str) -> Result<String> {
     let mut found_root = false;
     let lines: Vec<String> = machine
         .lines()
@@ -22,8 +35,7 @@ pub(crate) fn for_slot(machine: &str, partuuid: &str, fs: &str) -> Result<String
                 return line.to_string();
             }
             found_root = true;
-            let spec = format!("PARTUUID={partuuid}");
-            fields[0] = &spec;
+            fields[0] = spec;
             match fields.get_mut(2) {
                 Some(fstype) => *fstype = fs,
                 None => fields.push(fs),

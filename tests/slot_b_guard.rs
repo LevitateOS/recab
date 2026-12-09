@@ -315,6 +315,11 @@ fn root_b_guard_refuses_wrong_partitions_and_keeps_their_data() {
             root_b_size_mb: None,
             state_size_mb: Some(STATE_MB),
         },
+        &recpart::cli::EncryptArgs {
+            encrypt: false,
+            passphrase_file: None,
+            short_passphrase: false,
+        },
     )
     .expect("recpart plan");
     let applied = recpart::exec::execute_plan(
@@ -324,6 +329,11 @@ fn root_b_guard_refuses_wrong_partitions_and_keeps_their_data() {
             skip_disk_checks: false,
             confirm_token: Some(recpart::types::CONFIRM_TOKEN.to_string()),
             mount_root: disk.mount_root.clone(),
+        },
+        &recpart::cli::EncryptArgs {
+            encrypt: false,
+            passphrase_file: None,
+            short_passphrase: false,
         },
     )
     .expect("recpart apply");

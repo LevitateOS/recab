@@ -43,6 +43,21 @@ trial option (REQ-6).
 - `/boot` must be the ESP: mounted, vfat, GPT type
   `c12a7328-f81f-11d2-ba4b-00a0c93ec93b` (or MBR type `0xef`).
   `--esp-type-any` accepts a vfat `/boot` of another type.
+- On an encrypted install root A, root B and `/var` are one LUKS2 container
+  each, and the ESP is never encrypted. Root A, root B and `/var` must all be
+  encrypted or all plain; a mix is refused, naming what each is. When they
+  are encrypted, init requires `--disk-key` (the file recpart made), checks
+  that the key opens all three containers (`cryptsetup open
+  --test-passphrase --key-slot 2`), and writes it to
+  `usr/lib/recab/disk.key` (0400) in root A before the copy, so root B gets
+  it too. It also requires the installed initramfs to carry the unlock step
+  (`# recinit-luks2-v1` in its `/init` and `usr/sbin/cryptsetup` in the
+  archive), unless `--allow-initramfs-without-unlock` is given. An encrypted
+  root B is opened with the disk key before it is read; a header it cannot
+  open is refused with the `luksAddKey` way forward, a damaged one with the
+  `luksFormat` way forward. The slot marker still names the partitions, and
+  fstab names an encrypted root and `/var` by their mappings
+  (`/dev/mapper/luks-<partuuid>`).
 - The boot loader is recboot's (section 3): systemd-boot from the installed
   root into `EFI/<ID>/`, and into the fallback `EFI/BOOT/BOOT<ARCH>.EFI` when
   that is absent or this OS's. Another system's fallback is left as it is,
@@ -106,6 +121,13 @@ afterwards.
   system (except the settings on `/etc`) and of the other root keeps its
   folder, and nothing below it is copied or removed.
 - At the end `other.json` records that the other root holds a copy.
+- On an encrypted install the other root is opened with this root's disk
+  key (`usr/lib/recab/disk.key`, `--key-slot 2`) before it is read, and
+  never prompts: when the key does not open it, the copy refuses with the
+  `luksAddKey` way forward. Its filesystem is made inside the open mapping,
+  never over the LUKS header (a container passed as a filesystem is
+  refused); the header and its keyslots stay. Its fstab names it by its
+  mapping.
 
 **REQ-6. The boot default is the root that last finished starting.**
 - Starting the other root is a one-time pick: the person picks it in the boot
@@ -202,6 +224,10 @@ the boot default; REQ-6 decides what happens after the reboot.
   After the fetch it checks the ESP has room for the new boot files (twice
   their size plus room for the entries): without room it refuses with the
   way forward before step 2, changing nothing.
+- On an encrypted install it refuses a release whose initramfs cannot
+  unlock an encrypted root (no unlock step or `cryptsetup`) before anything
+  is written, unless `--allow-initramfs-without-unlock` is given: the other
+  root would not boot.
 - Steps:
   1. fetch (`recupdate fetch`);
   2. REQ-5's copy (with `--fresh` when given), then the other root's entries are removed again;
@@ -289,9 +315,10 @@ and is allowed. Every writer of the other root holds the recab lock.
 
 | Command | What it does |
 |---|---|
-| `recab status [--json]` | The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick, this boot's startup verdict and the other root's cached checks. |
+| `recab status [--json]` | The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick, this boot's startup verdict and the other root's cached checks. `encryption` is `luks2` on an encrypted install, else `none`. |
 | `recab copy [--discard-changes] [--fresh]` | REQ-5. |
-| `recab update [--reinstall] [--discard-changes] [--fresh]` | REQ-7. |
+| `recab update [--reinstall] [--discard-changes] [--fresh] [--allow-initramfs-without-unlock]` | REQ-7. |
+| `recab passphrase [--recovery-key] [--stdin] [--short-passphrase]` | Change the passphrase (or, with `--recovery-key`, the recovery key) of root A, root B and `/var` together, authorized by the disk key. It asks for the current passphrase or recovery key (checked against the booted root) and the new one twice; slots are killed and re-added (authorized by the disk key in slot 2), so a run that stops half way is finished by running it again. A rerun skips partitions that already take it. On a plain install it refuses. |
 | `recab settings reset PATH...` | REQ-8: at the next boot, these settings (relative to `/etc`, or absolute below it) go back to what the root ships. |
 | `recab settings restore before-<serial> [--yes]` | REQ-8: at the next boot, the settings saved before that update come back. |
 | `recab other-check [--pid N] [--by COMMAND]` | Recipe, before its first write into the other root: refuse by REQ-9; mark it changed by hand when it differs from the record; record `writing` with pid N (default: recab's parent process, the Recipe that runs it) and `by` (default: that process's command line). |
@@ -301,8 +328,8 @@ and is allowed. Every writer of the other root holds the recab lock.
 | `recab started` | REQ-6: wait for startup; finished with nothing new failing on a root that is not the default: make it the default; something new failed: hold it back; did not finish: restart into the default when there is one. On a recovery boot (shipped settings) it only reports. |
 | `recab compare [--roots RUNNING OTHER]` | How alike the two roots are, and the settings that hide what the booted root ships; reads only. With `--roots`, two system trees mounted at those paths instead of this computer's two roots. |
 | `recab health` | How startup ended; reads only. |
-| `recab init [--slot-b-erase PARTUUID] [--take-fallback] [--esp-type-any]` | Set up an installed system (REQ-4), or the one entry of a mutable install. It refuses an initramfs that is not recinit's installed init for this boot protocol. |
-| `recab verify-installation` | Check an installation before the installer finishes. |
+| `recab init [--slot-b-erase PARTUUID] [--take-fallback] [--esp-type-any] [--disk-key FILE] [--allow-initramfs-without-unlock]` | Set up an installed system (REQ-4), or the one entry of a mutable install. It refuses an initramfs that is not recinit's installed init for this boot protocol. |
+| `recab verify-installation` | Check an installation before the installer finishes: both roots and their boot entries with A the default, each root's slot marker, and on an encrypted install that both roots hold the same disk key, the key opens `/var` and the other root, and both fstabs name their mappings. |
 | `recab install-unit` | Write the `recab-started` service and the locked root's runtime policy into a package tree. |
 
 Global flags:
@@ -326,7 +353,11 @@ started the change asked it to stop).
 - Each root has its own `etc/fstab` (its root read-only, the shared `/var`)
   and its root marker `usr/lib/recab/immutable` (three fields):
   `<A|B> PARTUUID=<var> PARTUUID=<other root>`. `copy` writes them right for
-  the root it copies into.
+  the root it copies into. An encrypted root's fstab names its mapping
+  (`/dev/mapper/luks-<partuuid>`), never the LUKS container.
+- An encrypted install keeps `usr/lib/recab/disk.key` (0400) in both roots:
+  the key that opens `/var` and the other root without a passphrase. `init`
+  writes it, `copy` carries it, and Recipe never touches `usr/lib/recab/`.
 - The ESP is mounted private (`umask=0077`; `copy` rewrites a 1.0 root's
   `fmask=0022,dmask=0022` line). It holds systemd-boot, owned by recboot:
   `EFI/<ID>/systemd-boot<arch>.efi`, its previous copy `.previous`, and the

@@ -85,7 +85,7 @@ pub(crate) fn check(root: &Path, fstab: &str) -> Result<()> {
     Ok(())
 }
 
-fn render_fstab(fstab: &str, state: &str) -> Result<String> {
+fn render_fstab(fstab: &str, var_spec: &str) -> Result<String> {
     let mut roots = 0;
     let mut lines = Vec::new();
     for line in fstab.lines() {
@@ -128,24 +128,41 @@ fn render_fstab(fstab: &str, state: &str) -> Result<String> {
         return Err(refuse("fstab must have exactly one root entry"));
     }
     lines.extend([
-        format!("PARTUUID={state}\t/var\text4\tdefaults\t0\t0"),
+        format!("{var_spec}\t/var\text4\tdefaults\t0\t0"),
         "/var/roothome\t/root\tnone\tbind\t0\t0".into(),
         "tmpfs\t/tmp\ttmpfs\tmode=1777,nosuid,nodev\t0\t0".into(),
     ]);
     Ok(lines.join("\n") + "\n")
 }
 
+/// The `/var` mount reference for the shared state partition with PARTUUID
+/// `state`: its mapping when it is a LUKS container, else `PARTUUID=<state>`.
+fn var_spec(state: &str) -> Result<String> {
+    let partition = crate::other::device(state)?;
+    if crate::luks::is_luks(&partition)? {
+        Ok(crate::luks::mapper_device(state).display().to_string())
+    } else {
+        Ok(format!("PARTUUID={state}"))
+    }
+}
+
 /// Write the locked-boot fstab, the slot marker (`other`: the other root's
-/// PARTUUID) and the read-only runtime policy into the root at `root`.
+/// PARTUUID) and the read-only runtime policy into the root at `root`. An
+/// encrypted root and `/var` are named by their mappings
+/// (`/dev/mapper/luks-<partuuid>`), the devices the initramfs mounts; the
+/// slot marker still names the partitions.
 pub(crate) fn prepare(root: &Path, slot: Slot, state: &str, other: &str) -> Result<()> {
     let opened = Root::open(root)?;
     let fstab = opened
         .optional_text(Path::new("etc/fstab"))?
         .context("the slot has no fstab")?;
     check(root, &fstab)?;
+    // The fstab recfstab wrote names the mapper for an encrypted root; the
+    // /var line appended here does the same for an encrypted /var.
+    let var_spec = var_spec(state)?;
     opened
         .entry(Path::new("etc/fstab"), true)?
-        .write(render_fstab(&fstab, state)?.as_bytes(), 0o644)?;
+        .write(render_fstab(&fstab, &var_spec)?.as_bytes(), 0o644)?;
     opened.entry(Path::new(IMMUTABLE_CONFIG), true)?.write(
         slot_marker(slot, &format!("PARTUUID={state}"), other).as_bytes(),
         0o644,

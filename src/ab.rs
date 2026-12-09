@@ -148,6 +148,9 @@ pub struct Status {
     pub other_problems: Vec<String>,
     /// Facts about the other root that do not stop it.
     pub other_notes: Vec<String>,
+    /// Disk encryption: `luks2` when the booted root is a LUKS container,
+    /// else `none`.
+    pub encryption: String,
 }
 
 pub fn status() -> Result<Status> {
@@ -157,6 +160,14 @@ pub fn status() -> Result<Status> {
     let state = crate::proven::started_state(&running);
     let health = crate::proven::cached_health(&running);
     let boot_default = running.esp.default_slot()?;
+    let encryption = match crate::other::device(running.record.uuid(running.booted))
+        .ok()
+        .map(|d| crate::luks::is_luks(&d))
+    {
+        Some(Ok(true)) => "luks2",
+        _ => "none",
+    }
+    .to_string();
     Ok(Status {
         schema_version: STATUS_SCHEMA_VERSION,
         booted: running.booted,
@@ -188,6 +199,7 @@ pub fn status() -> Result<Status> {
             .map(|h| h.problems.clone())
             .unwrap_or_default(),
         other_notes: health.map(|h| h.notes).unwrap_or_default(),
+        encryption,
     })
 }
 
@@ -296,14 +308,17 @@ pub(crate) fn copy_locked(
     let to_uuid = running.record.uuid(to).to_string();
     let from_uuid = running.record.uuid(from).to_string();
     let device = crate::other::device(&to_uuid)?;
+    // The filesystem device: the open mapping of an encrypted other root
+    // (opened here with this root's disk key), else the partition itself.
+    let fsdev = crate::luks::open_other(&device, &format!("root {to}"))?;
     {
         use std::os::unix::fs::MetadataExt;
-        if std::fs::metadata(&device)?.rdev() == std::fs::metadata(&running.target.root)?.dev() {
+        if std::fs::metadata(&fsdev)?.rdev() == std::fs::metadata(&running.target.root)?.dev() {
             return Err(refuse("the other root's partition is the booted root"));
         }
     }
     let point = Path::new(OTHER_MOUNT);
-    let mounted = crate::other::mounted(&device)?;
+    let mounted = crate::other::mounted(&fsdev)?;
     if let Some((at, _)) = &mounted {
         if at != point {
             return Err(refuse(format!(
@@ -313,11 +328,11 @@ pub(crate) fn copy_locked(
         }
     }
     let source = running.bare_root()?;
-    crate::other::unlock(&device)?;
+    crate::other::unlock(&fsdev)?;
 
     // Read and check, writing nothing. A root this run mounts is mounted
     // read-only until its entries are gone.
-    let mounted_here = mounted.is_none() && crate::other::mount(&device, point, false).is_ok();
+    let mounted_here = mounted.is_none() && crate::other::mount(&fsdev, point, false).is_ok();
     let readable = mounted.is_some() || mounted_here;
     let read_only = mounted.as_ref().is_some_and(|(_, ro)| *ro) || mounted_here;
     let checked = (|| -> Result<_> {
@@ -401,11 +416,11 @@ pub(crate) fn copy_locked(
                 quiet,
                 &format!("creating root {to}'s filesystem anew: {reason}"),
             );
-            if crate::other::mounted(&device)?.is_some() {
+            if crate::other::mounted(&fsdev)?.is_some() {
                 crate::other::unmount(point)?;
             }
-            crate::other::make_filesystem(&device)?;
-            crate::other::mount(&device, point, true)?;
+            crate::other::make_filesystem(&fsdev)?;
+            crate::other::mount(&fsdev, point, true)?;
             let observed = Synchronization::observe(point, prepared.boundaries())?;
             Synchronization::plan(&prepared, observed)
         };

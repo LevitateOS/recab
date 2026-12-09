@@ -138,6 +138,10 @@
       "description": "The booted root is the boot default. While it is not and the other\nroot can be started, nothing writes the other root ('recab keep').",
       "type": "boolean"
     },
+    "encryption": {
+      "description": "Disk encryption: `luks2` when the booted root is a LUKS container,\nelse `none`.",
+      "type": "string"
+    },
     "new_failures": {
       "description": "What failed at this start that did not fail at the last good start\nof the default root (a held-back start names them here).",
       "items": {
@@ -295,7 +299,8 @@
     "startup",
     "new_failures",
     "other_problems",
-    "other_notes"
+    "other_notes",
+    "encryption"
   ],
   "title": "Status",
   "type": "object"

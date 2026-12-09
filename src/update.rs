@@ -41,7 +41,7 @@
 //! names a program for recab. `RECUPDATE_CACHE_DIR` names data, not a
 //! program: recupdate reads it too, so both look in the same release folder.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -76,6 +76,10 @@ pub struct UpdateOptions {
     /// Create the other root's filesystem anew in any case (also over a
     /// filesystem that is not this installation's ext4).
     pub fresh: bool,
+    /// Accept a release initramfs without the unlock step on an encrypted
+    /// install (a person who will replace the initramfs before the first
+    /// boot of the other root).
+    pub allow_initramfs_without_unlock: bool,
 }
 
 /// What `recab update` installed, or that there was nothing newer.
@@ -628,6 +632,13 @@ Root {to} is half-written and has no boot entry, so it cannot be started; \
     )
 }
 
+/// Whether this running install is encrypted: its booted root is a LUKS
+/// container.
+fn encrypted_install(running: &Running) -> Result<bool> {
+    let partition = crate::other::device(running.record.uuid(running.booted))?;
+    crate::luks::is_luks(&partition)
+}
+
 /// `recab update`: see the module documentation.
 pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     require_root("update")?;
@@ -734,6 +745,18 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
             .esp
             .require_esp_room(need)
             .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
+    }
+    // An encrypted install refuses a release whose initramfs cannot unlock
+    // it before anything is written: the other root would not boot.
+    if encrypted_install(&running)? && !options.allow_initramfs_without_unlock {
+        recinit::installed::check_luks_unlock_initramfs(&boot.initrd()).map_err(|err| {
+            or_class(
+                anyhow!(
+                    "This release's initramfs cannot unlock an encrypted root ({err}); the other root would not boot. Nothing was changed. Override: --allow-initramfs-without-unlock"
+                ),
+                ErrorClass::StateOrDetection,
+            )
+        })?;
     }
     for note in crate::settings::save_upper(&running.target, fetched.serial)
         .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?

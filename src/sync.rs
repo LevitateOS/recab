@@ -198,7 +198,7 @@ fn materialized(
         return Err(refuse("slot identity file exceeds 1 MiB"));
     }
     Ok(if bytes == b"etc/fstab" {
-        crate::fstab::for_slot(&text, uuid, "ext4")?.into_bytes()
+        crate::fstab::for_slot(&text, &crate::fstab::root_spec(uuid)?, "ext4")?.into_bytes()
     } else {
         let fields = text.split_whitespace().collect::<Vec<_>>();
         let state = fields

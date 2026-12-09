@@ -44,10 +44,13 @@ impl Verdict {
 
 /// Check `b` as root B next to root A at `a` (whose PARTUUID is `a_uuid`;
 /// `b_uuid` is root B's). `recorded`: the record on `/var` already names
-/// these roots. `erase`: the override's PARTUUID.
+/// these roots. `erase`: the override's PARTUUID. `fs`: the filesystem
+/// device to read for the content check (the open mapping of an encrypted
+/// root B, else `b` itself).
 pub(crate) fn check(
     a: &Path,
     b: &Path,
+    fs: &Path,
     a_uuid: &str,
     b_uuid: &str,
     recorded: bool,
@@ -75,13 +78,32 @@ pub(crate) fn check(
     let structure = recpart::slot::slot_b_structure(a, b);
     let mut reasons = structure.problems.clone();
     let facts = &structure.slot_b;
+    // An encrypted root B holds a LUKS container on the partition; its
+    // content is the filesystem inside the open mapping.
+    let encrypted = facts.filesystem.as_deref() == Some("crypto_LUKS");
+    let content_fs = if encrypted {
+        match target_root::blkid_tag(fs, "TYPE").ok().flatten().as_deref() {
+            Some("ext4") => Some("ext4"),
+            Some(_) => {
+                reasons.push("its open LUKS container holds no ext4 filesystem".into());
+                None
+            }
+            None => {
+                reasons.push("its open LUKS container holds no filesystem".into());
+                None
+            }
+        }
+    } else {
+        facts.filesystem.as_deref()
+    };
     let verdict = if !facts.probed {
         reasons.push("blkid could not read it, so what it holds is unknown".into());
         None
     } else {
-        match facts.filesystem.as_deref() {
+        match content_fs {
+            None if encrypted => None,
             None => Some(Verdict::Blank),
-            Some("ext4") => match ext4_content(b, a_uuid)? {
+            Some("ext4") => match ext4_content(fs, a_uuid)? {
                 Ok(verdict) => Some(verdict),
                 Err(why) => {
                     reasons.push(why);

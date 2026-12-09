@@ -34,9 +34,11 @@ mod init;
 mod init_system;
 mod installation;
 mod inventory;
+mod luks;
 mod other;
 mod other_record;
 mod package;
+mod passphrase;
 mod proven;
 mod runtime;
 mod settings;
@@ -66,9 +68,11 @@ pub use error::{error_text, stable_exit_code, ErrorClass, ErrorPayload};
 pub use init::{InitLayout, InitRequest};
 pub use init_system::{Health, Startup, STARTUP_TIMEOUT_SECS};
 pub use installation::{installation_file, verify as verify_installation, VerifiedInstallation};
+pub use luks::DISK_KEY_REL;
 pub use other::OTHER_MOUNT;
 pub use other_record::{other_check, other_written, Holds, OtherRecorded, Writing};
 pub use package::{started_service_link, RECAB_BIN};
+pub use passphrase::passphrase;
 pub use settings::{
     reset as settings_reset, restore as settings_restore, HiddenKind, HiddenSetting, Saved,
     SetAside, SettingsRequests,

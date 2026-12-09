@@ -46,6 +46,12 @@ pub struct InitRequest {
     /// Accept a vfat `/boot` whose partition type is not an ESP's
     /// (`--esp-type-any`).
     pub esp_type_any: bool,
+    /// A/B on an encrypted install: the disk key recpart made
+    /// (`/run/recpart/disk.key`), written into root A before it is copied.
+    pub disk_key: Option<PathBuf>,
+    /// Accept an initramfs without the unlock step on an encrypted root (a
+    /// person who will replace the initramfs before the first boot).
+    pub allow_initramfs_without_unlock: bool,
 }
 
 /// Set up the system `target` (installed under `request.root`).
@@ -59,6 +65,20 @@ pub(crate) fn run(target: Target, request: &InitRequest) -> Result<()> {
         InitLayout::Mutable { root_device } => {
             let uuid = partuuid(root_device)?;
             check_mounts(&target, &request.layout, &uuid)?;
+            // An encrypted mutable root needs the initramfs's unlock step, or
+            // the system would not boot.
+            if crate::luks::is_luks(root_device)? && !request.allow_initramfs_without_unlock {
+                let initrd = request.initrd.as_deref().ok_or_else(|| {
+                    refuse("the root partition is encrypted, but no initramfs was given (--initrd); the system would not boot")
+                })?;
+                recinit::installed::check_luks_unlock_initramfs(initrd).map_err(|err| {
+                    refuse(format!(
+                        "The root partition is encrypted, but '{}' has no unlock step ({err}); the system would not boot. Build the initramfs with a recinit that carries '{}'. Override: --allow-initramfs-without-unlock (for a person who will replace the initramfs before the first boot)",
+                        initrd.display(),
+                        recinit::installed::LUKS_INIT_MARKER.trim_start_matches("# "),
+                    ))
+                })?;
+            }
             let esp = Esp::new(&target)?;
             let (partition, _) = esp.partition(request.esp_type_any)?;
             let loader = loader_precheck(&target, request)?;

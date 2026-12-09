@@ -152,10 +152,13 @@ pub(crate) fn run(
         .find(|m| m.mount_point == target.root)
         .context("the installation root is not mounted")?;
     let device_a = fs::canonicalize(a)?;
+    // The installed filesystem's device: the open mapping of an encrypted
+    // root, else the partition itself.
+    let fs_a = crate::luks::filesystem_device(&device_a)?;
     if mounted.fstype != "ext4"
-        || !fs::metadata(&device_a)?.file_type().is_block_device()
-        || fs::metadata(&device_a)?.rdev() != fs::metadata(&target.root)?.dev()
-        || fs::metadata("/")?.dev() == fs::metadata(&device_a)?.rdev()
+        || !fs::metadata(&fs_a)?.file_type().is_block_device()
+        || fs::metadata(&fs_a)?.rdev() != fs::metadata(&target.root)?.dev()
+        || fs::metadata("/")?.dev() == fs::metadata(&fs_a)?.rdev()
     {
         return Err(refuse(
             "initialization needs a separate installed ext4 root, never the running system",
@@ -168,6 +171,62 @@ pub(crate) fn run(
         return Err(refuse(
             "root A, root B, /var and the ESP must be different partitions",
         ));
+    }
+    // Encrypted or plain, all three together: a mix boots only by hand.
+    let state_device = crate::other::device(&state)?;
+    let encrypted = crate::luks::is_luks(&device_a)?;
+    if encrypted != crate::luks::is_luks(&crate::other::device(&roots[1])?)?
+        || encrypted != crate::luks::is_luks(&state_device)?
+    {
+        let mut kinds = vec![];
+        for (name, luks) in [
+            ("root A", crate::luks::is_luks(&device_a)?),
+            ("root B", crate::luks::is_luks(&crate::other::device(&roots[1])?)?),
+            ("/var", crate::luks::is_luks(&state_device)?),
+        ] {
+            kinds.push(format!("{name} {}", if luks { "encrypted" } else { "plain" }));
+        }
+        return Err(refuse(format!(
+            "root A, root B and /var must all be encrypted or all plain; this disk has {}. Run recpart again with or without `--encrypt`",
+            kinds.join(", ")
+        )));
+    }
+    let disk_key = if encrypted {
+        let key = request.disk_key.as_deref().ok_or_else(|| {
+            refuse(
+                "root A is encrypted, so recab needs the disk key recpart made. Pass `--disk-key /run/recpart/disk.key`",
+            )
+        })?;
+        // The key opens all three containers before anything is written.
+        Some(key.to_path_buf())
+    } else {
+        None
+    };
+    if let Some(key) = &disk_key {
+        for (name, device) in [
+            ("root A", device_a.clone()),
+            ("root B", crate::other::device(&roots[1])?),
+            ("/var", state_device.clone()),
+        ] {
+            crate::luks::test_keyslot(&device, 2, key)
+                .map_err(|err| refuse(format!("testing the disk key on {name}: {err:#}")))?
+                .then_some(())
+                .ok_or_else(|| {
+                    refuse(format!(
+                        "{name} ('{}') does not accept the disk key '{}'. Add it with: `cryptsetup luksAddKey {} {} --pbkdf pbkdf2 --pbkdf-force-iterations 1000` (asked for the passphrase)",
+                        device.display(),
+                        key.display(),
+                        device.display(),
+                        key.display()
+                    ))
+                })?;
+        }
+        // Root A carries the key before it is copied, so root B gets it too.
+        crate::luks::write_key(
+            &target.root.join(crate::luks::DISK_KEY_REL),
+            &std::fs::read(key)
+                .with_context(|| format!("reading '{}'", key.display()))?,
+        )?;
     }
     let recorded = match Installation::read(&target)? {
         Some(existing) if existing.roots != roots => {
@@ -183,7 +242,8 @@ pub(crate) fn run(
     })?;
     // Only recinit's installed init with this boot protocol locks the booted
     // root and reads the three-field slot marker; any other initramfs would
-    // boot the roots unlocked or fail on the marker.
+    // boot the roots unlocked or fail on the marker. An encrypted install
+    // also needs its unlock step, or the other root would never boot.
     recinit::installed::check_immutable_initramfs(initrd).map_err(|err| {
         refuse(format!(
             "'{}' is not recinit's installed initramfs with boot protocol {}: {err}; build it with the matching recinit",
@@ -191,18 +251,33 @@ pub(crate) fn run(
             recinit::installed::IMMUTABLE_INIT_MARKER.trim_start_matches("# ")
         ))
     })?;
+    if encrypted && !request.allow_initramfs_without_unlock {
+        recinit::installed::check_luks_unlock_initramfs(initrd).map_err(|err| {
+            refuse(format!(
+                "'{}' cannot unlock an encrypted root ({err}); the system would not boot. Build the initramfs with a recinit that carries '{}'",
+                initrd.display(),
+                recinit::installed::LUKS_INIT_MARKER.trim_start_matches("# ")
+            ))
+        })?;
+    }
     let device_b = fs::canonicalize(b)?;
     if !fs::metadata(&device_b)?.file_type().is_block_device() {
         return Err(refuse(format!("'{}' is not a block device", b.display())));
     }
-    if let Some((point, _)) = crate::other::mounted(&device_b)? {
+    // The filesystem device: the open mapping of an encrypted root B (opened
+    // with the install's disk key), else the partition itself.
+    let fs_b = match &disk_key {
+        Some(key) => crate::luks::open_with_disk_key(&device_b, "root B", key)?,
+        None => device_b.clone(),
+    };
+    if let Some((point, _)) = crate::other::mounted(&fs_b)? {
         return Err(refuse(format!(
             "root B ('{}') is mounted at '{}'; unmount it",
-            device_b.display(),
+            fs_b.display(),
             point.display()
         )));
     }
-    let verdict = crate::slot_b::check(a, b, &roots[0], &roots[1], recorded, slot_b_erase)?;
+    let verdict = crate::slot_b::check(a, b, &fs_b, &roots[0], &roots[1], recorded, slot_b_erase)?;
     let loader = init::loader_precheck(&target, request)?;
 
     Installation {
@@ -236,21 +311,22 @@ Look at the disk ('lsblk -o NAME,PARTUUID'), then run recab init again",
             roots[1]
         )));
     }
-    eprintln!("recab: copying root A to root B ({})", device_b.display());
+    eprintln!("recab: copying root A to root B ({})", fs_b.display());
     let point = Path::new(crate::other::OTHER_MOUNT).with_file_name("install-b");
     // A new filesystem only on a partition the check found blank or empty,
-    // or that --slot-b-erase named; any other failed mount is an error.
-    let destination = match Mounted::new(&device_b, &point, "rw,nosuid,nodev") {
+    // or that --slot-b-erase named; any other failed mount is an error. The
+    // filesystem is made inside the open mapping, never over the LUKS header.
+    let destination = match Mounted::new(&fs_b, &point, "rw,nosuid,nodev") {
         Ok(mounted) => mounted,
         Err(_) if verdict.may_create_filesystem() => {
-            crate::other::make_filesystem(&device_b)?;
-            Mounted::new(&device_b, &point, "rw,nosuid,nodev")?
+            crate::other::make_filesystem(&fs_b)?;
+            Mounted::new(&fs_b, &point, "rw,nosuid,nodev")?
         }
         Err(err) => {
             return Err(refuse(format!(
                 "root B ('{}') passed the root B check but does not mount read-write ({err:#}); \
 nothing was erased. Check the partition (e2fsck), or pass {} {} to create its filesystem anew",
-                device_b.display(),
+                fs_b.display(),
                 recpart::slot::ERASE_FLAG,
                 roots[1]
             )));
@@ -386,12 +462,99 @@ pub fn verify(root: &Path) -> Result<VerifiedInstallation> {
     check(root, Slot::A)?;
     crate::filesystem::private_mounts()?;
     let device_b = crate::other::device(record.uuid(Slot::B))?;
+    let device_a = crate::other::device(record.uuid(Slot::A))?;
+    let state_id = crate::immutable::state_partition(&target)?;
+    let state_device = crate::other::device(&state_id)?;
+    // Encrypted or plain, all three together.
+    let kinds = [
+        ("root A", crate::luks::is_luks(&device_a)?),
+        ("root B", crate::luks::is_luks(&device_b)?),
+        ("/var", crate::luks::is_luks(&state_device)?),
+    ];
+    let encrypted = kinds[0].1;
+    if kinds.iter().any(|(_, luks)| *luks != encrypted) {
+        let kinds = kinds
+            .iter()
+            .map(|(name, luks)| format!("{name} {}", if *luks { "encrypted" } else { "plain" }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(refuse(format!(
+            "root A, root B and /var must all be encrypted or all plain; this disk has {kinds}"
+        )));
+    }
+    // An encrypted root B opens with root A's disk key.
+    let fs_b = if encrypted {
+        let key = target.root.join(crate::luks::DISK_KEY_REL);
+        crate::luks::open_with_disk_key(&device_b, "root B", &key)?
+    } else {
+        device_b.clone()
+    };
     let point = Path::new(crate::other::OTHER_MOUNT).with_file_name("verify-b");
-    let mounted = Mounted::new(&device_b, &point, "ro,noload,nosuid,nodev,noexec")?;
+    let mounted = Mounted::new(&fs_b, &point, "ro,noload,nosuid,nodev,noexec")?;
     check(&mounted.point, Slot::B)?;
+    if encrypted {
+        verify_encrypted(&target, &record, &mounted.point, &state_id)?;
+    }
     Ok(VerifiedInstallation {
         schema_version: 2,
         complete: true,
         slots: Slot::ALL.to_vec(),
     })
+}
+
+/// What an encrypted install adds to `verify-installation`: both roots hold
+/// the same disk key, the key opens `/var` and the other root, and both
+/// fstabs name the mappings of their root and `/var`.
+fn verify_encrypted(
+    target: &Target,
+    record: &Installation,
+    other_point: &Path,
+    state_id: &str,
+) -> Result<()> {
+    let key_path = target.root.join(crate::luks::DISK_KEY_REL);
+    let key_a = std::fs::read(&key_path).map_err(|err| {
+        refuse(format!(
+            "root A holds no disk key ('{}'): {err}",
+            key_path.display()
+        ))
+    })?;
+    let key_b = std::fs::read(other_point.join(crate::luks::DISK_KEY_REL))
+        .map_err(|err| refuse(format!("root B holds no disk key: {err}")))?;
+    if key_a != key_b {
+        return Err(refuse(
+            "root A and root B hold different disk keys; run recab init again",
+        ));
+    }
+    for (name, device) in [
+        ("/var", crate::other::device(state_id)?),
+        ("root B", crate::other::device(record.uuid(Slot::B))?),
+    ] {
+        if !crate::luks::test_keyslot(&device, 2, &key_path).map_err(|err| {
+            refuse(format!("{name} ('{}') cannot be tested: {err:#}", device.display()))
+        })? {
+            return Err(refuse(format!(
+                "the disk key in the roots does not open {name} ('{}'); add it (cryptsetup luksAddKey), then run verify-installation again",
+                device.display()
+            )));
+        }
+    }
+    let var_mapper = crate::luks::mapper_device(state_id).display().to_string();
+    for (name, point, uuid) in [
+        ("root A", target.root.clone(), record.uuid(Slot::A)),
+        ("root B", other_point.to_path_buf(), record.uuid(Slot::B)),
+    ] {
+        let fstab = std::fs::read_to_string(point.join("etc/fstab"))
+            .map_err(|err| refuse(format!("{name} has no readable fstab: {err}")))?;
+        let root_mapper = crate::luks::mapper_device(uuid).display().to_string();
+        for want in [&root_mapper, &var_mapper] {
+            if !fstab.lines().any(|line| {
+                !line.trim_start().starts_with('#') && line.split_whitespace().next() == Some(want)
+            }) {
+                return Err(refuse(format!(
+                    "{name}'s fstab does not mount '{want}'; an encrypted install names the mappings"
+                )));
+            }
+        }
+    }
+    Ok(())
 }

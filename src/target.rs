@@ -329,7 +329,9 @@ impl Lock {
     }
 }
 
-/// The PARTUUID of `device`, which recab names root partitions by.
+/// The PARTUUID of `device`, which recab names root partitions by. A device
+/// open through dm-crypt (a mapping) gives its backing partition's
+/// (`target_root::partuuid` resolves through the mapping).
 pub(crate) fn partuuid(device: &Path) -> Result<String> {
     target_root::partuuid(device)
         .with_context(|| format!("reading the PARTUUID of '{}'", device.display()))?

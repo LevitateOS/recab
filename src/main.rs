@@ -80,6 +80,32 @@ enum Command {
         /// filesystem that is not this installation's ext4).
         #[arg(long)]
         fresh: bool,
+        /// Accept a release initramfs without the unlock step on an encrypted
+        /// install (a person who will replace the initramfs before the first
+        /// boot of the other root).
+        #[arg(long)]
+        allow_initramfs_without_unlock: bool,
+    },
+
+    /// Change the passphrase (or, with --recovery-key, the recovery key) of
+    /// an encrypted install: root A, root B and /var together, authorized by
+    /// the disk key. The current passphrase or recovery key is asked first;
+    /// the new one twice. A run that stops half way is finished by running it
+    /// again with the same new passphrase.
+    Passphrase {
+        /// Change the recovery key (shown once) instead of the passphrase.
+        #[arg(long)]
+        recovery_key: bool,
+        /// Read the passphrases from stdin (the current one on the first
+        /// line, the new one on the second and third, twice the same; the
+        /// recovery-key change reads only the first line) instead of asking
+        /// on the terminal.
+        #[arg(long)]
+        stdin: bool,
+        /// Accept a passphrase shorter than 8 characters (an empty one is
+        /// still refused).
+        #[arg(long)]
+        short_passphrase: bool,
     },
 
     /// Change this computer's settings in /etc at the next boot.
@@ -174,6 +200,14 @@ enum Command {
         /// Its initramfs (A/B needs the installed one).
         #[arg(long)]
         initrd: Option<PathBuf>,
+        /// A/B on an encrypted install: the disk key recpart made
+        /// (`/run/recpart/disk.key`), written into root A before it is copied.
+        #[arg(long, value_name = "FILE")]
+        disk_key: Option<PathBuf>,
+        /// Accept an initramfs without the unlock step on an encrypted root
+        /// (a person who will replace the initramfs before the first boot).
+        #[arg(long)]
+        allow_initramfs_without_unlock: bool,
         /// Extra kernel options for the entries (for example consoles).
         #[arg(long, default_value = "")]
         options: String,
@@ -252,6 +286,7 @@ fn main() -> ExitCode {
         Command::Status => "status",
         Command::Copy { .. } => "copy",
         Command::Update { .. } => "update",
+        Command::Passphrase { .. } => "passphrase",
         Command::Settings {
             action: SettingsAction::Reset { .. },
         } => "settings reset",
@@ -350,6 +385,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             reinstall,
             discard_changes,
             fresh,
+            allow_initramfs_without_unlock,
         } => {
             let report = recab::Reporter { json };
             let updated = recab::update(
@@ -358,6 +394,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     reinstall,
                     discard_changes,
                     fresh,
+                    allow_initramfs_without_unlock,
                 },
             )?;
             report.done(&updated);
@@ -475,6 +512,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             slot_b_erase,
             take_fallback,
             esp_type_any,
+            disk_key,
+            allow_initramfs_without_unlock,
         } => {
             let layout = match (mode, slot_a, slot_b, root_device, slot_b_erase) {
                 (InstallMode::Ab, Some(slot_a), Some(slot_b), None, slot_b_erase) => InitLayout::Ab {
@@ -497,8 +536,15 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 options,
                 take_fallback,
                 esp_type_any,
+                disk_key,
+                allow_initramfs_without_unlock,
             })?
         }
+        Command::Passphrase {
+            recovery_key,
+            stdin,
+            short_passphrase,
+        } => recab::passphrase(recovery_key, stdin, short_passphrase)?,
         Command::VerifyInstallation { root } => {
             let verified = recab::verify_installation(&root)?;
             if json {
@@ -549,6 +595,7 @@ fn print_status(status: &Status) {
         other_healthy,
         other_problems,
         other_notes,
+        encryption,
     } = status;
     println!("Booted root (locked, read-only): {booted}");
     match startup.as_str() {
@@ -630,6 +677,10 @@ fn print_status(status: &Status) {
         println!(
             "Root {other} was changed by hand since it was last recorded; 'recab copy' and 'recab update' refuse to overwrite it without '--discard-changes' ('recab compare' lists the differences)"
         );
+    }
+    match encryption.as_str() {
+        "luks2" => println!("Disk encryption: LUKS2 (this root, the other root and /var are encrypted)"),
+        _ => println!("Disk encryption: none"),
     }
     let upper = format!(
         "/{}/{}",

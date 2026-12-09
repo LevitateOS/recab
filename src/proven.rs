@@ -178,15 +178,33 @@ pub(crate) fn check_other(running: &Running) -> Result<OtherHealth> {
     let mut problems = Vec::new();
     let mut notes = Vec::new();
     let device = crate::other::device(running.record.uuid(other))?;
+    // The filesystem device: an encrypted other root opens with this root's
+    // disk key. A container the key does not open is a problem, not an
+    // error: copy recreates it.
+    let fsdev = match crate::luks::open_other(&device, &format!("root {other}")) {
+        Ok(fsdev) => fsdev,
+        Err(err) => {
+            problems.push(format!("{err:#}. 'recab copy' creates it anew."));
+            let health = OtherHealth {
+                schema_version: 1,
+                boot_id: boot_id(running),
+                healthy: false,
+                problems,
+                notes,
+            };
+            write_json(Path::new(HEALTH_FILE), &health)?;
+            return Ok(health);
+        }
+    };
     let mounted = running.other_mount()?;
     let mut temporary = None;
     let point = match &mounted {
         Some(point) => Some(point.clone()),
-        None => match e2fsck_clean(&device) {
+        None => match e2fsck_clean(&fsdev) {
             Fsck::Clean => {
                 notes.push(format!("root {other} is not mounted; its filesystem is marked clean"));
                 let at = Path::new(crate::other::OTHER_MOUNT).with_file_name("health");
-                match crate::other::Mounted::new(&device, &at, "ro,noload,nosuid,nodev,noexec") {
+                match crate::other::Mounted::new(&fsdev, &at, "ro,noload,nosuid,nodev,noexec") {
                     Ok(m) => {
                         let p = m.point.clone();
                         temporary = Some(m);
