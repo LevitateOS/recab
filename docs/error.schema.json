@@ -22,6 +22,11 @@
           "const": "partial_update",
           "description": "Something changed and something did not; the message says what.",
           "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "The window that started the change asked it to stop\n(`--stop-on-stdin-close`): nothing after the last safe point changed.",
+          "type": "string"
         }
       ]
     }
