@@ -843,7 +843,7 @@ impl Synchronization {
                 offset += length as u64;
             }
         }
-        output.sync_all()?;
+        // No per-file fsync here: durability comes from the syncfs at the end of apply().
         if detach {
             fs::rename(write_target.path(), target.path())?;
         }
