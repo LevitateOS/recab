@@ -4,13 +4,14 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::refuse;
 use crate::filesystem::{self, Root};
@@ -102,8 +103,8 @@ impl Inventory {
             let mut unique: Vec<(PathBuf, u64, i64, i64)> = Vec::new();
             let mut slots: BTreeMap<(u64, u64), usize> = BTreeMap::new();
             for file in &pending {
-                if !slots.contains_key(&(file.dev, file.ino)) {
-                    slots.insert((file.dev, file.ino), unique.len());
+                if let Entry::Vacant(slot) = slots.entry((file.dev, file.ino)) {
+                    slot.insert(unique.len());
                     unique.push((
                         file.relative.clone(),
                         file.len,
@@ -114,12 +115,12 @@ impl Inventory {
             }
             let workers = 4usize.min(unique.len());
             let chunk = unique.len().div_ceil(workers);
-            let chunks: Vec<Result<Vec<(String, Option<Vec<Extent>>)>>> =
+            let chunks: Vec<Result<Vec<Hashed>>> =
                 std::thread::scope(|scope| {
                     let mut handles = Vec::new();
                     for group in unique.chunks(chunk) {
                         let root_path = path.to_owned();
-                        handles.push(scope.spawn(move || -> Result<Vec<(String, Option<Vec<Extent>>)>> {
+                        handles.push(scope.spawn(move || -> Result<Vec<Hashed>> {
                             let root = Root::open(&root_path)?;
                             let mut done = Vec::new();
                             for (relative, len, ctime, ctime_nsec) in group {
@@ -151,7 +152,7 @@ impl Inventory {
                         })
                         .collect()
                 });
-            let mut hashed: Vec<(String, Option<Vec<Extent>>)> = Vec::with_capacity(unique.len());
+            let mut hashed: Vec<Hashed> = Vec::with_capacity(unique.len());
             for group in chunks {
                 hashed.extend(group?);
             }
@@ -185,6 +186,10 @@ impl Inventory {
         Ok(digest(&serde_json::to_vec(&canonical)?))
     }
 }
+
+/// What the post-pass in [`Inventory::capture`] reads of one inode: the
+/// content digest, and where its data lies on the disk.
+type Hashed = (String, Option<Vec<Extent>>);
 
 /// A regular file whose hashing the serial walk deferred to the parallel
 /// post-pass in [`Inventory::capture`]: where its node will sit, and the
