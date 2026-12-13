@@ -145,9 +145,8 @@ enum Command {
         unchecked: bool,
     },
 
-    /// Make the booted root the boot default now, whatever its startup said
-    /// (ends a trial or a held-back start). The other root becomes the
-    /// previous system.
+    /// Make the booted root the boot default now, whatever its startup said.
+    /// The other root becomes the previous system.
     Keep,
 
     /// Run once per boot by recab-started: wait for startup to finish and,
