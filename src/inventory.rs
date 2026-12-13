@@ -13,7 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::error::refuse;
+use crate::error::{refuse, refuse_destination, DestinationCause};
 use crate::filesystem::{self, Root};
 use crate::immutable::SLOT_FILES;
 
@@ -252,10 +252,11 @@ fn scan(
         } else if metadata.file_type().is_symlink() {
             "link"
         } else {
-            return Err(refuse(format!(
-                "unsupported special system file '{}'",
-                path.display()
-            )));
+            // In the other root, a new filesystem removes it.
+            return Err(refuse_destination(
+                DestinationCause::Contents,
+                format!("unsupported special system file '{}'", path.display()),
+            ));
         };
         let mut node = Node {
             path: path.as_os_str().as_bytes().to_vec(),
@@ -365,6 +366,9 @@ pub(crate) fn extents(file: &fs::File, size: u64) -> Result<Option<Vec<Extent>>>
             }
         }
         let end = unsafe { libc::lseek(file.as_raw_fd(), start, libc::SEEK_HOLE) };
+        if end < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
         if end <= start {
             return Err(refuse("invalid sparse extent from system filesystem"));
         }

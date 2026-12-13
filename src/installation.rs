@@ -279,16 +279,15 @@ pub(crate) fn run(
     }
     let verdict = crate::slot_b::check(a, b, &fs_b, &roots[0], &roots[1], recorded, slot_b_erase)?;
     let loader = init::loader_precheck(&target, request)?;
-    // Both slots' boot files are written below: refuse now, before the
-    // record is saved and root A is copied, when the ESP cannot hold them
-    // (a retry after a mid-write failure on a full ESP cannot succeed).
-    let boot_bytes = fs::metadata(&request.kernel)
-        .with_context(|| format!("reading '{}'", request.kernel.display()))?
-        .len()
-        + fs::metadata(initrd)
-            .with_context(|| format!("reading '{}'", initrd.display()))?
-            .len();
-    esp.require_esp_room(boot_bytes)?;
+    // Both roots' boot files and the loader are written below: refuse now,
+    // before the record is saved and root A is copied, when the ESP cannot
+    // hold them all.
+    esp.require_init_room(
+        &Slot::ALL.map(Some),
+        &request.kernel,
+        Some(initrd),
+        &init::loader_files(&target, request, &loader)?,
+    )?;
 
     Installation {
         version: 2,

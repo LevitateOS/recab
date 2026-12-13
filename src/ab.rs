@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::boot::Esp;
 use crate::error::{
-    classified, destination_cause, error_class, refuse, DestinationCause, ErrorClass,
+    classified, destination_cause, error_class, or_class, refuse, DestinationCause, ErrorClass,
 };
 use crate::init_system::{Health, Startup};
 use crate::installation::Installation;
@@ -332,7 +332,18 @@ pub(crate) fn copy_locked(
 
     // Read and check, writing nothing. A root this run mounts is mounted
     // read-only until its entries are gone.
-    let mounted_here = mounted.is_none() && crate::other::mount(&fsdev, point, false).is_ok();
+    // `--fresh` needs nothing from it, so there any failed mount is only "not
+    // mounted".
+    let mounted_here = mounted.is_none()
+        && match crate::other::mount_to_read(&fsdev, point) {
+            Ok(done) => done,
+            Err(_) if fresh => false,
+            Err(err) => {
+                return Err(or_class(err, ErrorClass::StateOrDetection).context(format!(
+                    "root {to} could not be mounted to read it, so it was left as it was; run the command again, or pass --fresh to create its filesystem anew"
+                )))
+            }
+        };
     let readable = mounted.is_some() || mounted_here;
     let read_only = mounted.as_ref().is_some_and(|(_, ro)| *ro) || mounted_here;
     let checked = (|| -> Result<_> {
@@ -357,7 +368,21 @@ pub(crate) fn copy_locked(
             Plan::Recreate(format!("root {to} cannot be mounted"))
         } else {
             match Synchronization::observe(point, &boundaries) {
-                Err(err) => Plan::Recreate(format!("root {to} cannot be read ({err:#})")),
+                // Its filesystem is damaged, or it holds something no copy
+                // can be made over.
+                Err(err)
+                    if crate::filesystem::damaged(&err) || destination_cause(&err).is_some() =>
+                {
+                    Plan::Recreate(format!("root {to} cannot be read ({err:#})"))
+                }
+                Err(err) if error_class(&err) == Some(ErrorClass::Stopped) => return Err(err),
+                // A file that changed while it was read, or a failure of
+                // this run, does not say the filesystem is damaged.
+                Err(err) => {
+                    return Err(or_class(err, ErrorClass::StateOrDetection).context(format!(
+                        "root {to} could not be read, so it was left as it was; run the command again, or pass --fresh to create its filesystem anew"
+                    )))
+                }
                 Ok(observed) => match Synchronization::plan(&prepared, observed) {
                     Ok(sync) => Plan::InPlace(sync),
                     Err(err) => match destination_cause(&err) {
@@ -380,6 +405,30 @@ pub(crate) fn copy_locked(
                 },
             }
         };
+        // A filesystem that is not this installation's ext4 may be someone's
+        // files (reformatting in place keeps the PARTUUID): refuse before
+        // anything is removed or written, unless `--fresh` names the erase.
+        // An unreadable blkid and an ext4 pass, here and below. The check reads
+        // the filesystem device (`fsdev`): on an encrypted root B that is the
+        // open mapping, whose ext4 shows through the LUKS header the partition
+        // itself reports as `crypto_LUKS`.
+        if matches!(plan, Plan::Recreate(_)) && !fresh {
+            crate::other::require_fresh_or_ext4(&fsdev, to)?;
+        }
+        // A root mounted where recab does not see it is in use: mkfs would
+        // refuse it, but only after its entries are gone. recab's own mount
+        // holds the device too, so then there is nothing to ask.
+        if matches!(plan, Plan::Recreate(_)) && !readable {
+            crate::other::require_not_in_use(&fsdev, to)?;
+        }
+        // The ESP must hold the boot files before the entries go: refuse before
+        // anything is removed or written.
+        running
+            .esp
+            .require_esp_room(running.esp.boot_file_sizes(from)?)?;
+        // The last moment a stop leaves everything as it was: the overwrite
+        // begins right after this.
+        crate::stop::check()?;
         Ok((prepared, plan))
     })();
     let (prepared, plan) = match checked {
@@ -391,22 +440,6 @@ pub(crate) fn copy_locked(
             return Err(err);
         }
     };
-
-    // A filesystem that is not this installation's ext4 may be someone's
-    // files (reformatting in place keeps the PARTUUID): refuse before
-    // anything is removed or written, unless `--fresh` names the erase.
-    // An unreadable blkid and an ext4 pass, here and below. The check reads
-    // the filesystem device (`fsdev`): on an encrypted root B that is the
-    // open mapping, whose ext4 shows through the LUKS header the partition
-    // itself reports as `crypto_LUKS`.
-    if matches!(plan, Plan::Recreate(_)) && !fresh {
-        crate::other::require_fresh_or_ext4(&fsdev, to)?;
-    }
-    // The ESP must hold the boot files before the entries go: refuse before
-    // anything is removed or written.
-    running
-        .esp
-        .require_esp_room(running.esp.boot_file_sizes(from)?)?;
 
     crate::proven::forget_health();
     crate::other_record::begin_overwrite(running)?;
@@ -423,7 +456,7 @@ pub(crate) fn copy_locked(
                 crate::other::unmount(point)?;
             }
             crate::other::make_filesystem(&fsdev)?;
-            crate::other::mount(&fsdev, point, true)?;
+            crate::other::mount(&fsdev, point)?;
             let observed = Synchronization::observe(point, prepared.boundaries())?;
             Synchronization::plan(&prepared, observed)
         };

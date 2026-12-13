@@ -82,16 +82,14 @@ pub(crate) fn run(target: Target, request: &InitRequest) -> Result<()> {
             let esp = Esp::new(&target)?;
             let (partition, _) = esp.partition(request.esp_type_any)?;
             let loader = loader_precheck(&target, request)?;
-            // Refuse before writing when the ESP cannot hold the boot files.
-            let mut boot_bytes = std::fs::metadata(&request.kernel)
-                .with_context(|| format!("reading '{}'", request.kernel.display()))?
-                .len();
-            if let Some(initrd) = request.initrd.as_deref() {
-                boot_bytes += std::fs::metadata(initrd)
-                    .with_context(|| format!("reading '{}'", initrd.display()))?
-                    .len();
-            }
-            esp.require_esp_room(boot_bytes)?;
+            // Refuse before writing when the ESP cannot hold the one root's
+            // boot files and the loader.
+            esp.require_init_room(
+                &[None],
+                &request.kernel,
+                request.initrd.as_deref(),
+                &loader_files(&target, request, &loader)?,
+            )?;
             esp.write_slot(
                 None,
                 &uuid,
@@ -131,6 +129,22 @@ Fix efivarfs, or pass {} to move the other file to {}.{}-saved and put {}'s load
         }
     }
     Ok(layout)
+}
+
+/// What [`install_loader`] writes on the ESP, for the room check: the loader
+/// in `EFI/<ID>/`, then the fallback unless it stays another system's.
+pub(crate) fn loader_files(
+    target: &Target,
+    request: &InitRequest,
+    layout: &recboot::loader::Layout,
+) -> Result<Vec<(PathBuf, String)>> {
+    let source = layout.source(&target.root);
+    let fallback = layout.fallback_rel();
+    let mut files = vec![(source.clone(), layout.loader_rel())];
+    if request.take_fallback || layout.owner(&fallback)? != recboot::loader::Owner::Foreign {
+        files.push((source, fallback));
+    }
+    Ok(files)
 }
 
 /// Put the installed system's systemd-boot on its ESP (`EFI/<ID>/`, and the

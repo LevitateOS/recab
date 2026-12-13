@@ -223,7 +223,12 @@ impl Entry {
         .join(&self.name)
     }
     pub fn metadata(&self) -> Result<Option<fs::Metadata>> {
-        Ok(target_root::metadata(&self.path())?)
+        // The error keeps its error number, which [`damaged`] reads.
+        match fs::symlink_metadata(self.path()) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("reading system entry {:?}", self.name)),
+        }
     }
     pub fn file_type(&self) -> Result<Option<u32>> {
         let name = CString::new(self.name.as_bytes())?;
@@ -341,6 +346,21 @@ impl Entry {
 pub(crate) fn missing(err: &anyhow::Error) -> bool {
     err.downcast_ref::<std::io::Error>()
         .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Reading failed because the filesystem is damaged or its disk does not
+/// read: an I/O error, what ext4 says of its own broken metadata (EUCLEAN,
+/// EBADMSG), or a text file of the system that holds no text. Any other
+/// error (a stop, a file that changed meanwhile, no memory) does not say so.
+pub(crate) fn damaged(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|err| {
+            matches!(
+                err.raw_os_error(),
+                Some(libc::EIO | libc::EUCLEAN | libc::EBADMSG)
+            ) || err.kind() == std::io::ErrorKind::InvalidData
+        })
 }
 
 pub(crate) fn xattrs(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {

@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use std::fs;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -80,22 +80,41 @@ pub(crate) fn unlock(device: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Mount `device` (ext4) at `point`, read-write or read-only, creating
-/// `point`.
-pub(crate) fn mount(device: &Path, point: &Path, writable: bool) -> Result<()> {
+/// Mount `device` (ext4) at `point` read-write, creating `point`.
+pub(crate) fn mount(device: &Path, point: &Path) -> Result<()> {
     fs::create_dir_all(point).with_context(|| format!("creating '{}'", point.display()))?;
-    let options = if writable {
-        "rw,nosuid,nodev"
-    } else {
-        "ro,nosuid,nodev"
-    };
     target_root::run(
         Command::new("mount")
-            .args(["-t", "ext4", "-o", options])
+            .args(["-t", "ext4", "-o", "rw,nosuid,nodev"])
             .arg(device)
             .arg(point),
     )?;
     Ok(())
+}
+
+/// Mount `device` (ext4) at `point` read-only, creating `point`. `false`:
+/// mount refused the filesystem. A mount that could not run or was ended
+/// says nothing about the filesystem and is an error.
+pub(crate) fn mount_to_read(device: &Path, point: &Path) -> Result<bool> {
+    fs::create_dir_all(point).with_context(|| format!("creating '{}'", point.display()))?;
+    let output = Command::new("mount")
+        .args(["-t", "ext4", "-o", "ro,nosuid,nodev"])
+        .arg(device)
+        .arg(point)
+        .output()
+        .context("running mount")?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        // mount(8): "mount failure".
+        Some(32) => Ok(false),
+        _ => Err(refuse(format!(
+            "mounting '{}' at '{}' failed ({}): {}",
+            device.display(),
+            point.display(),
+            target_root::status_text(output.status),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
+    }
 }
 
 /// Make the mount at `point` read-write.
@@ -158,6 +177,28 @@ Back up anything you keep there, then pass --fresh to create its filesystem anew
             device.display(),
             label.map(|l| format!(" labelled '{l}'")).unwrap_or_default(),
         ))),
+    }
+}
+
+/// Refuse to create the other root `slot`'s filesystem anew while something
+/// holds `device` (the filesystem device: the open mapping of an encrypted
+/// root), such as a mount in another mount namespace: the exclusive open
+/// mkfs.ext4 makes too. Any other failed open is left to the steps after.
+pub(crate) fn require_not_in_use(device: &Path, slot: crate::Slot) -> Result<()> {
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EXCL)
+        .open(device);
+    match opened {
+        Err(err) if err.raw_os_error() == Some(libc::EBUSY) => Err(refuse(format!(
+            "root {slot} ('{}') is in use, though it is not mounted here: another mount namespace (a container or a service) may have it mounted, so its filesystem cannot be created anew; nothing was changed. \
+Stop what uses it ('grep -lw {number} /proc/*/mountinfo' finds it), then run the command again",
+            device.display(),
+            number = fs::metadata(device)
+                .map(|m| format!("{}:{}", libc::major(m.rdev()), libc::minor(m.rdev())))
+                .unwrap_or_else(|_| device.display().to_string()),
+        ))),
+        _ => Ok(()),
     }
 }
 

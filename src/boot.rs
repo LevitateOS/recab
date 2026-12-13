@@ -11,7 +11,8 @@
 
 use anyhow::{Context, Result};
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use crate::entry::{
     cmdline_root, cmdline_root_text, entry_file, entry_name, layout_name, loader_default,
@@ -481,7 +482,7 @@ Make efivarfs writable, then run 'recab keep'"
             let Some(source) = source else { continue };
             let dest = dir.join(name);
             // A layout that already loads this very file keeps it as it is.
-            if fs::canonicalize(source).ok() != fs::canonicalize(&dest).ok() {
+            if !same_file(source, &dest) {
                 target_root::copy_durable(source, &dest)?;
             }
         }
@@ -516,12 +517,65 @@ Make efivarfs writable, then run 'recab keep'"
         Ok(())
     }
 
-    /// Refuse before writing boot files when the ESP lacks room for
-    /// `needed` bytes: twice that (a durable write keeps a temporary copy
-    /// beside the file) plus room for the entries. Nothing is changed.
+    /// Refuse before one root's boot files (`needed` bytes) are replaced
+    /// when the ESP lacks room: twice their size (each new file is written
+    /// in full beside the old one) plus room for the entries. Nothing is
+    /// changed.
     pub fn require_esp_room(&self, needed: u64) -> Result<()> {
+        self.require_free(needed.saturating_mul(2).saturating_add(64 * 1024))
+    }
+
+    /// Refuse before `recab init` writes anything when the ESP lacks room
+    /// for all of it: the kernel and initramfs of each of `slots`, then the
+    /// `loaders` (each a file and its place on the ESP), in the order they
+    /// are written. A durable write puts the new file beside the old one and
+    /// then frees the old one, so a file that is there already (a retry)
+    /// needs its room only while it is written. Nothing is changed.
+    pub fn require_init_room(
+        &self,
+        slots: &[Option<Slot>],
+        kernel: &Path,
+        initrd: Option<&Path>,
+        loaders: &[(PathBuf, String)],
+    ) -> Result<()> {
+        let mut writes = Vec::new();
+        for slot in slots {
+            let dir = self.path(&layout_name(&self.prefix, *slot));
+            for (source, name) in [(initrd, INITRD_FILE), (Some(kernel), KERNEL_FILE)] {
+                let Some(source) = source else { continue };
+                let dest = dir.join(name);
+                if !same_file(source, &dest) {
+                    writes.push((source.to_path_buf(), dest));
+                }
+            }
+        }
+        for (source, place) in loaders {
+            writes.push((source.clone(), self.path(place)));
+        }
+        // A file takes whole clusters, which is the block size FAT reports.
+        let cluster = fs::metadata(&self.target.esp)
+            .with_context(|| format!("reading '{}'", self.target.esp.display()))?
+            .blksize()
+            .max(4096);
+        let round = |bytes: u64| bytes.div_ceil(cluster) * cluster;
+        // What the writes so far added, and the most they ever need.
+        let (mut added, mut want) = (0i64, 0i64);
+        for (source, dest) in &writes {
+            let new = fs::metadata(source)
+                .with_context(|| format!("reading '{}'", source.display()))?
+                .len();
+            let old = target_root::metadata(dest)?.map_or(0, |m| m.len());
+            want = want.max(added + round(new) as i64);
+            added += round(new) as i64 - round(old) as i64;
+        }
+        // One cluster each for at most six entries, loader.conf, a temporary
+        // copy of one of them, and the folders.
+        self.require_free(want as u64 + 16 * cluster)
+    }
+
+    /// Refuse when the ESP has less than `want` bytes free.
+    fn require_free(&self, want: u64) -> Result<()> {
         let free = recboot::esp::free_bytes(&self.target.esp)?;
-        let want = needed.saturating_mul(2).saturating_add(64 * 1024);
         if free < want {
             return Err(refuse(format!(
                 "the ESP at '{}' has {free} bytes free, but writing the boot files needs {want}; nothing was changed. \
@@ -663,6 +717,11 @@ Free space on the ESP (remove the kernel directory of a root that no longer exis
             }
         }
     }
+}
+
+/// `source` is the very file at `dest`, so there is nothing to write.
+fn same_file(source: &Path, dest: &Path) -> bool {
+    fs::canonicalize(source).ok() == fs::canonicalize(dest).ok()
 }
 
 /// An entry id as its file name.

@@ -353,8 +353,9 @@ impl Synchronization {
         })
     }
 
-    /// Read the destination. An error here means the destination itself
-    /// cannot be opened or read.
+    /// Read the destination. An error here is not always about the
+    /// destination (a stop asked meanwhile, a file that changed while it was
+    /// read): [`filesystem::damaged`] tells.
     pub fn observe(destination: &Path, boundaries: &BTreeSet<Vec<u8>>) -> Result<Observed> {
         Ok(Observed {
             root: Root::open(destination)?,

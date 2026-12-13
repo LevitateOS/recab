@@ -43,6 +43,10 @@ trial option (REQ-6).
 - `/boot` must be the ESP: mounted, vfat, GPT type
   `c12a7328-f81f-11d2-ba4b-00a0c93ec93b` (or MBR type `0xef`).
   `--esp-type-any` accepts a vfat `/boot` of another type.
+- Before it writes anything there, the ESP must have room for all init puts on
+  it: each root's kernel and initramfs (one root on a mutable install), the
+  loader and its fallback copy, and the entries. A file that is there already
+  needs its room only while it is replaced.
 - On an encrypted install root A, root B and `/var` are one LUKS2 container
   each, and the ESP is never encrypted. Root A, root B and `/var` must all be
   encrypted or all plain; a mix is refused, naming what each is. When they
@@ -93,7 +97,10 @@ afterwards.
   with the booted root, or a copy that does not fit even a new filesystem on
   the other root's partition, leaves the other root as it was. A new
   filesystem is made only when the other root cannot be mounted or read, or
-  what it holds stops the copy, or `--fresh` is given. What it holds stops
+  what it holds stops the copy, or `--fresh` is given. It cannot be read when
+  its filesystem or disk reports the damage; a stop asked while reading, a
+  file that changed meanwhile or a failure of recab itself is not that: the
+  copy ends and the other root is left as it was. What it holds stops
   the copy when something in it is in the way (found when planning, or when
   writing, after which the copy is made again once on the new filesystem) or
   when the copy does not fit into it as it is but fits a new filesystem. A
