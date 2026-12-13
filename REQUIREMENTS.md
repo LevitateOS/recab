@@ -197,9 +197,11 @@ root and picks the other root for the next boot only. Mutable installs use
 the boot default; REQ-6 decides what happens after the reboot.
 - Before any program is started, it finds `recupdate` and `recipe` on
   `PATH`.
-- Then `recupdate check --json` names the newest release. When its serial is
-  not newer than the booted root's, nothing is touched and the run ends with
-  exit 0, saying so (`up_to_date: true`); `--reinstall` goes on. When
+- Then `recupdate check --json` names the release to install in `available`:
+  a newer one, or the booted root's own while that is only partly installed
+  there (`available.unfinished` names the packages still of the release
+  before; a `note` says so). Without one nothing is touched and the run ends
+  with exit 0, saying so (`up_to_date: true`); `--reinstall` goes on. When
   `other.json` says the other root holds that release from an update, it was
   not changed since (flag clear, fingerprint equal) and both its entries are
   there, only step 5 runs. Otherwise the write rule (REQ-9) and REQ-5's
@@ -368,7 +370,7 @@ started the change asked it to stop).
   root (`<id>-a`, `<id>-b`) and three entries per root: `<id>-a.conf`
   (title `<OS> (root A)`, `sort-key <id>`), `<id>-a-safe.conf` (title
   `<OS> (root A, safe graphics)`, `sort-key <id>-safe`, the same kernel,
-  initramfs and options plus `nomodeset`) and `<id>-a-shipped.conf` (title
+  initramfs and options plus `nomodeset` and without `quiet loglevel=3`) and `<id>-a-shipped.conf` (title
   `<OS> (root A, shipped settings)`, `sort-key <id>-shipped`, the same
   kernel, initramfs and options plus `recab.settings=temporary`). A root's
   three entries are removed together (the normal one first) and written

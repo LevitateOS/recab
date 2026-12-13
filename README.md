@@ -76,7 +76,9 @@ sudo recab update --reinstall   # also when the booted root already runs the new
 ```
 
 `recab update` asks `recupdate check` for the newest release and stops when
-the booted root already runs it. When the other root already holds it from an
+the booted root already runs it. A release the booted root holds only in part
+(the first update from 1.0 installs the new base and leaves the programs) is
+not "already": the same command finishes it in the other root. When the other root already holds it from an
 update and was not changed since, it only picks it. Otherwise it fetches the
 release, saves the settings (`/var/lib/recab/etc/before-<serial>`), makes the
 other root a copy of the booted root, applies the release to it with Recipe

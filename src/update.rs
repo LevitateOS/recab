@@ -1,9 +1,10 @@
 //! `recab update`: install a release into the other root and start it at the
 //! next boot, once (docs/release-engineering.md §6a and §10).
 //!
-//! Before step 1, `recupdate check --json` names the newest release. When it
-//! is not newer than the booted root's, nothing is touched (`--reinstall`
-//! goes on). When the other root already holds it, unchanged since recab
+//! Before step 1, `recupdate check --json` names the release to install: a
+//! newer one, or the booted root's own while that is only partly installed
+//! there (the update that brought it left packages of the release before). With
+//! neither, nothing is touched (`--reinstall` goes on). When the other root already holds it, unchanged since recab
 //! wrote it, with both entries, only step 5 runs. Otherwise the write rule
 //! applies (the booted root must be the boot default, or the other root
 //! unbootable; 'recab keep' overrides), and the other root
@@ -402,8 +403,12 @@ struct Release {
 struct Checked {
     /// The booted root's release.
     installed: Release,
-    /// The channel's release when it is newer.
+    /// The channel's release when it is newer, or the installed one while it
+    /// is only partly installed.
     available: Option<Release>,
+    /// The packages of the installed release still to be updated, when
+    /// `available` is that release.
+    unfinished: Vec<String>,
 }
 
 /// Before step 1: `recupdate check --json`, which downloads nothing but the
@@ -444,6 +449,12 @@ fn check(recupdate: &Path) -> Result<Checked> {
             serde_json::Value::Null => None,
             value => Some(release(value, "available")?),
         },
+        unfinished: report["available"]["unfinished"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str().map(str::to_string))
+            .collect(),
     })
 }
 
@@ -715,6 +726,15 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
 
     // Rule 3: a root changed by hand is not overwritten.
     let guarded = crate::other_record::guard(&running, options.discard_changes)?;
+
+    if !checked.unfinished.is_empty() {
+        report.note(&format!(
+            "Release {} (serial {}) is only partly installed in root {from}: {} still have to be updated. This update finishes it in root {to}.",
+            wanted.version,
+            wanted.serial,
+            checked.unfinished.join(", ")
+        ));
+    }
 
     // A stop asked on the way takes effect between the steps; steps 4 and 5
     // hold no check, so a stop asked there finishes the update instead.

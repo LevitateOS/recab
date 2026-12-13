@@ -69,7 +69,7 @@ enum Command {
     /// apply-release, the other root's boot files, boot-other. The booted
     /// root is not touched.
     Update {
-        /// Apply the newest release also when the booted root has it.
+        /// Apply the newest release also when the booted root has all of it.
         #[arg(long)]
         reinstall: bool,
         /// Overwrite the other root although it was changed by hand since

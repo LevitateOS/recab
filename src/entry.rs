@@ -13,11 +13,14 @@ pub const KERNEL_FILE: &str = "vmlinuz";
 pub const INITRD_FILE: &str = "initramfs.img";
 
 /// Every root starts read-only. A mutable install remounts it writable
-/// through fstab; an A/B root stays read-only. Quiet: a full boot log to
-/// a 115200-baud serial console takes seconds of synchronous output; the
-/// debug entry (live media) carries no quiet. Callers can still append
-/// their own `loglevel=` in extra options.
-const ROOT_OPTIONS: &[&str] = &["ro", "rootwait", "panic=10", "quiet", "loglevel=3"];
+/// through fstab; an A/B root stays read-only.
+const ROOT_OPTIONS: &[&str] = &["ro", "rootwait", "panic=10"];
+
+/// Quiet, after [`ROOT_OPTIONS`]: a full boot log to a 115200-baud serial
+/// console takes seconds of synchronous output. A `loglevel=` in the extra
+/// options wins. The safe-graphics entry is the one without them, so one
+/// entry shows the whole boot.
+const QUIET_OPTIONS: &[&str] = &["quiet", "loglevel=3"];
 
 /// The keys whose value is a file the entry loads from the ESP.
 const BOOT_FILE_KEYS: &[&str] = &["linux", "efi", "initrd", "devicetree"];
@@ -200,12 +203,26 @@ impl Entry {
         if initrd {
             lines.push(format!("initrd /{dir}/{INITRD_FILE}"));
         }
+        let extra = extra_options(extra);
         let mut options = vec![format!("root=PARTUUID={partuuid}")];
-        options.extend(ROOT_OPTIONS.iter().map(|o| o.to_string()));
+        // `extra` may be another entry's options: what it says about the
+        // console output stays once, and a `loglevel=` of its own wins.
+        options.extend(
+            ROOT_OPTIONS
+                .iter()
+                .chain(QUIET_OPTIONS)
+                .filter(|o| {
+                    let word = o.split_inclusive('=').next().unwrap_or(o);
+                    !extra
+                        .split_whitespace()
+                        .any(|e| e == **o || (word.ends_with('=') && e.starts_with(word)))
+                })
+                .map(|o| o.to_string()),
+        );
         if ab.is_some() {
             options.push(recinit::installed::IMMUTABLE_OPTION.to_string());
         }
-        options.extend(extra_options(extra).split_whitespace().map(str::to_string));
+        options.extend(extra.split_whitespace().map(str::to_string));
         lines.push(format!("options {}", options.join(" ")));
         Self { lines }.with_trial(trial)
     }
@@ -287,14 +304,17 @@ impl Entry {
 
     /// This A/B root's entry as its safe-graphics entry: the safe title and
     /// sort key, and the kernel options with `nomodeset` (a `nomodeset`
-    /// already there stays a single one). The same kernel, initramfs and
-    /// other options, so it boots like the normal entry on any display.
+    /// already there stays a single one) and without [`QUIET_OPTIONS`]. The
+    /// same kernel, initramfs and other options, so it boots like the normal
+    /// entry on any display.
     pub fn as_safe(&self, title: &str, prefix: &str) -> Self {
         use recinit::installed::SETTINGS_TEMPORARY_OPTION;
         let mut options = self
             .options()
             .split_whitespace()
-            .filter(|o| *o != SETTINGS_TEMPORARY_OPTION && *o != "nomodeset")
+            .filter(|o| {
+                *o != SETTINGS_TEMPORARY_OPTION && *o != "nomodeset" && !QUIET_OPTIONS.contains(o)
+            })
             .map(str::to_string)
             .collect::<Vec<_>>();
         options.push("nomodeset".to_string());
@@ -377,7 +397,7 @@ pub(crate) fn loader_with_default(text: Option<&str>, entry: &str) -> String {
                 .filter(|line| !key_value(line).is_some_and(|(key, _)| key == "default"))
                 .map(str::to_string),
         ),
-        None => lines.extend(["timeout 2".to_string(), "editor 0".to_string()]),
+        None => lines.extend(["timeout 5".to_string(), "editor 0".to_string()]),
     }
     lines.join("\n") + "\n"
 }
