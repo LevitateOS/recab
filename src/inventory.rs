@@ -85,16 +85,82 @@ impl Inventory {
             extents: None,
         }];
         let mut links = BTreeMap::new();
-        let mut digests = BTreeMap::new();
+        let mut pending: Vec<PendingFile> = Vec::new();
         scan(
             &root,
             Path::new(""),
             root.device()?,
             boundaries,
             &mut links,
-            &mut digests,
+            &mut pending,
             &mut entries,
         )?;
+        // Hash the regular files in parallel, grouped by inode so
+        // hardlinked names still hash once. Entry order and contents are
+        // exactly what the serial scan produced; only the hashing moved.
+        if !pending.is_empty() {
+            let mut unique: Vec<(PathBuf, u64, i64, i64)> = Vec::new();
+            let mut slots: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+            for file in &pending {
+                if !slots.contains_key(&(file.dev, file.ino)) {
+                    slots.insert((file.dev, file.ino), unique.len());
+                    unique.push((
+                        file.relative.clone(),
+                        file.len,
+                        file.ctime,
+                        file.ctime_nsec,
+                    ));
+                }
+            }
+            let workers = 4usize.min(unique.len());
+            let chunk = unique.len().div_ceil(workers);
+            let chunks: Vec<Result<Vec<(String, Option<Vec<Extent>>)>>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for group in unique.chunks(chunk) {
+                        let root_path = path.to_owned();
+                        handles.push(scope.spawn(move || -> Result<Vec<(String, Option<Vec<Extent>>)>> {
+                            let root = Root::open(&root_path)?;
+                            let mut done = Vec::new();
+                            for (relative, len, ctime, ctime_nsec) in group {
+                                crate::stop::check()?;
+                                let entry = root.entry(relative, false)?;
+                                let mut input = entry.open()?;
+                                let content = hash_reader(&mut input)?;
+                                let file_extents = extents(&input, *len)?;
+                                let after = root.metadata(relative)?.ok_or_else(|| {
+                                    refuse("system changed during inventory")
+                                })?;
+                                if after.ctime() != *ctime || after.ctime_nsec() != *ctime_nsec {
+                                    return Err(refuse(format!(
+                                        "system changed during inventory at '{}'",
+                                        relative.display()
+                                    )));
+                                }
+                                done.push((content, file_extents));
+                            }
+                            Ok(done)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .unwrap_or_else(|_| Err(refuse("inventory hashing worker stopped")))
+                        })
+                        .collect()
+                });
+            let mut hashed: Vec<(String, Option<Vec<Extent>>)> = Vec::with_capacity(unique.len());
+            for group in chunks {
+                hashed.extend(group?);
+            }
+            for file in &pending {
+                let (content, file_extents) = &hashed[slots[&(file.dev, file.ino)]];
+                entries[file.index].content = Some(content.clone());
+                entries[file.index].extents = file_extents.clone();
+            }
+        }
         Ok(Self {
             version: 1,
             entries,
@@ -120,13 +186,26 @@ impl Inventory {
     }
 }
 
+/// A regular file whose hashing the serial walk deferred to the parallel
+/// post-pass in [`Inventory::capture`]: where its node will sit, and the
+/// identity its post-hash re-check compares against.
+struct PendingFile {
+    index: usize,
+    relative: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
 fn scan(
     root: &Root,
     relative: &Path,
     device: u64,
     boundaries: &BTreeSet<Vec<u8>>,
     links: &mut BTreeMap<(u64, u64), Vec<u8>>,
-    digests: &mut BTreeMap<(u64, u64), (Option<String>, Option<Vec<Extent>>)>,
+    pending: &mut Vec<PendingFile>,
     entries: &mut Vec<Node>,
 ) -> Result<()> {
     // A stop asked while reading takes effect at the next folder, before
@@ -183,18 +262,27 @@ fn scan(
             extents: None,
         };
         if metadata.is_file() {
-            // Hardlinked names share one inode: hash (and map extents) once
-            // per inode, not once per name. The link map below still records
-            // which name is the leader.
-            let key = (metadata.dev(), metadata.ino());
-            if let Some((content, extents)) = digests.get(&key) {
-                node.content = content.clone();
-                node.extents = extents.clone();
+            if path != Path::new("etc/fstab")
+                && path != Path::new(recinit::installed::IMMUTABLE_CONFIG)
+            {
+                // Hashed in capture's parallel post-pass (grouped by inode
+                // there, so hardlinked names still hash once); the link
+                // map below still records which name is the leader.
+                pending.push(PendingFile {
+                    index: entries.len(),
+                    relative: path.clone(),
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
+                    len: metadata.len(),
+                    ctime: metadata.ctime(),
+                    ctime_nsec: metadata.ctime_nsec(),
+                });
             } else {
+                // The slot files: hashed here, their normalized form needs
+                // the text now.
                 let mut input = entry.open()?;
                 node.content = Some(hash_reader(&mut input)?);
                 node.extents = extents(&input, metadata.len())?;
-                digests.insert(key, (node.content.clone(), node.extents.clone()));
             }
             if path == Path::new("etc/fstab") {
                 let text = root
@@ -235,7 +323,7 @@ fn scan(
         }
         entries.push(node);
         if directory {
-            scan(root, &path, device, boundaries, links, digests, entries)?;
+            scan(root, &path, device, boundaries, links, pending, entries)?;
         }
         let after = root
             .metadata(&path)?

@@ -13,8 +13,11 @@ pub const KERNEL_FILE: &str = "vmlinuz";
 pub const INITRD_FILE: &str = "initramfs.img";
 
 /// Every root starts read-only. A mutable install remounts it writable
-/// through fstab; an A/B root stays read-only.
-const ROOT_OPTIONS: &[&str] = &["ro", "rootwait", "panic=10"];
+/// through fstab; an A/B root stays read-only. Quiet: a full boot log to
+/// a 115200-baud serial console takes seconds of synchronous output; the
+/// debug entry (live media) carries no quiet. Callers can still append
+/// their own `loglevel=` in extra options.
+const ROOT_OPTIONS: &[&str] = &["ro", "rootwait", "panic=10", "quiet", "loglevel=3"];
 
 /// The keys whose value is a file the entry loads from the ESP.
 const BOOT_FILE_KEYS: &[&str] = &["linux", "efi", "initrd", "devicetree"];
