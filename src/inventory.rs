@@ -100,7 +100,7 @@ impl Inventory {
         // hardlinked names still hash once. Entry order and contents are
         // exactly what the serial scan produced; only the hashing moved.
         if !pending.is_empty() {
-            let mut unique: Vec<(PathBuf, u64, i64, i64)> = Vec::new();
+            let mut unique: Vec<(PathBuf, u64, u64, i64, i64)> = Vec::new();
             let mut slots: BTreeMap<(u64, u64), usize> = BTreeMap::new();
             for file in &pending {
                 if let Entry::Vacant(slot) = slots.entry((file.dev, file.ino)) {
@@ -108,6 +108,7 @@ impl Inventory {
                     unique.push((
                         file.relative.clone(),
                         file.len,
+                        file.ino,
                         file.ctime,
                         file.ctime_nsec,
                     ));
@@ -123,16 +124,22 @@ impl Inventory {
                         handles.push(scope.spawn(move || -> Result<Vec<Hashed>> {
                             let root = Root::open(&root_path)?;
                             let mut done = Vec::new();
-                            for (relative, len, ctime, ctime_nsec) in group {
+                            for (relative, len, ino, ctime, ctime_nsec) in group {
                                 crate::stop::check()?;
                                 let entry = root.entry(relative, false)?;
                                 let mut input = entry.open()?;
                                 let content = hash_reader(&mut input)?;
                                 let file_extents = extents(&input, *len)?;
                                 let after = root.metadata(relative)?.ok_or_else(|| {
-                                    refuse("system changed during inventory")
+                                    refuse(format!(
+                                        "system changed during inventory at '{}'",
+                                        relative.display()
+                                    ))
                                 })?;
-                                if after.ctime() != *ctime || after.ctime_nsec() != *ctime_nsec {
+                                if after.ino() != *ino
+                                    || after.ctime() != *ctime
+                                    || after.ctime_nsec() != *ctime_nsec
+                                {
                                     return Err(refuse(format!(
                                         "system changed during inventory at '{}'",
                                         relative.display()
