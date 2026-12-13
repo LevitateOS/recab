@@ -55,6 +55,11 @@ pub fn passphrase(recovery_key: bool, from_stdin: bool, short: bool) -> Result<(
     let new: Vec<u8> = match new {
         Some(new) => {
             check_not_empty(&new)?;
+            if let Some(why) = recpart::passphrase::untypeable(&new) {
+                return Err(refuse(format!(
+                    "{why}; it could not be typed at the boot prompt. Use letters, digits, spaces and signs."
+                )));
+            }
             if new.len() < recpart::passphrase::MIN_PASSPHRASE_LEN && !short {
                 return Err(refuse(format!(
                     "Use at least {} characters; a sentence of four or five words is easier to type at boot. To use a shorter one anyway, add --short-passphrase.",
