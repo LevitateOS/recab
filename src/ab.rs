@@ -395,9 +395,12 @@ pub(crate) fn copy_locked(
     // A filesystem that is not this installation's ext4 may be someone's
     // files (reformatting in place keeps the PARTUUID): refuse before
     // anything is removed or written, unless `--fresh` names the erase.
-    // An unreadable blkid and an ext4 pass, here and below.
+    // An unreadable blkid and an ext4 pass, here and below. The check reads
+    // the filesystem device (`fsdev`): on an encrypted root B that is the
+    // open mapping, whose ext4 shows through the LUKS header the partition
+    // itself reports as `crypto_LUKS`.
     if matches!(plan, Plan::Recreate(_)) && !fresh {
-        crate::other::require_fresh_or_ext4(&device, to)?;
+        crate::other::require_fresh_or_ext4(&fsdev, to)?;
     }
     // The ESP must hold the boot files before the entries go: refuse before
     // anything is removed or written.

@@ -82,6 +82,16 @@ pub(crate) fn run(target: Target, request: &InitRequest) -> Result<()> {
             let esp = Esp::new(&target)?;
             let (partition, _) = esp.partition(request.esp_type_any)?;
             let loader = loader_precheck(&target, request)?;
+            // Refuse before writing when the ESP cannot hold the boot files.
+            let mut boot_bytes = std::fs::metadata(&request.kernel)
+                .with_context(|| format!("reading '{}'", request.kernel.display()))?
+                .len();
+            if let Some(initrd) = request.initrd.as_deref() {
+                boot_bytes += std::fs::metadata(initrd)
+                    .with_context(|| format!("reading '{}'", initrd.display()))?
+                    .len();
+            }
+            esp.require_esp_room(boot_bytes)?;
             esp.write_slot(
                 None,
                 &uuid,
