@@ -85,12 +85,14 @@ impl Inventory {
             extents: None,
         }];
         let mut links = BTreeMap::new();
+        let mut digests = BTreeMap::new();
         scan(
             &root,
             Path::new(""),
             root.device()?,
             boundaries,
             &mut links,
+            &mut digests,
             &mut entries,
         )?;
         Ok(Self {
@@ -124,6 +126,7 @@ fn scan(
     device: u64,
     boundaries: &BTreeSet<Vec<u8>>,
     links: &mut BTreeMap<(u64, u64), Vec<u8>>,
+    digests: &mut BTreeMap<(u64, u64), (Option<String>, Option<Vec<Extent>>)>,
     entries: &mut Vec<Node>,
 ) -> Result<()> {
     // A stop asked while reading takes effect at the next folder, before
@@ -180,9 +183,19 @@ fn scan(
             extents: None,
         };
         if metadata.is_file() {
-            let mut input = entry.open()?;
-            node.content = Some(hash_reader(&mut input)?);
-            node.extents = extents(&input, metadata.len())?;
+            // Hardlinked names share one inode: hash (and map extents) once
+            // per inode, not once per name. The link map below still records
+            // which name is the leader.
+            let key = (metadata.dev(), metadata.ino());
+            if let Some((content, extents)) = digests.get(&key) {
+                node.content = content.clone();
+                node.extents = extents.clone();
+            } else {
+                let mut input = entry.open()?;
+                node.content = Some(hash_reader(&mut input)?);
+                node.extents = extents(&input, metadata.len())?;
+                digests.insert(key, (node.content.clone(), node.extents.clone()));
+            }
             if path == Path::new("etc/fstab") {
                 let text = root
                     .optional_text(&path)?
@@ -222,7 +235,7 @@ fn scan(
         }
         entries.push(node);
         if directory {
-            scan(root, &path, device, boundaries, links, entries)?;
+            scan(root, &path, device, boundaries, links, digests, entries)?;
         }
         let after = root
             .metadata(&path)?

@@ -374,7 +374,7 @@ pub(crate) fn loader_with_default(text: Option<&str>, entry: &str) -> String {
                 .filter(|line| !key_value(line).is_some_and(|(key, _)| key == "default"))
                 .map(str::to_string),
         ),
-        None => lines.extend(["timeout 5".to_string(), "editor 0".to_string()]),
+        None => lines.extend(["timeout 2".to_string(), "editor 0".to_string()]),
     }
     lines.join("\n") + "\n"
 }
