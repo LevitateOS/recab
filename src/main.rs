@@ -643,8 +643,14 @@ fn print_status(status: &Status) {
             };
             println!("Root {other} holds {what} (recorded {when})");
         }
-        (None, Some(when)) => println!(
+        // An overwrite (copy, update) takes the boot entry away first.
+        (None, Some(when)) if !other_bootable => println!(
             "Root {other} holds nothing recorded: a write into it began at {when} and was not recorded as finished"
+        ),
+        // Recipe wrote into a root recab has not recorded (a new
+        // installation's other root) and finished.
+        (None, Some(when)) if other_writing.is_none() => println!(
+            "Root {other}: what it holds is not recorded; a write into it was recorded as finished at {when}"
         ),
         _ => println!("Root {other}: nothing recorded about what it holds"),
     }
