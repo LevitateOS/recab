@@ -1,5 +1,15 @@
 # recab
 
+recab is the safety net for a computer that an AI agent administers. Give an agent
+the root tasks of an operating system and it will get something wrong one day. So
+the system exists twice: the agent changes the copy you are not using, and if it
+breaks that copy, you go back to the one that worked. Updates and changes you make
+by hand use the same net.
+
+The net covers the system, not everything on the disk. Both copies share `/home`
+and the settings in `/etc`: a bad setting is undone with `recab settings`, and
+deleted documents only with a backup.
+
 recab manages the two root filesystems of an A/B installation, root A and
 root B. [REQUIREMENTS.md](REQUIREMENTS.md) is the contract. It is in the base
 of every LevitateOS and AcornOS system; on a mutable installation its
