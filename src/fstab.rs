@@ -49,6 +49,31 @@ pub(crate) fn for_slot(machine: &str, spec: &str, fs: &str) -> Result<String> {
     Ok(lines.join("\n") + "\n")
 }
 
+/// The fstab text as both roots' copies have it in common: the root line's
+/// mount reference is replaced, and the 1.0 ESP options become the private
+/// ones [`for_slot`] writes into the copy.
+pub(crate) fn normalized(machine: &str) -> String {
+    machine
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace().collect::<Vec<_>>();
+            if line.trim_start().starts_with('#') {
+                return line.to_string();
+            }
+            if let Some(private) = private_esp(&fields) {
+                return private;
+            }
+            if fields.get(1) == Some(&"/") {
+                fields[0] = "PARTUUID=<slot>";
+                fields.join("\t")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The fstab line `fields` with `umask=0077` for the 1.0 ESP options, or
 /// `None` when it is not such a line.
 fn private_esp(fields: &[&str]) -> Option<String> {

@@ -301,19 +301,7 @@ fn scan(
                 let text = root
                     .optional_text(&path)?
                     .context("fstab disappeared during inventory")?;
-                let normalized = text
-                    .lines()
-                    .map(|line| {
-                        let mut fields = line.split_whitespace().collect::<Vec<_>>();
-                        if fields.get(1) == Some(&"/") && !line.trim_start().starts_with('#') {
-                            fields[0] = "PARTUUID=<slot>";
-                            fields.join("\t")
-                        } else {
-                            line.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let normalized = crate::fstab::normalized(&text);
                 node.normalized = Some(digest(normalized.as_bytes()));
             } else if path == Path::new(recinit::installed::IMMUTABLE_CONFIG) {
                 let text = root
