@@ -478,11 +478,30 @@ Make efivarfs writable, then run 'recab keep'"
         let dir_name = layout_name(&self.prefix, slot);
         let dir = self.path(&dir_name);
         fs::create_dir_all(&dir).with_context(|| format!("creating '{}'", dir.display()))?;
+        let keymap = recinit::microcode::configured_keymap(Path::new("/"));
         for (source, name) in [(initrd, INITRD_FILE), (Some(kernel), KERNEL_FILE)] {
             let Some(source) = source else { continue };
             let dest = dir.join(name);
             // A layout that already loads this very file keeps it as it is.
             if !same_file(source, &dest) {
+                if name == INITRD_FILE {
+                    let tailored = dir.join(format!(".{INITRD_FILE}.tailored"));
+                    match recinit::microcode::tailor_initramfs_for_host(
+                        source,
+                        &tailored,
+                        Some(&keymap),
+                    ) {
+                        Ok(true) => {
+                            fs::rename(&tailored, &dest).with_context(|| {
+                                format!("installing tailored {}", dest.display())
+                            })?;
+                            continue;
+                        }
+                        _ => {
+                            let _ = fs::remove_file(&tailored);
+                        }
+                    }
+                }
                 target_root::copy_durable(source, &dest)?;
             }
         }
