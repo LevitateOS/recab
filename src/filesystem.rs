@@ -207,6 +207,123 @@ impl Root {
             name: ".".into(),
         })
     }
+
+    pub fn root_dir(&self) -> Result<File> {
+        Ok(self.0.try_clone()?)
+    }
+}
+
+pub(crate) fn names_in(dir: &File) -> Result<Vec<OsString>> {
+    let mut names = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
+}
+
+pub(crate) fn stat_at(parent: &File, name: &std::ffi::OsStr) -> Result<Option<libc::stat>> {
+    let c_name = CString::new(name.as_bytes())?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: parent owns the fd, c_name is NUL-terminated, st is writable.
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        return if err.kind() == std::io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(err.into())
+        };
+    }
+    Ok(Some(unsafe { st.assume_init() }))
+}
+
+pub(crate) fn open_dir_at(parent: &File, name: &std::ffi::OsStr) -> Result<File> {
+    let c_name = CString::new(name.as_bytes())?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!("opening directory {:?} without following links", name)
+        });
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(crate) fn open_file_at(parent: &File, name: &std::ffi::OsStr) -> Result<File> {
+    let c_name = CString::new(name.as_bytes())?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("opening system file {:?}", name));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    if !file.metadata()?.is_file() {
+        bail!("system payload is not a regular file");
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_link_at(parent: &File, name: &std::ffi::OsStr) -> Result<Vec<u8>> {
+    let c_name = CString::new(name.as_bytes())?;
+    let mut bytes = vec![0u8; 4096];
+    let n = unsafe {
+        libc::readlinkat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if n as usize == bytes.len() {
+        bail!("system symlink target exceeds 4095 bytes");
+    }
+    bytes.truncate(n as usize);
+    Ok(bytes)
+}
+
+pub(crate) fn xattrs_at(parent: &File, name: &std::ffi::OsStr) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let path = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name);
+    xattrs(&path)
+}
+
+pub(crate) fn set_xattrs_fd(fd: libc::c_int, wanted: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+    for (name, value) in wanted {
+        let c_name = CString::new(name.as_slice())?;
+        if unsafe {
+            libc::fsetxattr(
+                fd,
+                c_name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
 }
 
 impl Entry {
@@ -366,41 +483,75 @@ pub(crate) fn damaged(err: &anyhow::Error) -> bool {
 pub(crate) fn xattrs(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let path = CString::new(path.as_os_str().as_bytes())?;
     unsafe {
-        let size = libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0);
-        if size < 0 {
+        // Fast path: 1 syscall on the common case (0 xattrs or <= 4 KiB of names).
+        let mut stack = [0u8; 4096];
+        let mut heap: Vec<u8> = Vec::new();
+        let rc = libc::llistxattr(path.as_ptr(), stack.as_mut_ptr().cast(), stack.len());
+        let names_slice: &[u8] = if rc == 0 {
+            return Ok(Vec::new());
+        } else if rc > 0 {
+            &stack[..rc as usize]
+        } else {
             let err = std::io::Error::last_os_error();
-            return if err.raw_os_error() == Some(libc::ENOTSUP) {
-                Ok(Vec::new())
-            } else {
-                Err(err.into())
-            };
-        }
-        let mut names = vec![0u8; size as usize];
-        let size = libc::llistxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len());
-        if size < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+            match err.raw_os_error() {
+                Some(libc::ENOTSUP) => return Ok(Vec::new()),
+                Some(libc::ERANGE) => {
+                    let size = libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0);
+                    if size < 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    if size == 0 {
+                        return Ok(Vec::new());
+                    }
+                    heap.resize(size as usize, 0);
+                    let actual =
+                        libc::llistxattr(path.as_ptr(), heap.as_mut_ptr().cast(), heap.len());
+                    if actual < 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    &heap[..actual as usize]
+                }
+                _ => return Err(err.into()),
+            }
+        };
         let mut result = Vec::new();
-        for name in names[..size as usize]
+        for name in names_slice
             .split(|b| *b == 0)
             .filter(|name| !name.is_empty())
         {
             let c_name = CString::new(name)?;
-            let size = libc::lgetxattr(path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0);
-            if size < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            let mut value = vec![0u8; size as usize];
-            let actual = libc::lgetxattr(
+            let mut val_stack = [0u8; 512];
+            let vrc = libc::lgetxattr(
                 path.as_ptr(),
                 c_name.as_ptr(),
-                value.as_mut_ptr().cast(),
-                value.len(),
+                val_stack.as_mut_ptr().cast(),
+                val_stack.len(),
             );
-            if actual < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            value.truncate(actual as usize);
+            let value = if vrc >= 0 {
+                val_stack[..vrc as usize].to_vec()
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ERANGE) {
+                    return Err(err.into());
+                }
+                let size =
+                    libc::lgetxattr(path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0);
+                if size < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                let mut value = vec![0u8; size as usize];
+                let actual = libc::lgetxattr(
+                    path.as_ptr(),
+                    c_name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
+                );
+                if actual < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                value.truncate(actual as usize);
+                value
+            };
             result.push((name.to_vec(), value));
         }
         result.sort();

@@ -499,23 +499,6 @@ fn fetch(report: Reporter, recupdate: &Path, wanted: u64, reinstall: bool) -> Re
     })
 }
 
-/// The SHA-256 of a file, in lower-case hex.
-fn sha256(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path).with_context(|| format!("opening '{}'", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .with_context(|| format!("reading '{}'", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
 /// The unpacked kernel and initramfs; the folder is removed when dropped.
 struct BootFiles {
     dir: PathBuf,
@@ -560,13 +543,6 @@ fn unpack_boot(fetched: &Fetched) -> Result<BootFiles> {
         .ok_or_else(|| refuse(format!("'{}' has no boot.sha256", manifest_path.display())))?
         .to_ascii_lowercase();
     let archive = fetched.folder.join("boot.tar.zst");
-    let actual = sha256(&archive)?;
-    if actual != expected {
-        return Err(refuse(format!(
-            "'{}' has SHA-256 {actual}, but release.json says {expected}",
-            archive.display()
-        )));
-    }
 
     let files = BootFiles {
         dir: PathBuf::from(BOOT_FILES_DIR),
@@ -581,9 +557,13 @@ fn unpack_boot(fetched: &Fetched) -> Result<BootFiles> {
     }
     fs::create_dir_all(&files.dir)
         .with_context(|| format!("creating '{}'", files.dir.display()))?;
-    let decoder = zstd::stream::read::Decoder::new(
-        fs::File::open(&archive).with_context(|| format!("opening '{}'", archive.display()))?,
-    )
+    let file =
+        fs::File::open(&archive).with_context(|| format!("opening '{}'", archive.display()))?;
+    let tee = TeeSha256::new(file);
+    let decoder = zstd::stream::read::Decoder::with_buffer(std::io::BufReader::with_capacity(
+        256 * 1024,
+        tee,
+    ))
     .with_context(|| format!("reading '{}'", archive.display()))?;
     let mut tar = tar::Archive::new(decoder);
     let mut found = Vec::new();
@@ -611,8 +591,21 @@ fn unpack_boot(fetched: &Fetched) -> Result<BootFiles> {
             fs::File::create(&dest).with_context(|| format!("creating '{}'", dest.display()))?;
         std::io::copy(&mut entry, &mut out)
             .with_context(|| format!("unpacking '{name}' from '{}'", archive.display()))?;
-        out.sync_all()?;
         found.push(name.to_string());
+    }
+    // Verify SHA-256 of the compressed stream in-flight; on mismatch, `files`
+    // drops and cleans up BOOT_FILES_DIR.
+    let actual = tar
+        .into_inner()
+        .finish()
+        .into_inner()
+        .drain_and_finish()
+        .with_context(|| format!("hashing '{}'", archive.display()))?;
+    if actual != expected {
+        return Err(refuse(format!(
+            "'{}' has SHA-256 {actual}, but release.json says {expected}",
+            archive.display()
+        )));
     }
     for name in [KERNEL_FILE, INITRD_FILE] {
         if !found.iter().any(|f| f == name) {
@@ -892,4 +885,39 @@ fn start_once(
             "picking it failed ({err:#}); run 'recab boot-other'"
         ))
     })
+}
+
+struct TeeSha256<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> TeeSha256<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn drain_and_finish(mut self) -> std::io::Result<String> {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = self.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(format!("{:x}", self.hasher.finalize()))
+    }
+}
+
+impl<R: Read> Read for TeeSha256<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
 }

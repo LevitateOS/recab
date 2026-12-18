@@ -5,13 +5,15 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::error::{refuse, refuse_destination, DestinationCause};
 use crate::filesystem::{self, Root};
@@ -31,6 +33,20 @@ pub(crate) const EXCLUDED: &[&[u8]] = &[
     b"tmp",
     b"lost+found",
 ];
+
+/// Pre-verified file identity and content hash, used to skip redundant disk
+/// re-reads during post-apply verification when inode + size + mtime + ctime
+/// are unchanged.
+#[derive(Debug, Clone)]
+pub(crate) struct KnownFileHash {
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime: i64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) ctime: i64,
+    pub(crate) ctime_nsec: i64,
+    pub(crate) content: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Extent {
@@ -53,6 +69,12 @@ pub(crate) struct Node {
     pub(crate) link: Option<Vec<u8>>,
     pub(crate) hardlink: Option<Vec<u8>>,
     pub(crate) extents: Option<Vec<Extent>>,
+    #[serde(skip)]
+    pub(crate) ino: u64,
+    #[serde(skip)]
+    pub(crate) ctime: i64,
+    #[serde(skip)]
+    pub(crate) ctime_nsec: i64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Inventory {
@@ -66,7 +88,19 @@ impl Inventory {
     /// Paths in `boundaries` (mount points, see
     /// [`crate::filesystem::boundaries`]) are left out with all below them.
     pub fn capture(path: &Path, boundaries: &BTreeSet<Vec<u8>>) -> Result<Self> {
+        Self::capture_with_known(path, boundaries, None)
+    }
+
+    /// Like [`Inventory::capture`], but reuses already-verified content hashes
+    /// from `known` for regular non-slot files whose `(ino, size, mtime, ctime)`
+    /// match what is on disk.
+    pub(crate) fn capture_with_known(
+        path: &Path,
+        boundaries: &BTreeSet<Vec<u8>>,
+        known: Option<&HashMap<Vec<u8>, KnownFileHash>>,
+    ) -> Result<Self> {
         let root = Root::open(path)?;
+        let root_dir = root.root_dir()?;
         let entry = root.root_entry()?;
         let metadata = entry.metadata()?.context("system root disappeared")?;
         let mut entries = vec![Node {
@@ -84,21 +118,26 @@ impl Inventory {
             link: None,
             hardlink: None,
             extents: None,
+            ino: metadata.ino(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
         }];
         let mut links = BTreeMap::new();
         let mut pending: Vec<PendingFile> = Vec::new();
-        scan(
+        scan_dir(
             &root,
+            &root_dir,
             Path::new(""),
             root.device()?,
             boundaries,
+            known,
             &mut links,
             &mut pending,
             &mut entries,
         )?;
         // Hash the regular files in parallel, grouped by inode so
-        // hardlinked names still hash once. Entry order and contents are
-        // exactly what the serial scan produced; only the hashing moved.
+        // hardlinked names still hash once. Work-stealing with LPT size
+        // ordering avoids tail latency on large files.
         if !pending.is_empty() {
             let mut unique: Vec<(PathBuf, u64, u64, i64, i64)> = Vec::new();
             let mut slots: BTreeMap<(u64, u64), usize> = BTreeMap::new();
@@ -114,21 +153,55 @@ impl Inventory {
                     ));
                 }
             }
-            let workers = 4usize.min(unique.len());
-            let chunk = unique.len().div_ceil(workers);
-            let chunks: Vec<Result<Vec<Hashed>>> =
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for group in unique.chunks(chunk) {
-                        let root_path = path.to_owned();
-                        handles.push(scope.spawn(move || -> Result<Vec<Hashed>> {
-                            let root = Root::open(&root_path)?;
-                            let mut done = Vec::new();
-                            for (relative, len, ino, ctime, ctime_nsec) in group {
+            // Sort work indices by descending file size for balanced work-stealing.
+            let mut order: Vec<usize> = (0..unique.len()).collect();
+            order.sort_unstable_by_key(|&i| std::cmp::Reverse(unique[i].1));
+
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 16)
+                .min(unique.len());
+            let next_idx = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+            let results: Vec<Mutex<Option<Hashed>>> =
+                (0..unique.len()).map(|_| Mutex::new(None)).collect();
+
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let root_path = path.to_owned();
+                    let unique = &unique;
+                    let order = &order;
+                    let next_idx = &next_idx;
+                    let failed = &failed;
+                    let first_err = &first_err;
+                    let results = &results;
+                    scope.spawn(move || {
+                        let root = match Root::open(&root_path) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                failed.store(true, Ordering::Relaxed);
+                                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.is_none() {
+                                    *g = Some(err);
+                                }
+                                return;
+                            }
+                        };
+                        let mut buf = vec![0u8; 1024 * 1024];
+                        while !failed.load(Ordering::Relaxed) {
+                            let pos = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if pos >= order.len() {
+                                break;
+                            }
+                            let idx = order[pos];
+                            let (relative, len, ino, ctime, ctime_nsec) = &unique[idx];
+                            let res = (|| -> Result<Hashed> {
                                 crate::stop::check()?;
                                 let entry = root.entry(relative, false)?;
                                 let mut input = entry.open()?;
-                                let content = hash_reader(&mut input)?;
+                                let content = hash_reader_buf(&mut input, &mut buf)?;
                                 let file_extents = extents(&input, *len)?;
                                 let after = root.metadata(relative)?.ok_or_else(|| {
                                     refuse(format!(
@@ -145,24 +218,40 @@ impl Inventory {
                                         relative.display()
                                     )));
                                 }
-                                done.push((content, file_extents));
+                                Ok((content, file_extents))
+                            })();
+                            match res {
+                                Ok(hashed) => {
+                                    *results[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(hashed);
+                                }
+                                Err(err) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    let mut g =
+                                        first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    if g.is_none() {
+                                        *g = Some(err);
+                                    }
+                                    break;
+                                }
                             }
-                            Ok(done)
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|handle| {
-                            handle
-                                .join()
-                                .unwrap_or_else(|_| Err(refuse("inventory hashing worker stopped")))
-                        })
-                        .collect()
-                });
-            let mut hashed: Vec<Hashed> = Vec::with_capacity(unique.len());
-            for group in chunks {
-                hashed.extend(group?);
+                        }
+                    });
+                }
+            });
+
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
             }
+            let hashed: Vec<Hashed> = results
+                .into_iter()
+                .map(|slot| {
+                    slot.into_inner()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .ok_or_else(|| refuse("inventory hashing worker stopped"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
             for file in &pending {
                 let (content, file_extents) = &hashed[slots[&(file.dev, file.ino)]];
                 entries[file.index].content = Some(content.clone());
@@ -174,23 +263,50 @@ impl Inventory {
             entries,
         })
     }
+
+    /// Streaming canonical digest over the inventory without cloning or JSON
+    /// serialization. Slot files (fstab, slot marker) use their normalized
+    /// content digest and zeroed timestamps/sizes.
     pub fn digest(&self) -> Result<String> {
-        let mut canonical = self.clone();
-        for node in &mut canonical.entries {
-            // Each root writes its own fstab and slot marker.
-            if SLOT_FILES.contains(&node.path.as_slice()) {
-                node.modified = 0;
-                node.modified_ns = 0;
+        let mut h = Sha256::new();
+        h.update(self.version.to_le_bytes());
+        h.update((self.entries.len() as u64).to_le_bytes());
+        for node in &self.entries {
+            let is_slot = SLOT_FILES.contains(&node.path.as_slice());
+            hash_bytes(&mut h, &node.path);
+            hash_bytes(&mut h, node.kind.as_bytes());
+            h.update(node.mode.to_le_bytes());
+            h.update(node.uid.to_le_bytes());
+            h.update(node.gid.to_le_bytes());
+            h.update((if is_slot { 0u64 } else { node.size }).to_le_bytes());
+            h.update((if is_slot { 0i64 } else { node.modified }).to_le_bytes());
+            h.update((if is_slot { 0i64 } else { node.modified_ns }).to_le_bytes());
+            h.update((node.xattrs.len() as u64).to_le_bytes());
+            for (k, v) in &node.xattrs {
+                hash_bytes(&mut h, k);
+                hash_bytes(&mut h, v);
             }
-            node.extents = None;
-            if let Some(normalized) = node.normalized.take() {
-                node.content = Some(normalized);
-            }
-            if SLOT_FILES.contains(&node.path.as_slice()) {
-                node.size = 0;
-            }
+            let content = node.normalized.as_deref().or(node.content.as_deref());
+            hash_opt_bytes(&mut h, content.map(str::as_bytes));
+            hash_opt_bytes(&mut h, node.link.as_deref());
+            hash_opt_bytes(&mut h, node.hardlink.as_deref());
         }
-        Ok(digest(&serde_json::to_vec(&canonical)?))
+        Ok(format!("{:x}", h.finalize()))
+    }
+}
+
+fn hash_bytes(h: &mut Sha256, bytes: &[u8]) {
+    h.update((bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
+fn hash_opt_bytes(h: &mut Sha256, bytes: Option<&[u8]>) {
+    match bytes {
+        Some(b) => {
+            h.update([1u8]);
+            hash_bytes(h, b);
+        }
+        None => h.update([0u8]),
     }
 }
 
@@ -211,11 +327,14 @@ struct PendingFile {
     ctime_nsec: i64,
 }
 
-fn scan(
+#[allow(clippy::too_many_arguments)]
+fn scan_dir(
     root: &Root,
+    dir: &fs::File,
     relative: &Path,
     device: u64,
     boundaries: &BTreeSet<Vec<u8>>,
+    known: Option<&HashMap<Vec<u8>, KnownFileHash>>,
     links: &mut BTreeMap<(u64, u64), Vec<u8>>,
     pending: &mut Vec<PendingFile>,
     entries: &mut Vec<Node>,
@@ -223,33 +342,33 @@ fn scan(
     // A stop asked while reading takes effect at the next folder, before
     // anything is written: reading changes neither root.
     crate::stop::check()?;
-    for name in root.names(relative)? {
+    for name in filesystem::names_in(dir)? {
         let path = relative.join(&name);
-        if boundaries.contains(path.as_os_str().as_bytes()) {
+        let path_bytes = path.as_os_str().as_bytes();
+        if boundaries.contains(path_bytes) {
             continue;
         }
-        let metadata = root
-            .metadata(&path)?
+        let st = filesystem::stat_at(dir, &name)?
             .ok_or_else(|| refuse("system changed during inventory"))?;
-        if relative.as_os_str().is_empty()
-            && metadata.is_dir()
-            && EXCLUDED.contains(&name.as_bytes())
-        {
+        let ftype = st.st_mode & libc::S_IFMT;
+        let directory = ftype == libc::S_IFDIR;
+        let is_file = ftype == libc::S_IFREG;
+        let is_link = ftype == libc::S_IFLNK;
+
+        if relative.as_os_str().is_empty() && directory && EXCLUDED.contains(&name.as_bytes()) {
             continue;
         }
-        if metadata.dev() != device {
+        if st.st_dev != device {
             return Err(refuse(format!(
                 "unexpected mounted filesystem under '{}'",
                 path.display()
             )));
         }
-        let entry = root.entry(&path, false)?;
-        let directory = metadata.is_dir();
         let kind = if directory {
             "dir"
-        } else if metadata.is_file() {
+        } else if is_file {
             "file"
-        } else if metadata.file_type().is_symlink() {
+        } else if is_link {
             "link"
         } else {
             // In the other root, a new filesystem removes it.
@@ -258,44 +377,59 @@ fn scan(
                 format!("unsupported special system file '{}'", path.display()),
             ));
         };
+        let file_size = if directory { 0 } else { st.st_size as u64 };
         let mut node = Node {
-            path: path.as_os_str().as_bytes().to_vec(),
+            path: path_bytes.to_vec(),
             kind: kind.into(),
-            mode: metadata.mode() & 0o7777,
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            size: if directory { 0 } else { metadata.len() },
-            modified: metadata.mtime(),
-            modified_ns: metadata.mtime_nsec(),
-            xattrs: filesystem::xattrs(&entry.path())?,
+            mode: st.st_mode & 0o7777,
+            uid: st.st_uid,
+            gid: st.st_gid,
+            size: file_size,
+            modified: st.st_mtime,
+            modified_ns: st.st_mtime_nsec,
+            xattrs: filesystem::xattrs_at(dir, &name)?,
             content: None,
             normalized: None,
             link: None,
             hardlink: None,
             extents: None,
+            ino: st.st_ino,
+            ctime: st.st_ctime,
+            ctime_nsec: st.st_ctime_nsec,
         };
-        if metadata.is_file() {
+        if is_file {
             if path != Path::new("etc/fstab")
                 && path != Path::new(recinit::installed::IMMUTABLE_CONFIG)
             {
-                // Hashed in capture's parallel post-pass (grouped by inode
-                // there, so hardlinked names still hash once); the link
-                // map below still records which name is the leader.
-                pending.push(PendingFile {
-                    index: entries.len(),
-                    relative: path.clone(),
-                    dev: metadata.dev(),
-                    ino: metadata.ino(),
-                    len: metadata.len(),
-                    ctime: metadata.ctime(),
-                    ctime_nsec: metadata.ctime_nsec(),
-                });
+                if let Some(hit) = known.and_then(|k| k.get(path_bytes)).filter(|k| {
+                    k.ino == st.st_ino
+                        && k.size == file_size
+                        && k.mtime == st.st_mtime
+                        && k.mtime_ns == st.st_mtime_nsec
+                        && k.ctime == st.st_ctime
+                        && k.ctime_nsec == st.st_ctime_nsec
+                }) {
+                    node.content = Some(hit.content.clone());
+                } else {
+                    // Hashed in capture's parallel post-pass (grouped by inode
+                    // there, so hardlinked names still hash once); the link
+                    // map below still records which name is the leader.
+                    pending.push(PendingFile {
+                        index: entries.len(),
+                        relative: path.clone(),
+                        dev: st.st_dev,
+                        ino: st.st_ino,
+                        len: file_size,
+                        ctime: st.st_ctime,
+                        ctime_nsec: st.st_ctime_nsec,
+                    });
+                }
             } else {
                 // The slot files: hashed here, their normalized form needs
                 // the text now.
-                let mut input = entry.open()?;
+                let mut input = filesystem::open_file_at(dir, &name)?;
                 node.content = Some(hash_reader(&mut input)?);
-                node.extents = extents(&input, metadata.len())?;
+                node.extents = extents(&input, file_size)?;
             }
             if path == Path::new("etc/fstab") {
                 let text = root
@@ -312,26 +446,36 @@ fn scan(
                     .get(1)
                     .map(|state| digest(format!("<slot> {state} <other>").as_bytes()));
             }
-        } else if kind == "link" {
-            node.link = Some(fs::read_link(entry.path())?.as_os_str().as_bytes().to_vec());
+        } else if is_link {
+            node.link = Some(filesystem::read_link_at(dir, &name)?);
         }
-        if !directory && metadata.nlink() > 1 {
-            if let Some(first) = links.get(&(metadata.dev(), metadata.ino())) {
+        if !directory && st.st_nlink > 1 {
+            if let Some(first) = links.get(&(st.st_dev, st.st_ino)) {
                 node.hardlink = Some(first.clone());
             } else {
-                links.insert((metadata.dev(), metadata.ino()), node.path.clone());
+                links.insert((st.st_dev, st.st_ino), node.path.clone());
             }
         }
         entries.push(node);
         if directory {
-            scan(root, &path, device, boundaries, links, pending, entries)?;
+            let child_dir = filesystem::open_dir_at(dir, &name)?;
+            scan_dir(
+                root,
+                &child_dir,
+                &path,
+                device,
+                boundaries,
+                known,
+                links,
+                pending,
+                entries,
+            )?;
         }
-        let after = root
-            .metadata(&path)?
+        let after = filesystem::stat_at(dir, &name)?
             .ok_or_else(|| refuse("system changed during inventory"))?;
-        if metadata.ino() != after.ino()
-            || metadata.ctime() != after.ctime()
-            || metadata.ctime_nsec() != after.ctime_nsec()
+        if st.st_ino != after.st_ino
+            || st.st_ctime != after.st_ctime
+            || st.st_ctime_nsec != after.st_ctime_nsec
         {
             return Err(refuse(format!(
                 "system changed during inventory at '{}'",
@@ -372,10 +516,13 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 pub(crate) fn hash_reader(input: &mut impl Read) -> Result<String> {
-    let mut hash = Sha256::new();
     let mut buffer = [0u8; 128 * 1024];
+    hash_reader_buf(input, &mut buffer)
+}
+pub(crate) fn hash_reader_buf(input: &mut impl Read, buffer: &mut [u8]) -> Result<String> {
+    let mut hash = Sha256::new();
     loop {
-        let n = input.read(&mut buffer)?;
+        let n = input.read(buffer)?;
         if n == 0 {
             break;
         }

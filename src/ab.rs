@@ -276,6 +276,7 @@ pub fn copy(options: CopyOptions, quiet: bool) -> Result<Copied> {
 }
 
 /// What the read-only look at the other root decided.
+#[allow(clippy::large_enum_variant)]
 enum Plan {
     /// Copy in place.
     InPlace(Synchronization),

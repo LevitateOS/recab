@@ -4,18 +4,21 @@
 //! slot marker. Every run compares actual contents again.
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::error::{refuse, refuse_destination, DestinationCause};
 use crate::filesystem::{self, Entry, Root};
 use crate::immutable::SLOT_FILES;
-use crate::inventory::{digest, extents, Extent, Inventory, Node, EXCLUDED};
+use crate::inventory::{digest, extents, Extent, Inventory, KnownFileHash, Node, EXCLUDED};
 use crate::Slot;
 
 const RANGE: u64 = 1024 * 1024;
@@ -53,6 +56,11 @@ pub(crate) struct Synchronization {
     partuuid: String,
     other: String,
     boundaries: BTreeSet<Vec<u8>>,
+    /// Pre-indexed hardlink groups: leader path -> all member paths in `desired`.
+    alias_index: HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    /// Verified file hashes from `apply()` / `observed`, consumed by `verify()`
+    /// to avoid re-reading files whose `(ino, size, mtime, ctime)` match.
+    verified_files: Box<Mutex<HashMap<Vec<u8>, KnownFileHash>>>,
 }
 
 /// The scratch name a detached file is written under before its rename.
@@ -555,6 +563,15 @@ impl Synchronization {
                 operations.push(Operation::Metadata(node.path.clone()));
             }
         }
+        let mut alias_index: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+        for node in &desired.entries {
+            if let Some(leader) = &node.hardlink {
+                alias_index
+                    .entry(leader.clone())
+                    .or_insert_with(|| vec![leader.clone()])
+                    .push(node.path.clone());
+            }
+        }
         let result = Self {
             source: source_root,
             destination: destination_root,
@@ -565,6 +582,8 @@ impl Synchronization {
             partuuid: prepared.partuuid.clone(),
             other: prepared.other.clone(),
             boundaries: prepared.boundaries.clone(),
+            alias_index,
+            verified_files: Box::new(Mutex::new(HashMap::new())),
         };
         result.capacity()?;
         Ok(result)
@@ -594,11 +613,6 @@ impl Synchronization {
             .filter(|n| n.kind == "file" && n.hardlink.is_none())
         {
             let old = actual.get(&node.path).filter(|old| old.kind == "file");
-            let existing = if actual.contains_key(&node.path) {
-                self.destination.metadata(path(&node.path))?
-            } else {
-                None
-            };
             let different =
                 old.is_none_or(|old| old.content != node.content || old.size != node.size);
             let sparse = old.is_some_and(|old| {
@@ -606,10 +620,17 @@ impl Synchronization {
                     .iter()
                     .any(|h| ranges(old).iter().any(|e| overlap(h, e).is_some()))
             });
-            let meta_differs = if existing.is_some() {
-                !metadata_matches(node, &entry(&self.destination, &node.path)?)?
+            let meta_differs = old.is_none_or(|old| !same_metadata(old, node));
+            // Fast path: untouched identical file needs zero extra blocks/inodes.
+            if let Some(old) = old {
+                if !different && !sparse && !meta_differs && old.hardlink == node.hardlink {
+                    continue;
+                }
+            }
+            let existing = if actual.contains_key(&node.path) {
+                self.destination.metadata(path(&node.path))?
             } else {
-                true
+                None
             };
             let detach = match &existing {
                 Some(m) if m.is_file() && !self.safe_aliases(node, m)? => {
@@ -708,10 +729,14 @@ impl Synchronization {
             return Ok(true);
         }
         let mut count = 0;
-        for member in self.desired.entries.iter().filter(|n| {
-            n.kind == node.kind && (n.path == node.path || n.hardlink.as_ref() == Some(&node.path))
-        }) {
-            let alias = match self.destination.metadata(path(&member.path)) {
+        let single = [node.path.clone()];
+        let members = self
+            .alias_index
+            .get(&node.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&single);
+        for member_path in members {
+            let alias = match self.destination.metadata(path(member_path)) {
                 Err(error)
                     if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
                         matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
@@ -864,6 +889,297 @@ impl Synchronization {
         Ok(())
     }
 
+    /// Parallel single-pass fresh copy when the destination root is empty
+    /// (only `/` exists — e.g. `recab init`, `recab copy --fresh`, or after
+    /// `mkfs.ext4`). Copies regular files across `min(cpus, 8)` workers with
+    /// in-flight SHA-256 verification and inline fd metadata restoration.
+    fn apply_fresh(&self, wanted: &BTreeMap<&[u8], &Node>) -> Result<SyncReport> {
+        let mut report = SyncReport::default();
+        let mut file_ops: Vec<&Node> = Vec::new();
+        let mut symlink_ops: Vec<&[u8]> = Vec::new();
+        let mut link_ops: Vec<&[u8]> = Vec::new();
+        let mut dir_and_link_meta_ops: Vec<&[u8]> = Vec::new();
+
+        // 1. Create all directories top-down first (sequential, parent-before-child).
+        for op in &self.operations {
+            match op {
+                Operation::Directory(p) => {
+                    crate::stop::check()?;
+                    let e = entry(&self.destination, p)?;
+                    if e.metadata()?.is_none() {
+                        fs::create_dir(e.path())?;
+                        report.files_created += 1;
+                        if !wanted.contains_key(p.as_slice()) {
+                            let mode = self
+                                .source
+                                .metadata(path(p))?
+                                .context("mount root disappeared")?
+                                .mode()
+                                & 0o7777;
+                            fs::set_permissions(e.path(), fs::Permissions::from_mode(mode))?;
+                        }
+                    }
+                }
+                Operation::File(p) => file_ops.push(wanted[p.as_slice()]),
+                Operation::Symlink(p) => symlink_ops.push(p.as_slice()),
+                Operation::Link(p) => link_ops.push(p.as_slice()),
+                Operation::Metadata(p) => {
+                    let node = wanted[p.as_slice()];
+                    if node.kind != "file" || node.hardlink.is_some() {
+                        dir_and_link_meta_ops.push(p.as_slice());
+                    }
+                }
+                Operation::Remove(_) => {}
+            }
+        }
+
+        // 2. Copy all regular files in parallel (LPT size-sorted).
+        if !file_ops.is_empty() {
+            file_ops.sort_unstable_by_key(|n| std::cmp::Reverse(n.size));
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(file_ops.len());
+            let next_idx = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+            let bytes_written = AtomicU64::new(0);
+            let range_writes = AtomicU64::new(0);
+            let files_created = AtomicU64::new(0);
+            let metadata_updates = AtomicU64::new(0);
+            let verified_batch: Mutex<Vec<(Vec<u8>, KnownFileHash)>> =
+                Mutex::new(Vec::with_capacity(file_ops.len()));
+
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let file_ops = &file_ops;
+                    let next_idx = &next_idx;
+                    let failed = &failed;
+                    let first_err = &first_err;
+                    let bytes_written = &bytes_written;
+                    let range_writes = &range_writes;
+                    let files_created = &files_created;
+                    let metadata_updates = &metadata_updates;
+                    let verified_batch = &verified_batch;
+                    scope.spawn(move || {
+                        let mut buf = vec![0u8; RANGE as usize];
+                        let mut local_verified = Vec::new();
+                        while !failed.load(Ordering::Relaxed) {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= file_ops.len() {
+                                break;
+                            }
+                            let node = file_ops[idx];
+                            match self.copy_fresh_file(node, &mut buf) {
+                                Ok((written, ranges_cnt, known)) => {
+                                    bytes_written.fetch_add(written, Ordering::Relaxed);
+                                    range_writes.fetch_add(ranges_cnt, Ordering::Relaxed);
+                                    files_created.fetch_add(1, Ordering::Relaxed);
+                                    metadata_updates.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(k) = known {
+                                        local_verified.push((node.path.clone(), k));
+                                    }
+                                }
+                                Err(err) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    let mut g =
+                                        first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    if g.is_none() {
+                                        *g = Some(err.context(format!(
+                                            "copying '{}'",
+                                            path(&node.path).display()
+                                        )));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if !local_verified.is_empty() {
+                            verified_batch
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(local_verified);
+                        }
+                    });
+                }
+            });
+
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
+            }
+            report.payload_bytes_written += bytes_written.load(Ordering::Relaxed);
+            report.range_writes += range_writes.load(Ordering::Relaxed);
+            report.files_created += files_created.load(Ordering::Relaxed);
+            report.metadata_updates += metadata_updates.load(Ordering::Relaxed);
+
+            let mut vf = self.verified_files.lock().unwrap_or_else(|e| e.into_inner());
+            for (p, k) in verified_batch.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                vf.insert(p, k);
+            }
+        }
+
+        // 3. Create symlinks and hardlinks.
+        for p in symlink_ops {
+            crate::stop::check()?;
+            let node = wanted[p];
+            let e = entry(&self.destination, p)?;
+            std::os::unix::fs::symlink(
+                std::ffi::OsStr::from_bytes(
+                    node.link.as_deref().context("symlink target missing")?,
+                ),
+                e.path(),
+            )?;
+            report.links_created += 1;
+        }
+        for p in link_ops {
+            crate::stop::check()?;
+            let node = wanted[p];
+            let target = entry(&self.destination, p)?;
+            let leader = entry(&self.destination, node.hardlink.as_ref().unwrap())?;
+            fs::hard_link(leader.path(), target.path())?;
+            report.links_created += 1;
+        }
+
+        // 4. Restore metadata on symlinks and directories (bottom-up).
+        for p in dir_and_link_meta_ops {
+            crate::stop::check()?;
+            metadata(wanted[p], &entry(&self.destination, p)?, &mut report)?;
+        }
+
+        filesystem::flush(&self.destination)?;
+        Ok(report)
+    }
+
+    fn copy_fresh_file(
+        &self,
+        node: &Node,
+        buf: &mut [u8],
+    ) -> Result<(u64, u64, Option<KnownFileHash>)> {
+        crate::stop::check()?;
+        let write_target = entry(&self.destination, &node.path)?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600)
+            .open(write_target.path())?;
+
+        if node.size > 0 {
+            output.set_len(node.size)?;
+        }
+
+        let is_slot = owned(&node.path);
+        let mut hasher = Sha256::new();
+        let mut hash_pos = 0u64;
+        let mut written_bytes = 0u64;
+        let mut range_cnt = 0u64;
+        let zero_chunk = [0u8; 64 * 1024];
+
+        let feed_zeros = |hasher: &mut Sha256, mut remaining: u64| {
+            while remaining > 0 {
+                let take = remaining.min(zero_chunk.len() as u64) as usize;
+                hasher.update(&zero_chunk[..take]);
+                remaining -= take as u64;
+            }
+        };
+
+        if is_slot {
+            let bytes = materialized(
+                &self.source,
+                &node.path,
+                self.slot,
+                &self.partuuid,
+                &self.other,
+            )?;
+            if !bytes.is_empty() {
+                output.write_all(&bytes)?;
+                hasher.update(&bytes);
+                written_bytes += bytes.len() as u64;
+                range_cnt += 1;
+            }
+        } else {
+            let mut input = entry(&self.source, &node.path)?.open()?;
+            for extent in ranges(node) {
+                if extent.offset > hash_pos {
+                    feed_zeros(&mut hasher, extent.offset - hash_pos);
+                    hash_pos = extent.offset;
+                }
+                let mut offset = extent.offset;
+                let end = extent.offset + extent.length;
+                if offset > 0 {
+                    input.seek(SeekFrom::Start(offset))?;
+                    output.seek(SeekFrom::Start(offset))?;
+                }
+                while offset < end {
+                    let length = (end - offset).min(buf.len() as u64) as usize;
+                    input.read_exact(&mut buf[..length])?;
+                    output.write_all(&buf[..length])?;
+                    hasher.update(&buf[..length]);
+                    offset += length as u64;
+                    hash_pos = offset;
+                    written_bytes += length as u64;
+                    range_cnt += 1;
+                }
+            }
+            if node.size > hash_pos {
+                feed_zeros(&mut hasher, node.size - hash_pos);
+            }
+        }
+
+        let written_digest = format!("{:x}", hasher.finalize());
+        if let Some(expected) = node.content.as_deref() {
+            if written_digest != expected {
+                return Err(refuse(format!(
+                    "source file '{}' changed while copying",
+                    path(&node.path).display()
+                )));
+            }
+        }
+
+        // Apply ownership, mode, xattrs, and mtime inline on the open fd.
+        // Order: fchown -> fchmod -> fsetxattr -> futimens (fchown clears caps & setuid).
+        let fd = output.as_raw_fd();
+        if unsafe { libc::fchown(fd, node.uid, node.gid) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("setting file owner");
+        }
+        if unsafe { libc::fchmod(fd, node.mode as libc::mode_t) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("setting file mode");
+        }
+        if !node.xattrs.is_empty() {
+            filesystem::set_xattrs_fd(fd, &node.xattrs)?;
+        }
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: node.modified,
+                tv_nsec: node.modified_ns,
+            },
+        ];
+        if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("setting file mtime");
+        }
+
+        let known = if !is_slot {
+            let st = output.metadata()?;
+            Some(KnownFileHash {
+                ino: st.ino(),
+                size: st.len(),
+                mtime: st.mtime(),
+                mtime_ns: st.mtime_nsec(),
+                ctime: st.ctime(),
+                ctime_nsec: st.ctime_nsec(),
+                content: written_digest,
+            })
+        } else {
+            None
+        };
+        Ok((written_bytes, range_cnt, known))
+    }
+
     pub fn apply(&self) -> Result<SyncReport> {
         let wanted: BTreeMap<_, _> = self
             .desired
@@ -871,12 +1187,54 @@ impl Synchronization {
             .iter()
             .map(|n| (n.path.as_slice(), n))
             .collect();
+        // Fast path: empty destination root (only `/` observed) uses parallel
+        // single-pass copy with in-flight SHA-256 verification.
+        if self.observed.entries.len() == 1
+            && !self
+                .operations
+                .iter()
+                .any(|op| matches!(op, Operation::Remove(_)))
+        {
+            return self.apply_fresh(&wanted);
+        }
+
         let actual: BTreeMap<_, _> = self
             .observed
             .entries
             .iter()
             .map(|n| (n.path.as_slice(), n))
             .collect();
+        let mut touched_files: BTreeSet<&[u8]> = BTreeSet::new();
+        for op in &self.operations {
+            if let Operation::File(p) | Operation::Remove(p) | Operation::Link(p) = op {
+                touched_files.insert(p.as_slice());
+            }
+        }
+        {
+            let mut vf = self.verified_files.lock().unwrap_or_else(|e| e.into_inner());
+            for node in &self.observed.entries {
+                if node.kind == "file"
+                    && !owned(&node.path)
+                    && !touched_files.contains(node.path.as_slice())
+                {
+                    if let Some(content) = &node.content {
+                        vf.insert(
+                            node.path.clone(),
+                            KnownFileHash {
+                                ino: node.ino,
+                                size: node.size,
+                                mtime: node.modified,
+                                mtime_ns: node.modified_ns,
+                                ctime: node.ctime,
+                                ctime_nsec: node.ctime_nsec,
+                                content: content.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
         let mut report = SyncReport::default();
         let mut wanted_buf = vec![0u8; RANGE as usize];
         let mut present_buf = vec![0u8; RANGE as usize];
@@ -996,7 +1354,11 @@ impl Synchronization {
     }
 
     pub fn verify(&self, destination: &Path) -> Result<()> {
-        if Inventory::capture(destination, &self.boundaries)?.digest()? != self.desired.digest()? {
+        let known = self.verified_files.lock().unwrap_or_else(|e| e.into_inner());
+        let known_ref = (!known.is_empty()).then_some(&*known);
+        if Inventory::capture_with_known(destination, &self.boundaries, known_ref)?.digest()?
+            != self.desired.digest()?
+        {
             return Err(refuse("the copy does not match the booted root"));
         }
         Ok(())
