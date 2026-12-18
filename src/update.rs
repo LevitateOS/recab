@@ -714,7 +714,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
                     "Root {to} already holds release {} (serial {}) and was not changed since; it is picked for the next boot.",
                     wanted.version, wanted.serial
                 ));
-                let picked = start_once(report, &running, &wanted.version)?;
+                let picked = start_once(report, &running, &wanted.version, None)?;
                 return Ok(updated(wanted.version, wanted.serial, Some(picked)));
             }
         }
@@ -791,11 +791,8 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         &guarded.quiet_about_previous(),
         options.fresh,
         report.json,
+        false,
     )?;
-    running
-        .esp
-        .remove_entry(to)
-        .map_err(|err| other_left(to, err))?;
 
     report.step(
         3,
@@ -842,7 +839,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         before.as_ref(),
         Some(Holds::Update),
         Some(fetched.serial),
-        Some(fingerprint),
+        Some(fingerprint.clone()),
         false,
     );
     crate::other_record::write(&running, &record, Some(point)).map_err(|err| {
@@ -856,14 +853,19 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         )
     })?;
 
-    let picked = start_once(report, &running, &fetched.version)?;
+    let picked = start_once(report, &running, &fetched.version, Some(&fingerprint))?;
     Ok(updated(fetched.version, fetched.serial, Some(picked)))
 }
 
 /// Step 5: the other root's checks, then pick it for the next boot once
 /// (or the boot-menu way when the firmware variables cannot be changed).
 /// A problem found is a partial update: root `to` holds the release.
-fn start_once(report: Reporter, running: &Running, version: &str) -> Result<Picked> {
+fn start_once(
+    report: Reporter,
+    running: &Running,
+    version: &str,
+    verified_fingerprint: Option<&str>,
+) -> Result<Picked> {
     let to = running.other();
     report.step(5, "Checking the other root and starting it at the next boot, once");
     let partial = |what: String| {
@@ -874,7 +876,7 @@ fn start_once(report: Reporter, running: &Running, version: &str) -> Result<Pick
             ),
         )
     };
-    let health = crate::proven::check_other(running)
+    let health = crate::proven::check_other_with_fingerprint(running, verified_fingerprint)
         .map_err(|err| partial(format!("its checks failed ({err:#})")))?;
     for note in &health.notes {
         report.note(note);

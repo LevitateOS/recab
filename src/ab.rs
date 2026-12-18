@@ -252,7 +252,7 @@ pub fn copy(options: CopyOptions, quiet: bool) -> Result<Copied> {
     let running = Running::read()?;
     let _lock = running.target.lock()?;
     let guarded = crate::other_record::guard(&running, options.discard_changes)?;
-    let copied = copy_locked(&running, &guarded, options.fresh, quiet)?;
+    let copied = copy_locked(&running, &guarded, options.fresh, quiet, true)?;
     let point = Path::new(OTHER_MOUNT);
     let before = crate::other_record::read(&running)?;
     let record = crate::other_record::record(
@@ -294,6 +294,7 @@ pub(crate) fn copy_locked(
     guarded: &Guarded,
     fresh: bool,
     quiet: bool,
+    write_boot: bool,
 ) -> Result<Copied> {
     crate::proven::require_proven(running)?;
     let (from, to) = (running.booted, running.other());
@@ -493,18 +494,20 @@ pub(crate) fn copy_locked(
             }
             Err(err) => return Err(err),
         };
-        for note in crate::runtime::apply_to_other(point) {
-            say(quiet, &note);
-            notes.push(note);
+        if write_boot {
+            for note in crate::runtime::apply_to_other(point) {
+                say(quiet, &note);
+                notes.push(note);
+            }
+            say(quiet, &format!("writing root {to}'s boot files on the ESP"));
+            running.esp.copy_slot(from, to, &to_uuid).map_err(|err| {
+                classified(
+                    ErrorClass::PartialUpdate,
+                    format!("root {to} holds the copy, but its boot entries could not be written; run 'recab copy' again: {err:#}"),
+                )
+            })?;
+            running.esp.require_bootable(to)?;
         }
-        say(quiet, &format!("writing root {to}'s boot files on the ESP"));
-        running.esp.copy_slot(from, to, &to_uuid).map_err(|err| {
-            classified(
-                ErrorClass::PartialUpdate,
-                format!("root {to} holds the copy, but its boot entries could not be written; run 'recab copy' again: {err:#}"),
-            )
-        })?;
-        running.esp.require_bootable(to)?;
         Ok((report, recreated_because))
     })();
     let (report, recreated_because) = written.map_err(|err| {

@@ -730,7 +730,14 @@ impl Synchronization {
         Ok(count == m.nlink())
     }
 
-    fn file(&self, node: &Node, old: Option<&Node>, report: &mut SyncReport) -> Result<()> {
+    fn file(
+        &self,
+        node: &Node,
+        old: Option<&Node>,
+        wanted: &mut [u8],
+        present: &mut [u8],
+        report: &mut SyncReport,
+    ) -> Result<()> {
         let target = entry(&self.destination, &node.path)?;
         let m = target.metadata()?;
         let data_differs = old.is_none_or(|old| {
@@ -779,7 +786,8 @@ impl Synchronization {
                 ),
             ));
         }
-        if detach || m.is_none() {
+        let fresh = detach || m.is_none();
+        if fresh {
             report.files_created += 1;
         }
         if output.metadata()?.len() != node.size {
@@ -823,8 +831,6 @@ impl Synchronization {
         } else {
             Box::new(entry(&self.source, &node.path)?.open()?)
         };
-        let mut wanted = vec![0u8; RANGE as usize];
-        let mut present = vec![0u8; RANGE as usize];
         for extent in ranges(node) {
             let mut offset = extent.offset;
             let end = extent.offset + extent.length;
@@ -832,14 +838,21 @@ impl Synchronization {
                 let length = (end - offset).min(RANGE - offset % RANGE) as usize;
                 input.seek(SeekFrom::Start(offset))?;
                 input.read_exact(&mut wanted[..length])?;
-                output.seek(SeekFrom::Start(offset))?;
-                output.read_exact(&mut present[..length])?;
-                report.payload_bytes_compared += length as u64;
-                if wanted[..length] != present[..length] {
+                if fresh {
                     output.seek(SeekFrom::Start(offset))?;
                     output.write_all(&wanted[..length])?;
                     report.payload_bytes_written += length as u64;
                     report.range_writes += 1;
+                } else {
+                    output.seek(SeekFrom::Start(offset))?;
+                    output.read_exact(&mut present[..length])?;
+                    report.payload_bytes_compared += length as u64;
+                    if wanted[..length] != present[..length] {
+                        output.seek(SeekFrom::Start(offset))?;
+                        output.write_all(&wanted[..length])?;
+                        report.payload_bytes_written += length as u64;
+                        report.range_writes += 1;
+                    }
                 }
                 offset += length as u64;
             }
@@ -865,6 +878,8 @@ impl Synchronization {
             .map(|n| (n.path.as_slice(), n))
             .collect();
         let mut report = SyncReport::default();
+        let mut wanted_buf = vec![0u8; RANGE as usize];
+        let mut present_buf = vec![0u8; RANGE as usize];
         let mut removed = false;
         for op in &self.operations {
             // A stop asked mid-copy takes effect at the next operation; the
@@ -919,6 +934,8 @@ impl Synchronization {
                     Operation::File(p) => self.file(
                         wanted[p.as_slice()],
                         actual.get(p.as_slice()).copied(),
+                        &mut wanted_buf,
+                        &mut present_buf,
                         &mut report,
                     )?,
                     Operation::Symlink(p) => {

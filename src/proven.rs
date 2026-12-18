@@ -174,6 +174,13 @@ pub(crate) fn forget_health() {
 /// Cheapest first: mounted (else `e2fsck -n`, bounded), its slot marker,
 /// its init, no unfinished Recipe write. A hand change is a note.
 pub(crate) fn check_other(running: &Running) -> Result<OtherHealth> {
+    check_other_with_fingerprint(running, None)
+}
+
+pub(crate) fn check_other_with_fingerprint(
+    running: &Running,
+    verified_fingerprint: Option<&str>,
+) -> Result<OtherHealth> {
     let other = running.other();
     let mut problems = Vec::new();
     let mut notes = Vec::new();
@@ -283,7 +290,11 @@ pub(crate) fn check_other(running: &Running) -> Result<OtherHealth> {
     if let (Some(rec), Some(point)) = (record.as_ref(), point.as_ref()) {
         if rec.writing.is_none() {
             if let Some(recorded) = &rec.fingerprint {
-                if &crate::other_record::fingerprint(point)? != recorded {
+                let matches = match verified_fingerprint {
+                    Some(fp) => fp == recorded,
+                    None => &crate::other_record::fingerprint(point)? == recorded,
+                };
+                if !matches {
                     notes.push(format!(
                         "root {other} was changed after recab or Recipe last wrote it ('recab compare' lists the differences)"
                     ));
