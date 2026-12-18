@@ -478,7 +478,7 @@ Make efivarfs writable, then run 'recab keep'"
         let dir_name = layout_name(&self.prefix, slot);
         let dir = self.path(&dir_name);
         fs::create_dir_all(&dir).with_context(|| format!("creating '{}'", dir.display()))?;
-        let keymap = recinit::microcode::configured_keymap(Path::new("/"));
+        let keymap = recinit::microcode::configured_keymap(&self.target.root);
         for (source, name) in [(initrd, INITRD_FILE), (Some(kernel), KERNEL_FILE)] {
             let Some(source) = source else { continue };
             let dest = dir.join(name);
@@ -505,6 +505,7 @@ Make efivarfs writable, then run 'recab keep'"
                 target_root::copy_durable(source, &dest)?;
             }
         }
+        target_root::sync_dir(&dir)?;
         let os = self.target.os_name()?;
         let title = match slot {
             Some(slot) => slot_title(&os, slot, false),

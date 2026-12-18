@@ -1032,13 +1032,16 @@ impl Synchronization {
             )?;
             report.links_created += 1;
         }
+        let mut linked_aliases: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for p in link_ops {
             crate::stop::check()?;
             let node = wanted[p];
+            let leader_path = node.hardlink.as_ref().unwrap();
             let target = entry(&self.destination, p)?;
-            let leader = entry(&self.destination, node.hardlink.as_ref().unwrap())?;
+            let leader = entry(&self.destination, leader_path)?;
             fs::hard_link(leader.path(), target.path())?;
             report.links_created += 1;
+            linked_aliases.push((p.to_vec(), leader_path.clone()));
         }
 
         // 4. Restore metadata on symlinks and directories (bottom-up).
@@ -1047,8 +1050,57 @@ impl Synchronization {
             metadata(wanted[p], &entry(&self.destination, p)?, &mut report)?;
         }
 
+        self.refresh_hardlink_known(wanted, &linked_aliases)?;
         filesystem::flush(&self.destination)?;
         Ok(report)
+    }
+
+    fn refresh_hardlink_known(
+        &self,
+        wanted: &BTreeMap<&[u8], &Node>,
+        linked_aliases: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<()> {
+        if linked_aliases.is_empty() {
+            return Ok(());
+        }
+        let mut vf = self.verified_files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut refreshed: BTreeMap<Vec<u8>, KnownFileHash> = BTreeMap::new();
+        for (_, leader_path) in linked_aliases {
+            if refreshed.contains_key(leader_path) || owned(leader_path) {
+                continue;
+            }
+            let content = vf
+                .get(leader_path)
+                .map(|k| k.content.clone())
+                .or_else(|| {
+                    wanted
+                        .get(leader_path.as_slice())
+                        .and_then(|n| n.content.clone())
+                });
+            if let Some(content) = content {
+                if let Some(st) = entry(&self.destination, leader_path)?.metadata()? {
+                    let updated = KnownFileHash {
+                        ino: st.ino(),
+                        size: st.len(),
+                        mtime: st.mtime(),
+                        mtime_ns: st.mtime_nsec(),
+                        ctime: st.ctime(),
+                        ctime_nsec: st.ctime_nsec(),
+                        content,
+                    };
+                    vf.insert(leader_path.clone(), updated.clone());
+                    refreshed.insert(leader_path.clone(), updated);
+                }
+            }
+        }
+        for (alias, leader_path) in linked_aliases {
+            if !owned(alias) {
+                if let Some(known) = refreshed.get(leader_path) {
+                    vf.insert(alias.clone(), known.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn copy_fresh_file(
@@ -1239,6 +1291,7 @@ impl Synchronization {
         let mut wanted_buf = vec![0u8; RANGE as usize];
         let mut present_buf = vec![0u8; RANGE as usize];
         let mut removed = false;
+        let mut linked_aliases: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for op in &self.operations {
             // A stop asked mid-copy takes effect at the next operation; the
             // boot files after the sync hold no check, so a stop asked there
@@ -1327,8 +1380,9 @@ impl Synchronization {
                     }
                     Operation::Link(p) => {
                         let node = wanted[p.as_slice()];
+                        let leader_path = node.hardlink.as_ref().unwrap();
                         let target = entry(&self.destination, p)?;
-                        let leader = entry(&self.destination, node.hardlink.as_ref().unwrap())?;
+                        let leader = entry(&self.destination, leader_path)?;
                         let a = leader.metadata()?.context("hardlink leader missing")?;
                         if !target
                             .metadata()?
@@ -1337,6 +1391,7 @@ impl Synchronization {
                             remove_leaf(&target)?;
                             fs::hard_link(leader.path(), target.path())?;
                             report.links_created += 1;
+                            linked_aliases.push((p.clone(), leader_path.clone()));
                         }
                     }
                     Operation::Metadata(p) => metadata(
@@ -1349,6 +1404,7 @@ impl Synchronization {
             })()
             .with_context(|| format!("applying synchronization operation {op:?}"))?;
         }
+        self.refresh_hardlink_known(&wanted, &linked_aliases)?;
         filesystem::flush(&self.destination)?;
         Ok(report)
     }
