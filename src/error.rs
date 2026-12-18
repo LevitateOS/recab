@@ -134,11 +134,20 @@ pub(crate) fn or_class(err: anyhow::Error, class: ErrorClass) -> anyhow::Error {
 }
 
 /// The outermost classified error's class: a partial update caused by a
-/// backend failure is a partial update.
+/// backend failure is a partial update. A plain permission error (for
+/// example a non-root `recab status` reading the private ESP) is the
+/// `permission` class even where the operation did not classify it itself.
 pub(crate) fn error_class(err: &anyhow::Error) -> Option<ErrorClass> {
-    err.chain()
+    if let Some(classified) = err
+        .chain()
         .find_map(|cause| cause.downcast_ref::<ClassifiedError>())
-        .map(|classified| classified.class)
+    {
+        return Some(classified.class);
+    }
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        .then_some(ErrorClass::Permission)
 }
 
 /// Stable exit-code mapping for recab CLI and callers.
