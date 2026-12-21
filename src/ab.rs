@@ -17,7 +17,7 @@ use crate::installation::Installation;
 use crate::inventory::Inventory;
 use crate::other::OTHER_MOUNT;
 use crate::other_record::{Guarded, Holds, Writing};
-use crate::settings::{Saved, SetAside};
+use crate::settings::{SavePoint, Saved, SetAside};
 use crate::sync::{SyncReport, Synchronization};
 use crate::target::{require_root, Target};
 use crate::Slot;
@@ -116,6 +116,8 @@ pub struct Status {
     pub settings_set_aside: Option<SetAside>,
     /// The settings `recab update` saved, newest first.
     pub settings_saved: Vec<Saved>,
+    /// The save points of `recab settings save`, newest first.
+    pub settings_save_points: Vec<SavePoint>,
     /// What the next boot does with the stored settings.
     pub settings_requests: Vec<String>,
     /// What the other root holds, as recorded.
@@ -182,6 +184,7 @@ pub fn status() -> Result<Status> {
         settings_reason: settings.reason,
         settings_set_aside: settings.set_aside,
         settings_saved: settings.saved,
+        settings_save_points: settings.save_points,
         settings_requests: settings.requests,
         other_holds: record.as_ref().and_then(|r| r.holds),
         other_serial: record.as_ref().and_then(|r| r.serial),

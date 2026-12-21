@@ -217,6 +217,7 @@ the boot default; REQ-6 decides what happens after the reboot.
 - After step 1 and before step 2, it saves a faithful copy of the stored
   settings (REQ-8) as `before-<serial>`; the two newest are kept, and a
   re-run for the same serial keeps the first snapshot. The
+  copy is flushed to disk before it gets its name. The
   account files are copied under the account locks: glibc's
   `/etc/.pwd.lock` (shadow-utils, LevitateOS; waited for at most 15
   seconds) and busybox's `/etc/group+`, `/etc/gshadow+`, `/etc/passwd+`
@@ -272,17 +273,30 @@ other and survives every copy and update. The root's own `/etc` is what it
 ships; recab reads it at `/run/recab/booted/etc`.
 - recab never writes the upper while it is mounted. The next boot applies
   what `recab settings reset PATH...` (set these aside, so the root's own
-  files show) and `recab settings restore before-<serial>` (bring back the
-  settings `recab update` saved; the saved copy stays, so it can be used
-  again, and the current ones are set aside) write into
+  files show) and `recab settings restore NAME` (bring back saved settings,
+  `before-<serial>` or `saved-<UTC time>`; the saved copy stays, so it can be
+  used again, and the current ones are set aside) write into
   `requests`. `restore` asks first; without a terminal it needs `--yes`.
+- `recab settings save` copies the stored upper as `saved-<UTC time>` (digits
+  YYYYMMDDHHMMSS), so that a change can be given up without an update. The
+  copy is made as `update`'s is (REQ-7: faithful, the account files under the
+  account locks), flushed to disk before it gets its name, under the recab
+  lock. A second save in the same second returns the first. The 5 newest save
+  points are kept; one a pending `restore` names is never removed. Removing
+  save points never touches `before-<serial>`, and `update` never removes a
+  save point. On a boot whose settings are `temporary` or `locked`, and
+  without a stored upper, nothing is saved: it ends with exit 0, `name` null
+  and a note saying why. `--json` prints `docs/settings-saved.schema.json`
+  (`schema_version`, `name`, `path`, `notes`).
 - Each A/B root has a second boot entry that starts it with the settings it
   ships plus the stored account files (`recab.settings=temporary`): the way
   back when a setting breaks both roots. It is never the default and never
   the one-time pick.
 - `recab status` says how this boot's settings are (`shared`, `temporary`,
   `locked` with the reason), what the boot set aside (a set-aside fstab with
-  the way forward), the saved settings and the pending requests.
+  the way forward), the saved settings (`settings_saved`, and the save points
+  in `settings_save_points`: `name`, `path`, `saved_at`, newest first) and the
+  pending requests.
 - `recab compare` and `recab update` list the settings that hide what a
   root ships: files with other content, removals, opaque folders.
 - Recipe brackets its writes into the other root with `recab other-check`
@@ -329,7 +343,8 @@ and is allowed. Every writer of the other root holds the recab lock.
 | `recab update [--reinstall] [--discard-changes] [--fresh] [--allow-initramfs-without-unlock]` | REQ-7. |
 | `recab passphrase [--recovery-key] [--stdin] [--short-passphrase]` | Change the passphrase (or, with `--recovery-key`, the recovery key) of root A, root B and `/var` together, authorized by the disk key. It asks for the current passphrase or recovery key (checked against the booted root) and the new one twice; slots are killed and re-added (authorized by the disk key in slot 2), so a run that stops half way is finished by running it again. A rerun skips partitions that already take it. On a plain install it refuses. |
 | `recab settings reset PATH...` | REQ-8: at the next boot, these settings (relative to `/etc`, or absolute below it) go back to what the root ships. |
-| `recab settings restore before-<serial> [--yes]` | REQ-8: at the next boot, the settings saved before that update come back. |
+| `recab settings save` | REQ-8: save the settings as they are now, as `saved-<UTC time>`. |
+| `recab settings restore NAME [--yes]` | REQ-8: at the next boot, saved settings come back: `before-<serial>` (before that update) or `saved-<UTC time>`. |
 | `recab other-check [--pid N] [--by COMMAND]` | Recipe, before its first write into the other root: refuse by REQ-9; mark it changed by hand when it differs from the record; record `writing` with pid N (default: recab's parent process, the Recipe that runs it) and `by` (default: that process's command line). |
 | `recab other-written` | Recipe, after its last write into the other root: record its fingerprint. |
 | `recab boot-other [--cancel] [--unchecked]` | Pick the other root for the next boot only after its checks (REQ-9), or clear the pick. |
@@ -412,9 +427,9 @@ started the change asked it to stop).
     written by `started` and `keep` under the lock.
   - `/var/lib/recab/etc/`: the settings (REQ-8): `upper/` and `work/` (the
     overlay's), `set-aside/<boot id>/` (what a boot moved out of the upper,
-    listed in `.recab-moved`), `before-<serial>/` (saved by `update`) and
-    `requests` (lines `reset <path>` and `restore before-<serial>`, applied
-    by the next boot).
+    listed in `.recab-moved`), `before-<serial>/` (saved by `update`),
+    `saved-<UTC time>/` (saved by `settings save`) and `requests` (lines
+    `reset <path>` and `restore <name>`, applied by the next boot).
 - On `/run`: `/run/recab/booted` (the bare booted root), `/run/recab/settings`
   (written by the initramfs: `shared`, `temporary` or `locked`, and a second
   line with the reason or a note), `/run/recab/boot-files/` (`update`: the

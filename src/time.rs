@@ -28,6 +28,12 @@ pub(crate) fn rfc3339(time: SystemTime) -> String {
     )
 }
 
+/// `time` in UTC as the digits YYYYMMDDHHMMSS, the name of a settings save
+/// point.
+pub(crate) fn digits(time: SystemTime) -> String {
+    rfc3339(time).chars().filter(char::is_ascii_digit).collect()
+}
+
 /// Now, as [`rfc3339`].
 pub(crate) fn now() -> String {
     rfc3339(SystemTime::now())

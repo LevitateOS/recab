@@ -21,6 +21,27 @@
         }
       ]
     },
+    "SavePoint": {
+      "description": "A copy of the upper `recab settings save` saved (`saved-<UTC time>`).",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "saved_at": {
+          "description": "When it was saved (RFC 3339, UTC), from its name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "saved_at"
+      ],
+      "type": "object"
+    },
     "Saved": {
       "description": "A copy of the upper `recab update` saved (`before-<serial>`).",
       "properties": {
@@ -264,6 +285,13 @@
       },
       "type": "array"
     },
+    "settings_save_points": {
+      "description": "The save points of `recab settings save`, newest first.",
+      "items": {
+        "$ref": "#/$defs/SavePoint"
+      },
+      "type": "array"
+    },
     "settings_saved": {
       "description": "The settings `recab update` saved, newest first.",
       "items": {
@@ -293,6 +321,7 @@
     "other",
     "other_bootable",
     "settings_saved",
+    "settings_save_points",
     "settings_requests",
     "other_changed",
     "booted_is_default",

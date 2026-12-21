@@ -40,6 +40,7 @@ recab keep            # make the booted root the boot default now
 recab update          # install the newest release into the other root, start it once
 recab settings reset ssh/sshd_config      # at the next boot, back to what the root ships
 recab settings restore before-3           # at the next boot, the settings from before update 3
+recab settings save                       # keep the settings as they are now, to restore later
 ```
 
 Settings are changed in `/etc` as on any system; they apply to both roots.
@@ -143,7 +144,7 @@ it on the target, before `init`. It runs `recab started` once per boot.
 |---|---|
 | `/var/lib/recab/installation.json` | the partitions of root A and root B |
 | `/var/lib/recab/other.json` | what the other root holds (copy, update, previous), its fingerprint, and `writing` while a Recipe write runs |
-| `/var/lib/recab/etc/` | the settings: `upper/`, `work/`, `set-aside/`, `before-<serial>/`, `requests` |
+| `/var/lib/recab/etc/` | the settings: `upper/`, `work/`, `set-aside/`, `before-<serial>/`, `saved-<UTC time>/`, `requests` |
 | `/run/recab/booted` | the booted root as it ships (read-only bind, nothing mounted in it) |
 | `/run/recab/settings` | how this boot's settings are: `shared`, `temporary` or `locked` |
 | `/run/lock/recab.lock` | the lock of every writer of the other root; holds `<pid> <started-at> <command>` |
@@ -168,7 +169,7 @@ it on the target, before `init`. It runs `recab started` once per boot.
 | `src/filesystem.rs`, `src/target.rs` | file access confined to one root, the system a run looks at, the recab lock |
 | `src/booted.rs` | the bare booted root at `/run/recab/booted`, the copy boundaries |
 | `src/other_record.rs` | `other.json`, the fingerprint, the hand-change guard, `other-check`, `other-written` |
-| `src/settings.rs` | the settings: status, hidden settings, saving before an update, `settings reset`, `settings restore` |
+| `src/settings.rs` | the settings: status, hidden settings, saving before an update, `settings save`, `settings reset`, `settings restore` |
 | `src/time.rs` | times in files (UTC) and shown to a person (local) |
 | `src/ab.rs` | `status`, `copy`, `boot-other`, `started`, `keep` |
 | `src/proven.rs` | the write rule, `started.json`, `last-good.json`, the other root's checks |

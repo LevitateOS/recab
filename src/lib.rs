@@ -74,8 +74,8 @@ pub use other_record::{other_check, other_written, Holds, OtherRecorded, Writing
 pub use package::{started_service_link, RECAB_BIN};
 pub use passphrase::passphrase;
 pub use settings::{
-    reset as settings_reset, restore as settings_restore, HiddenKind, HiddenSetting, Saved,
-    SetAside, SettingsRequests,
+    reset as settings_reset, restore as settings_restore, save as settings_save, HiddenKind,
+    HiddenSetting, SavePoint, Saved, SetAside, SettingsRequests, SettingsSaved,
 };
 pub use sync::SyncReport;
 pub use proven::OtherHealth;

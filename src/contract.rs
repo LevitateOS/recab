@@ -7,7 +7,7 @@ use tool_contract::Contract;
 
 use crate::{
     BootOther, Comparison, Copied, ErrorPayload, Event, Health, Kept, OtherRecorded,
-    SettingsRequests, Started, Status, UpdateLine, VerifiedInstallation,
+    SettingsRequests, SettingsSaved, Started, Status, UpdateLine, VerifiedInstallation,
 };
 
 pub fn export() -> Result<Contract> {
@@ -23,6 +23,7 @@ pub fn export() -> Result<Contract> {
         .schema::<ErrorPayload>(docs, "error")?
         .schema::<OtherRecorded>(docs, "other")?
         .schema::<SettingsRequests>(docs, "settings-requests")?
+        .schema::<SettingsSaved>(docs, "settings-saved")?
         .schema::<UpdateLine>(docs, "update")?
         .schema::<BootOther>(docs, "boot-other")?
         .schema::<Kept>(docs, "keep")?;

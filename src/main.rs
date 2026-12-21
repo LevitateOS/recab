@@ -249,17 +249,21 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SettingsAction {
+    /// Save the settings in /etc as they are now, to restore later. The 5
+    /// newest save points are kept.
+    Save,
     /// At the next boot, set these settings aside, so the files the root
     /// ships show again. PATH is relative to /etc or absolute below /etc.
     Reset {
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<String>,
     },
-    /// At the next boot, bring back the settings `recab update` saved as
-    /// before-<serial>; the current ones are set aside.
+    /// At the next boot, bring back settings `recab update` saved
+    /// (before-<serial>) or `recab settings save` saved (saved-<UTC time>);
+    /// the current ones are set aside.
     Restore {
-        /// The saved settings, as `recab status` names them (before-<serial>).
-        #[arg(value_name = "before-<serial>")]
+        /// The saved settings, as `recab status` names them.
+        #[arg(value_name = "NAME")]
         name: String,
         /// Write the request without asking (needed without a terminal).
         #[arg(long)]
@@ -286,6 +290,9 @@ fn main() -> ExitCode {
         Command::Copy { .. } => "copy",
         Command::Update { .. } => "update",
         Command::Passphrase { .. } => "passphrase",
+        Command::Settings {
+            action: SettingsAction::Save,
+        } => "settings save",
         Command::Settings {
             action: SettingsAction::Reset { .. },
         } => "settings reset",
@@ -399,14 +406,24 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             report.done(&updated);
         }
         Command::Settings { action } => {
-            let written = match action {
-                SettingsAction::Reset { paths } => recab::settings_reset(&paths)?,
-                SettingsAction::Restore { name, yes } => recab::settings_restore(&name, yes)?,
+            let (answer, notes) = match action {
+                SettingsAction::Save => {
+                    let saved = recab::settings_save()?;
+                    (serde_json::to_string(&saved)?, saved.notes)
+                }
+                SettingsAction::Reset { paths } => {
+                    let written = recab::settings_reset(&paths)?;
+                    (serde_json::to_string(&written)?, written.notes)
+                }
+                SettingsAction::Restore { name, yes } => {
+                    let written = recab::settings_restore(&name, yes)?;
+                    (serde_json::to_string(&written)?, written.notes)
+                }
             };
             if json {
-                println!("{}", serde_json::to_string(&written)?);
+                println!("{answer}");
             } else {
-                for note in &written.notes {
+                for note in &notes {
                     println!("{note}");
                 }
             }
@@ -582,6 +599,7 @@ fn print_status(status: &Status) {
         settings_reason,
         settings_set_aside,
         settings_saved,
+        settings_save_points,
         settings_requests,
         other_holds,
         other_serial,
@@ -750,6 +768,12 @@ fn print_status(status: &Status) {
         println!(
             "Saved settings: {} (before the update to release serial {}; 'recab settings restore {}')",
             saved.path, saved.serial, saved.name
+        );
+    }
+    for point in settings_save_points {
+        println!(
+            "Saved settings: {} (saved at {}; 'recab settings restore {}')",
+            point.path, point.saved_at, point.name
         );
     }
     for request in settings_requests {

@@ -4,14 +4,16 @@
 //! changes it only through requests the next boot applies
 //! (`recab settings reset`, `recab settings restore`), and reads it to say
 //! which settings hide what a root ships. `recab update` saves a faithful
-//! copy of it before it writes the other root (`before-<serial>`).
+//! copy of it before it writes the other root (`before-<serial>`), and
+//! `recab settings save` saves one when asked (`saved-<UTC time>`).
 //!
 //! The names are recinit's (`recinit::installed`), which the initramfs uses.
 
 use anyhow::{Context, Result};
 use recinit::installed::{
-    SETTINGS_ACCOUNT_FILES, SETTINGS_DIR, SETTINGS_FILE, SETTINGS_MOVED_LIST, SETTINGS_REQUESTS,
-    SETTINGS_SAVED_PREFIX, SETTINGS_SET_ASIDE_DIR, SETTINGS_UPPER,
+    SETTINGS_ACCOUNT_FILES, SETTINGS_DIR, SETTINGS_FILE, SETTINGS_LOCKED, SETTINGS_MOVED_LIST,
+    SETTINGS_REQUESTS, SETTINGS_SAVED_PREFIX, SETTINGS_SAVE_POINT_PREFIX, SETTINGS_SET_ASIDE_DIR,
+    SETTINGS_TEMPORARY, SETTINGS_UPPER,
 };
 use serde::Serialize;
 use std::ffi::CString;
@@ -31,6 +33,8 @@ use crate::target::{require_root, Target};
 const SET_ASIDE_KEPT: usize = 5;
 /// Saved uppers `recab update` keeps.
 const SAVED_KEPT: usize = 2;
+/// Save points `recab settings save` keeps.
+const SAVE_POINTS_KEPT: usize = 5;
 /// The name a saved upper is written under before its rename.
 const SAVING_PREFIX: &str = ".saving-";
 /// The account lock of glibc's `lckpwdf`, which shadow-utils' tools take
@@ -83,12 +87,23 @@ pub struct Saved {
     pub path: String,
 }
 
+/// A copy of the upper `recab settings save` saved (`saved-<UTC time>`).
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize)]
+pub struct SavePoint {
+    pub name: String,
+    pub path: String,
+    /// When it was saved (RFC 3339, UTC), from its name.
+    pub saved_at: String,
+}
+
 /// The settings facts `recab status` shows.
 pub(crate) struct State {
     pub settings: Option<String>,
     pub reason: Option<String>,
     pub set_aside: Option<SetAside>,
     pub saved: Vec<Saved>,
+    pub save_points: Vec<SavePoint>,
     pub requests: Vec<String>,
 }
 
@@ -148,6 +163,40 @@ pub(crate) fn saved(target: &Target) -> Result<Vec<Saved>> {
     Ok(saved)
 }
 
+/// When a save point called `name` was saved (RFC 3339); `None` when `name`
+/// is not a save point's.
+fn save_point_time(name: &str) -> Option<String> {
+    let t = name
+        .strip_prefix(SETTINGS_SAVE_POINT_PREFIX)
+        .filter(|t| t.len() == 14 && t.bytes().all(|b| b.is_ascii_digit()))?;
+    Some(format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &t[..4],
+        &t[4..6],
+        &t[6..8],
+        &t[8..10],
+        &t[10..12],
+        &t[12..]
+    ))
+}
+
+/// The save points (`saved-<UTC time>`), newest first.
+pub(crate) fn save_points(target: &Target) -> Result<Vec<SavePoint>> {
+    let dir = dir(target);
+    let mut points = folders(&dir)?
+        .into_iter()
+        .filter_map(|(name, _)| {
+            Some(SavePoint {
+                saved_at: save_point_time(&name)?,
+                path: dir.join(&name).display().to_string(),
+                name,
+            })
+        })
+        .collect::<Vec<_>>();
+    points.sort_by(|a, b| b.name.cmp(&a.name));
+    Ok(points)
+}
+
 /// The lines of the requests file.
 fn requests(target: &Target) -> Result<Vec<String>> {
     Ok(
@@ -205,6 +254,7 @@ pub(crate) fn state(target: &Target) -> Result<State> {
         reason,
         set_aside: set_aside(target)?,
         saved: saved(target)?,
+        save_points: save_points(target)?,
         requests: requests(target)?,
     })
 }
@@ -601,6 +651,38 @@ pub(crate) fn save_upper(target: &Target, serial: u64) -> Result<Vec<String>> {
             "The settings saved as {name} from the earlier run were kept ('recab settings restore {name}' brings them back); the current settings were not saved again."
         )]);
     }
+    copy_upper(target, &name)?;
+    let mut notes = vec![format!(
+        "Saved this computer's settings as {} ('recab settings restore {name}' brings them back).",
+        done.display()
+    )];
+    for old in saved(target)?.into_iter().skip(SAVED_KEPT) {
+        fs::remove_dir_all(&old.path).with_context(|| format!("removing '{}'", old.path))?;
+        notes.push(format!("Removed the older saved settings {}.", old.path));
+    }
+    Ok(notes)
+}
+
+/// Flush the filesystem that holds `folder`, so that a power cut after the
+/// rename that follows cannot leave a copy with empty files.
+fn sync_filesystem(folder: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(folder).with_context(|| format!("opening '{}'", folder.display()))?;
+    // SAFETY: syncfs on a descriptor this function owns.
+    if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("flushing the filesystem of '{}'", folder.display()));
+    }
+    Ok(())
+}
+
+/// Copy the stored upper to the settings folder `name`: written as
+/// `.saving-<name>` (the account files under the account locks), flushed, then
+/// renamed, so a folder called `name` is always whole.
+fn copy_upper(target: &Target, name: &str) -> Result<()> {
+    let dir = dir(target);
+    let upper = upper(target);
+    let done = dir.join(name);
     let saving = dir.join(format!("{SAVING_PREFIX}{name}"));
     if target_root::exists(&saving)? {
         fs::remove_dir_all(&saving).with_context(|| format!("removing '{}'", saving.display()))?;
@@ -619,19 +701,122 @@ pub(crate) fn save_upper(target: &Target, serial: u64) -> Result<Vec<String>> {
         let meta = fs::symlink_metadata(&upper)?;
         set_attributes(&saving, &meta, &crate::filesystem::xattrs(&upper)?)?;
     }
-    target_root::sync_dir(&saving)?;
+    sync_filesystem(&saving)?;
     fs::rename(&saving, &done)
         .with_context(|| format!("renaming '{}' to '{}'", saving.display(), done.display()))?;
     target_root::sync_dir(&dir)?;
-    let mut notes = vec![format!(
+    Ok(())
+}
+
+// ---- save points ----
+
+/// What `recab settings save` did.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsSaved {
+    pub schema_version: u32,
+    /// The save point; `None` when there was nothing to save.
+    pub name: Option<String>,
+    pub path: Option<String>,
+    /// What to tell the person.
+    pub notes: Vec<String>,
+}
+
+/// Remove what a save that was stopped left (`.saving-saved-*`). Its name holds
+/// the time, so no later save reuses it. Under the recab lock only.
+fn remove_stopped_saves(dir: &Path) -> Result<()> {
+    let prefix = format!("{SAVING_PREFIX}{SETTINGS_SAVE_POINT_PREFIX}");
+    for (name, _) in folders(dir)? {
+        if name.starts_with(&prefix) {
+            let path = dir.join(name);
+            fs::remove_dir_all(&path).with_context(|| format!("removing '{}'", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Keep the [`SAVE_POINTS_KEPT`] newest save points and remove the older ones,
+/// but never `made` (the clock may have gone back) and never one a pending
+/// `restore` request names.
+fn prune_save_points(target: &Target, made: &str, notes: &mut Vec<String>) -> Result<()> {
+    let pending = requests(target)?;
+    for old in save_points(target)?.into_iter().skip(SAVE_POINTS_KEPT) {
+        if old.name == made || pending.contains(&format!("restore {}", old.name)) {
+            continue;
+        }
+        fs::remove_dir_all(&old.path).with_context(|| format!("removing '{}'", old.path))?;
+        notes.push(format!("Removed the older save point {}.", old.path));
+    }
+    Ok(())
+}
+
+/// `recab settings save`: a copy of the stored settings as they are now,
+/// `saved-<UTC time>`, which `recab settings restore` brings back.
+pub fn save() -> Result<SettingsSaved> {
+    require_root("settings save")?;
+    let running = Running::read()?;
+    let _lock = running.target.lock()?;
+    let target = &running.target;
+    let nothing = |why: String| SettingsSaved {
+        schema_version: 1,
+        name: None,
+        path: None,
+        notes: vec![why],
+    };
+    match settings_word()?.0.as_deref() {
+        Some(SETTINGS_TEMPORARY) => {
+            return Ok(nothing(
+                "Nothing was saved: this boot started with the settings the root ships, and changes made now are lost at restart, so there is nothing to protect. The save points stay as they are."
+                    .into(),
+            ))
+        }
+        Some(SETTINGS_LOCKED) => {
+            return Ok(nothing(
+                "Nothing was saved: the settings are locked at this boot and /etc is read-only ('recab status' says why). The save points stay as they are."
+                    .into(),
+            ))
+        }
+        _ => {}
+    }
+    let upper = upper(target);
+    if !target_root::exists(&upper)? {
+        return Ok(nothing(format!(
+            "There are no stored settings to save ({} does not exist).",
+            upper.display()
+        )));
+    }
+    let dir = dir(target);
+    let name = format!(
+        "{SETTINGS_SAVE_POINT_PREFIX}{}",
+        crate::time::digits(std::time::SystemTime::now())
+    );
+    let done = dir.join(&name);
+    let mut saved = SettingsSaved {
+        schema_version: 1,
+        name: Some(name.clone()),
+        path: Some(done.display().to_string()),
+        notes: Vec::new(),
+    };
+    // One of this name was saved in this same second.
+    if target_root::exists(&done)? {
+        saved.notes.push(format!(
+            "The settings were saved as {name} a moment ago ('recab settings restore {name}' brings them back)."
+        ));
+        return Ok(saved);
+    }
+    remove_stopped_saves(&dir)?;
+    copy_upper(target, &name)?;
+    saved.notes.push(format!(
         "Saved this computer's settings as {} ('recab settings restore {name}' brings them back).",
         done.display()
-    )];
-    for old in saved(target)?.into_iter().skip(SAVED_KEPT) {
-        fs::remove_dir_all(&old.path).with_context(|| format!("removing '{}'", old.path))?;
-        notes.push(format!("Removed the older saved settings {}.", old.path));
+    ));
+    // The save is made; an old one that stays is no reason to call it failed.
+    if let Err(err) = prune_save_points(target, &name, &mut saved.notes) {
+        saved
+            .notes
+            .push(format!("Removing older save points failed: {err:#}"));
     }
-    Ok(notes)
+    Ok(saved)
 }
 
 // ---- requests for the next boot ----
@@ -793,8 +978,8 @@ pub fn reset(paths: &[String]) -> Result<SettingsRequests> {
     write_requests(target, &lines, notes)
 }
 
-/// `recab settings restore before-<serial>`: at the next boot the saved
-/// upper is copied over the current one, which is moved to the set-aside
+/// `recab settings restore NAME` (`before-<serial>` or `saved-<UTC time>`): at
+/// the next boot the saved upper is copied over the current one, which is moved to the set-aside
 /// folder; the saved copy stays, so it can be restored again. Asks first;
 /// without a terminal it needs `yes`.
 pub fn restore(name: &str, yes: bool) -> Result<SettingsRequests> {
@@ -802,9 +987,27 @@ pub fn restore(name: &str, yes: bool) -> Result<SettingsRequests> {
     let running = Running::read()?;
     let _lock = running.target.lock()?;
     let target = &running.target;
-    let known = saved(target)?;
-    let Some(chosen) = known.iter().find(|s| s.name == name) else {
-        let names = known.iter().map(|s| s.name.as_str()).collect::<Vec<_>>();
+    let updates = saved(target)?;
+    let points = save_points(target)?;
+    let aside = dir(target).join(SETTINGS_SET_ASIDE_DIR);
+    // What is brought back, as the question says it.
+    let brought = if let Some(chosen) = updates.iter().find(|s| s.name == name) {
+        let saved_at = fs::metadata(&chosen.path)
+            .and_then(|m| m.modified())
+            .map(crate::time::rfc3339)
+            .unwrap_or_else(|_| "an unknown time".into());
+        format!(
+            "as they were before the update to release serial {} (saved {saved_at})",
+            chosen.serial
+        )
+    } else if let Some(chosen) = points.iter().find(|s| s.name == name) {
+        format!("as they were when they were saved, at {}", chosen.saved_at)
+    } else {
+        let names = updates
+            .iter()
+            .map(|s| s.name.as_str())
+            .chain(points.iter().map(|s| s.name.as_str()))
+            .collect::<Vec<_>>();
         return Err(refuse(format!(
             "there are no saved settings called '{name}' in {}; saved: {}",
             dir(target).display(),
@@ -815,16 +1018,10 @@ pub fn restore(name: &str, yes: bool) -> Result<SettingsRequests> {
             }
         )));
     };
-    let saved_at = fs::metadata(&chosen.path)
-        .and_then(|m| m.modified())
-        .map(crate::time::rfc3339)
-        .unwrap_or_else(|_| "an unknown time".into());
-    let aside = dir(target).join(SETTINGS_SET_ASIDE_DIR);
     let question = format!(
-        "Restoring {name} brings back the settings in /etc as they were before the update to release serial {} (saved {saved_at}). \
+        "Restoring {name} brings back the settings in /etc {brought}. \
 At the next boot every change to /etc made since then is given up: a password changed since is the old one again, and \
 networks, users and other settings added since are gone. The saved settings stay in place, so they can be restored again; the current settings are moved to {}/<boot id>/{SETTINGS_UPPER} (set-aside keeps the 5 newest folders).",
-        chosen.serial,
         aside.display()
     );
     if !yes {
