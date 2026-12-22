@@ -55,11 +55,18 @@ copy, a copy of the running one after that, and the next system once it is chang
 
 ```sh
 recab status          # which root is booted, the other one, what boots next
+recab changes         # what each root has that the other lacks, hand changes included
 recab copy            # make the other root a copy of the booted root
 recab copy --fresh    # the same, on a new filesystem
+recab copy --discard-changes   # the same, and drop what only the other root has
+recab combine --dry-run        # what combining both roots' changes would do
+recab combine         # a copy of the booted root, with the other root's own changes put back
+recab copy-when days 3         # copy by itself, 3 days after the other root fell behind
+recab copy-when before-change  # copy by itself, right before the next change (the default)
 recab boot-other      # start the other root at the next boot, once
 recab boot-other --cancel
 recab boot-other --unchecked   # pick it although its checks found a problem
+recab boot-other --older       # pick it although it lacks changes of the booted root
 recab keep            # make the booted root the boot default now
 recab update          # install the newest release into the other root, start it once
 recab settings reset ssh/sshd_config      # at the next boot, back to what the root ships
@@ -87,9 +94,7 @@ changes refuse: the other root is the one that starts if this one fails.
 init, unfinished writes) and refuses on a problem. To start over from the
 running system, run `recab copy`: it overwrites the other root, and creates
 its filesystem anew when the old one cannot be mounted or read or what it
-holds stops the copy. When the other root was changed by hand after recab or
-Recipe last wrote it, `recab copy` and `recab update` refuse and say so;
-`--discard-changes` overwrites it. While a copy
+holds stops the copy. While a copy
 runs, the other root has no boot entry; if the copy stops, `recab status`
 says the other root cannot be started and `recab copy` finishes it. Mount
 points inside a root are left alone. If the other root ends in the emergency
@@ -101,6 +106,26 @@ changes nothing (not the boot default, not the boot entries).
 
 `recab compare` shows how the two roots differ. `recab health` shows how
 startup ended.
+
+## Keeping the two roots together
+
+recab remembers what both roots were at the last copy, so it knows which root
+made a change since: a program, a release, or a file changed by hand.
+`recab status` says whether the other root is the same, ahead, behind, or
+whether both changed; `recab changes` reads every file and lists all of it.
+
+- **Nothing is overwritten silently.** `recab copy` and `recab update` refuse
+  when that would remove a change only the other root has.
+- **No surprise after a restart.** `recab boot-other` refuses when the other
+  root lacks something the booted one has, and lists it. The way back after
+  a bad start is never blocked.
+- **The other root is brought up to date by itself**: before Recipe's next
+  change, or some days after a good start (`recab copy-when`). Only when it
+  is behind; its own changes always stop that.
+- **Both changed? `recab combine`.** The other root becomes a copy of the
+  booted one and gets its own changes back. Where both changed the same
+  thing, you say which one stays: `--take A package:kitty`. If it is cut off,
+  run it again. The booted root is never touched.
 
 ## Updates
 
@@ -160,14 +185,18 @@ moves it aside.
 
 `recab install-unit --root <tree> --init systemd|openrc` writes the
 `recab-started` service, enabled, into a system; recsetup's A/B boot step runs
-it on the target, before `init`. It runs `recab started` once per boot.
+it on the target, before `init`. It runs `recab started` once per boot. A daily
+job beside it (`recab-copy-due`) runs `recab copy --if-due`.
 
 ## What is where
 
 | | |
 |---|---|
 | `/var/lib/recab/installation.json` | the partitions of root A and root B |
-| `/var/lib/recab/other.json` | what the other root holds (copy, update, previous), its fingerprint, and `writing` while a Recipe write runs |
+| `/var/lib/recab/other.json` | what the other root holds (copy, update, previous), its fingerprint, `writing` while a Recipe write runs, and `overwriting` while a copy or combine is unfinished |
+| `/var/lib/recab/base.json`, `base-<id>.json.zst` | what both roots were at the last copy; the second is for root only |
+| `/var/lib/recab/copy-when.json` | when recab copies by itself |
+| `/var/lib/recab/combine/` | what an unfinished `combine` saved of the other root |
 | `/var/lib/recab/etc/` | the settings: `upper/`, `work/`, `set-aside/`, `before-<serial>/`, `saved-<UTC time>/`, `requests` |
 | `/run/recab/booted` | the booted root as it ships (read-only bind, nothing mounted in it) |
 | `/run/recab/settings` | how this boot's settings are: `shared`, `temporary` or `locked` |
@@ -175,6 +204,7 @@ it on the target, before `init`. It runs `recab started` once per boot.
 | `/run/recab/boot-files/` | `update`: the release's kernel and initramfs, removed when the run ends |
 | `/run/recab/started.json` | this boot's startup verdict (`starting`, `made_default`, `held_back`, ...) |
 | `/run/recab/other-health.json` | the other root's checks of this boot (status reads it) |
+| `/run/recab/changes.json` | the last full comparison of this boot (status reads it) |
 | `/var/lib/recab/last-good.json` | the failed services of the default root's last good start |
 | `/usr/lib/recab/immutable` (each root) | root marker, three fields: `<A\|B> PARTUUID=<var> PARTUUID=<other root>` |
 | ESP `loader/entries/<id>-a.conf`, `<id>-b.conf` | the entry of each root, the same apart from the root and the trial option `rd.emergency=reboot` on the non-default root |
@@ -192,7 +222,12 @@ it on the target, before `init`. It runs `recab started` once per boot.
 | `src/contract.rs`, `src/error.rs` | the JSON Schemas of `--json` output (`cargo xtask gen`), the error classes |
 | `src/filesystem.rs`, `src/target.rs` | file access confined to one root, the system a run looks at, the recab lock |
 | `src/booted.rs` | the bare booted root at `/run/recab/booted`, the copy boundaries |
-| `src/other_record.rs` | `other.json`, the fingerprint, the hand-change guard, `other-check`, `other-written` |
+| `src/other_record.rs` | `other.json`, the fingerprint, `other-check`, `other-written` |
+| `src/base.rs`, `src/receipt.rs` | the last common state of both roots, Recipe's receipt |
+| `src/changes.rs` | which root changed what: `changes`, and what `status` says of it |
+| `src/guard.rs` | the refusals of `copy`, `update` and `boot-other` |
+| `src/combine.rs` | `combine` |
+| `src/copy_when.rs` | `copy-when`, `other-prepare`, `copy --if-due` |
 | `src/settings.rs` | the settings: status, hidden settings, saving before an update, `settings save`, `settings reset`, `settings restore` |
 | `src/time.rs` | times in files (UTC) and shown to a person (local) |
 | `src/ab.rs` | `status`, `copy`, `boot-other`, `started`, `keep` |
@@ -206,7 +241,8 @@ it on the target, before `init`. It runs `recab started` once per boot.
 | `src/immutable.rs`, `src/runtime.rs`, `src/fstab.rs` | what a root needs for the locked boot |
 | `src/init_system.rs` | how startup ended (systemd, OpenRC) |
 | `src/compare.rs` | `compare` |
-| `src/package.rs`, `src/services/` | `install-unit` and the `recab-started` service |
+| `src/stop.rs` | the safe stop and the progress lines of long runs |
+| `src/package.rs`, `src/services/` | `install-unit`, the `recab-started` service and the daily job |
 
 The installed initramfs that locks and unlocks the roots at boot is recinit's
 `templates/init_installed.template`.
