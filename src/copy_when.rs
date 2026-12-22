@@ -119,14 +119,9 @@ impl Prepared {
     }
 }
 
-/// The relation with hand changes included, from the last full check when
-/// nothing was written since.
+/// The relation with hand changes included. Always from a full check: nobody
+/// tells recab of a file changed by hand since the last one.
 fn relation(running: &Running) -> Result<Relation> {
-    if let Some(known) = crate::changes::still_known(running)? {
-        if known.relation == Relation::Same {
-            return Ok(known.relation);
-        }
-    }
     Ok(crate::changes::check(running, false)?.relation())
 }
 

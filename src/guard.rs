@@ -187,21 +187,17 @@ pub(crate) fn boot_other(running: &Running) -> Result<Vec<String>> {
             )],
         });
     }
-    let answer = match crate::changes::still_known(running)? {
-        Some(answer) => answer,
-        None => crate::changes::check(running, false)
-            .map_err(|err| {
-                if error_class(&err) == Some(ErrorClass::Stopped) {
-                    return err;
-                }
-                refuse(format!(
-                    "Root {other} could not be compared with root {booted} ({err:#}). 'recab boot-other --older' starts it all the same."
-                ))
-            })?
-            .answer(),
-    };
-    let missing: Vec<_> = answer
-        .changes
+    // Always a full check: nobody tells recab of a file changed by hand.
+    let checked = crate::changes::check(running, false).map_err(|err| {
+        if error_class(&err) == Some(ErrorClass::Stopped) {
+            return err;
+        }
+        refuse(format!(
+            "Root {other} could not be compared with root {booted} ({err:#}). 'recab boot-other --older' starts it all the same."
+        ))
+    })?;
+    let missing: Vec<_> = checked
+        .changes()
         .into_iter()
         .filter(|change| change.root == booted)
         .collect();

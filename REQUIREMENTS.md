@@ -391,13 +391,16 @@ belongs to the root that has it.
   account file is explained by the account a program brought. Never listed:
   the root's own fstab and marker, the runtime policy, the receipt and
   Recipe's own files, `ld.so.cache`, modification times alone, and mount
-  points.
+  points. Programs' files in `/usr/lib/recipe/profile` are listed as any other.
 - Without a base (an installation made before recab wrote one) the relation is `same`
   when nothing differs, else `unknown`. The next copy writes a base.
 - `recab changes` reads both roots and gives the whole answer. Four or more
   hand changes in one folder are one `files` entry with their number and
   paths. The answer is kept in `/run/recab/changes.json` until the next
   write or restart.
+- `copy`, `combine`, `other-prepare` before it copies, and `boot-other` from
+  the default root never use the kept answer. They read both roots again,
+  because a file changed by hand since is not recorded anywhere.
 - `recab status` reads no root in full: it gives the programs and the
   release from the receipts, plus the files the kept answer names.
   `by_hand_checked` says whether that answer still holds, and

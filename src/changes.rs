@@ -396,7 +396,6 @@ fn kept_by_tools(path: &str, node: &Node) -> bool {
     ];
     let name = path.rsplit('/').next().unwrap_or_default();
     FILES.contains(&path)
-        || path.starts_with("usr/lib/recipe/profile/")
         || path
             .split('/')
             .any(|part| part.starts_with(".recipe-write-") || part.starts_with(".recipe-old-"))
@@ -1129,14 +1128,6 @@ fn kept(running: &Running, base: Option<&Base>) -> Option<Kept> {
             && kept.base.as_ref() == base.map(|base| &base.id)
             && kept.changes.booted == running.booted
     })
-}
-
-/// The last full check, when nothing recab knows of was written since.
-pub(crate) fn still_known(running: &Running) -> Result<Option<Changes>> {
-    let base = crate::base::read(&running.target.state_dir)?;
-    Ok(kept(running, base.as_ref())
-        .filter(|kept| kept.record == record_digest(running))
-        .map(|kept| kept.changes))
 }
 
 /// The other root is a fresh copy: nothing differs.

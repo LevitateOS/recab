@@ -328,7 +328,12 @@ fn sort(checked: &Checked) -> Sorted<'_> {
         .collect();
     for package in &theirs.packages {
         let in_both = ours.packages.iter().any(|own| own.name == package.name);
-        let given_up = in_the_way(checked, &booted, package);
+        // Without changes of the booted root there is nothing to combine, and
+        // the other root stays as it is.
+        let given_up = match ours.is_empty() {
+            true => Vec::new(),
+            false => in_the_way(checked, &booted, package),
+        };
         if !in_both && given_up.is_empty() {
             sorted.packages.push(package);
         } else {
@@ -1163,8 +1168,15 @@ fn replay(folder: &Path, events: bool) -> Result<()> {
         return Ok(());
     }
     crate::stop::check()?;
-    let from = said.len().saturating_sub(12);
-    let why = said[from..].join("\n");
+    // Recipe names each program it could not carry over; without such a line
+    // the last ones say why.
+    let named = |line: &&String| line.contains(" was not carried over: ");
+    let mut why: Vec<&str> = said.iter().filter(named).map(String::as_str).collect();
+    if why.is_empty() {
+        let from = said.len().saturating_sub(12);
+        why = said[from..].iter().map(String::as_str).collect();
+    }
+    let why = why.join("\n");
     Err(anyhow::anyhow!(
         "{} (recipe replay: {})",
         why.trim(),
