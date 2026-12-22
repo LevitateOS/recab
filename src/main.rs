@@ -401,6 +401,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
+            let err = recab::stop::or_stopped(err);
             event("failed", format!("{err:#}"), Some(stable_exit_code(&err)));
             if operation == "update" {
                 recab::Reporter { json }.failed(&err);
@@ -431,9 +432,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string(&answer)?);
             } else {
-                println!("{}", relation_text(answer.relation, answer.booted, answer.other));
-                print_changes(&answer.changes, answer.booted, answer.other);
-                if let Some(note) = &answer.note {
+                let found = &answer.found;
+                println!("{}", relation_text(found.relation, found.booted, found.other));
+                print_changes(&found.changes, found.booted, found.other);
+                if let Some(note) = &found.note {
                     println!("{note}");
                 }
             }
@@ -737,6 +739,8 @@ fn print_status(status: &Status) {
         changes,
         by_hand_checked,
         relation_note,
+        // Said in `relation_note`.
+        unfinished: _,
         copy_when,
         other_holds,
         other_serial,

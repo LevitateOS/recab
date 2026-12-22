@@ -67,7 +67,8 @@ pub use ab::{
     STATUS_SCHEMA_VERSION,
 };
 pub use changes::{
-    changes, Change, ChangeAction, ChangeKind, Changes, Relation, CHANGES_SCHEMA_VERSION,
+    changes, Change, ChangeAction, ChangeKind, Changes, ChangesAnswer, Relation, Unfinished,
+    CHANGES_SCHEMA_VERSION,
 };
 pub use combine::{
     combine, combine_plan, Clash, ClashSide, CombineItem, CombinePlan, Combined, Fate,

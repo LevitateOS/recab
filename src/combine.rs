@@ -8,7 +8,9 @@
 //!    `other.json` says `combining`: from there on the plan is what counts.
 //! 3. The booted root is copied over the other one, without a boot entry.
 //! 4. Files of no returning program are put back, `recipe replay` puts the
-//!    programs back, then the files changed by hand in those.
+//!    programs back, then the files changed by hand in those. Recipe refuses
+//!    to write over a file someone changed by hand; where the other root's
+//!    program was picked over such a file, it is cleared away before.
 //! 5. The boot entries are written, the root is recorded and the saved
 //!    folder is removed.
 //!
@@ -28,8 +30,8 @@ use std::process::{Command, Stdio};
 
 use crate::ab::{copy_locked, CopyRun, Running};
 use crate::changes::{
-    above, half_written, shown, Cause, Change, ChangeKind, Checked, FileChange, Half, Own,
-    PackageChange,
+    above, at_or_below, half_written, shown, Cause, Change, ChangeKind, Checked, FileChange, Half,
+    Own, PackageChange, Side,
 };
 use crate::error::{classified, error_class, refuse, ErrorClass};
 use crate::filesystem::Root;
@@ -37,7 +39,7 @@ use crate::guard::Guarded;
 use crate::inventory::Node;
 use crate::other::OTHER_MOUNT;
 use crate::other_record::Holds;
-use crate::receipt::RELEASE;
+use crate::receipt::{Receipt, Recorded, RECEIPT as SYSTEM_RECEIPT, RELEASE};
 use crate::target::{require_root, LOCK_FD_ENV};
 use crate::Slot;
 
@@ -140,6 +142,27 @@ struct SavedFile {
     content: Option<String>,
     /// It belongs to a program that is put back, so it comes after that.
     after_programs: bool,
+    /// It was picked with this program, and is given up with it.
+    program: Option<String>,
+}
+
+/// A file of the booted root that gives way to a program of the other one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GivenUp {
+    program: String,
+    path: String,
+    /// A folder that stays, as the program had it.
+    folder: Option<Node>,
+}
+
+impl GivenUp {
+    /// Whether what is at `path` goes with it.
+    fn covers(&self, path: &[u8]) -> bool {
+        match self.folder {
+            Some(_) => path == self.path.as_bytes(),
+            None => at_or_below(path, self.path.as_bytes()),
+        }
+    }
 }
 
 /// `plan.json`.
@@ -154,8 +177,10 @@ struct Saved {
     taken: BTreeMap<String, Slot>,
     programs: Programs,
     files: Vec<SavedFile>,
+    given_up: Vec<GivenUp>,
     /// Steps that are done.
     copied: bool,
+    cleared: bool,
     programs_done: bool,
 }
 
@@ -201,14 +226,81 @@ fn file_id(path: &[u8]) -> String {
     format!("file:{}", shown(path))
 }
 
+/// A program the other root changed, and the booted root too: the program,
+/// or files of it by hand.
+struct PackageClash<'a> {
+    theirs: &'a PackageChange,
+    /// Files of the booted root that the other root's change of the program
+    /// cannot keep.
+    given_up: Vec<GivenUp>,
+}
+
+/// The files of the booted root that Recipe would refuse to write over, or
+/// that would silently come back, when the other root's change of `package`
+/// is made again there. A file in `etc/` that was changed by hand is not
+/// one: Recipe keeps it, and puts the program's beside it.
+fn in_the_way<'a>(
+    checked: &'a Checked,
+    booted: &HashMap<&[u8], &Node>,
+    package: &'a PackageChange,
+) -> Vec<GivenUp> {
+    let name = package.name.as_str();
+    let files = |receipt: &'a Receipt| receipt.files(name).collect::<BTreeMap<_, _>>();
+    let held = files(&checked.booted.receipt);
+    let wanted = match package.to {
+        Some(_) => files(&checked.other.receipt),
+        None => BTreeMap::new(),
+    };
+    let paths: BTreeSet<&str> = held.keys().chain(wanted.keys()).copied().collect();
+    let mut found: Vec<GivenUp> = Vec::new();
+    for path in paths {
+        if found.iter().any(|file| file.covers(path.as_bytes())) {
+            continue;
+        }
+        let (held, wanted) = (held.get(path), wanted.get(path));
+        let now = booted.get(path.as_bytes()).copied();
+        let is_setting = path.starts_with("etc/")
+            && [held, wanted]
+                .into_iter()
+                .flatten()
+                .all(|file| !file.is_folder())
+            && now.is_none_or(|node| node.kind != "dir");
+        let keeps = match (held, now) {
+            (Some(held), Some(now)) => held.matches(now) || is_setting,
+            (Some(_), None) => is_setting && wanted.is_none(),
+            (None, Some(now)) => {
+                let fits = |wanted: &&Recorded| match wanted.is_folder() {
+                    true => now.kind == "dir",
+                    false => wanted.matches(now) || is_setting,
+                };
+                // Another program's file is not one changed by hand.
+                wanted.is_none_or(fits)
+                    || !checked.booted.receipt.owners(path.as_bytes()).is_empty()
+            }
+            (None, None) => true,
+        };
+        if !keeps {
+            found.push(GivenUp {
+                program: name.to_string(),
+                path: path.to_string(),
+                folder: held
+                    .zip(now)
+                    .filter(|(held, now)| held.is_folder() && now.kind == "dir")
+                    .map(|(held, now)| held.restored(now)),
+            });
+        }
+    }
+    found
+}
+
 /// Both roots' changes sorted: what is copied, put back or clashes.
 struct Sorted<'a> {
     checked: &'a Checked,
     /// Changes only the other root has.
     packages: Vec<&'a PackageChange>,
     files: Vec<&'a FileChange>,
-    /// Changed in both: the booted root's change, the other's.
-    package_clashes: Vec<(&'a PackageChange, &'a PackageChange)>,
+    /// Changed in both.
+    package_clashes: Vec<PackageClash<'a>>,
     file_clashes: Vec<&'a FileChange>,
 }
 
@@ -221,12 +313,6 @@ fn sort(checked: &Checked) -> Sorted<'_> {
         package_clashes: Vec::new(),
         file_clashes: Vec::new(),
     };
-    for package in &theirs.packages {
-        match ours.packages.iter().find(|own| own.name == package.name) {
-            Some(own) => sorted.package_clashes.push((own, package)),
-            None => sorted.packages.push(package),
-        }
-    }
     let changed: BTreeSet<&[u8]> = ours
         .files
         .iter()
@@ -240,7 +326,23 @@ fn sort(checked: &Checked) -> Sorted<'_> {
         .iter()
         .map(|node| (node.path.as_slice(), node))
         .collect();
+    for package in &theirs.packages {
+        let in_both = ours.packages.iter().any(|own| own.name == package.name);
+        let given_up = in_the_way(checked, &booted, package);
+        if !in_both && given_up.is_empty() {
+            sorted.packages.push(package);
+        } else {
+            sorted.package_clashes.push(PackageClash {
+                theirs: package,
+                given_up,
+            });
+        }
+    }
     for file in theirs.by_hand() {
+        // Its program's clash decides it.
+        if sorted.given_up_with(&file.path).is_some() {
+            continue;
+        }
         // A folder of this path is something else in the booted root, or
         // this file takes the place of a folder the booted root changed.
         let in_the_way = file.now.is_some()
@@ -278,7 +380,62 @@ fn part<'a>(
     }
 }
 
-impl Sorted<'_> {
+impl<'a> Sorted<'a> {
+    /// The clash about a program whose answer decides what is at `path`.
+    fn given_up_with(&self, path: &[u8]) -> Option<&PackageClash<'a>> {
+        self.package_clashes
+            .iter()
+            .find(|clash| clash.given_up.iter().any(|file| file.covers(path)))
+    }
+
+    /// The program of `clash` as the root that changed the files `by_hand`
+    /// has it.
+    fn package_side(&self, clash: &PackageClash, side: &Side, own: &Own) -> ClashSide {
+        let version = side.receipt.versions.get(&clash.theirs.name);
+        let version = version.map(|version| version.version.clone());
+        // Gone in both: here only by hand when the program should have it.
+        let alike = self.checked.alike.by_hand().filter(|file| {
+            let owners = side.receipt.owners(&file.path);
+            file.now.is_some() || owners.iter().any(|(name, _)| *name == clash.theirs.name)
+        });
+        let mut files: Vec<String> = own
+            .by_hand()
+            .chain(alike)
+            .filter(|file| clash.given_up.iter().any(|given| given.covers(&file.path)))
+            .map(|file| crate::changes::file_change(side.slot, file).line())
+            .collect();
+        if files.is_empty() && side.slot == self.checked.booted.slot {
+            // Changed before the last copy.
+            files = clash
+                .given_up
+                .iter()
+                .map(|file| format!("/{}: changed by hand", file.path))
+                .collect();
+        }
+        if files.is_empty() {
+            return ClashSide {
+                description: version.is_none().then(|| "removed".to_string()),
+                version,
+                lines: Vec::new(),
+            };
+        }
+        let what = version.unwrap_or_else(|| "not installed".to_string());
+        let hand = match files.as_slice() {
+            [file] => file.replacen(": ", " ", 1),
+            files => format!("{} files changed by hand", files.len()),
+        };
+        if files.len() > TEXT_LINES {
+            let more = files.len() - TEXT_LINES;
+            files.truncate(TEXT_LINES);
+            files.push(format!("(and {more} more files)"));
+        }
+        ClashSide {
+            version: None,
+            description: Some(format!("{what}, with {hand}")),
+            lines: files,
+        }
+    }
+
     /// Refuse what cannot be combined.
     fn require_possible(&self) -> Result<()> {
         let (booted, other) = (self.checked.booted.slot, self.checked.other.slot);
@@ -309,7 +466,7 @@ impl Sorted<'_> {
         let clashing: BTreeSet<&str> = self
             .package_clashes
             .iter()
-            .map(|(own, _)| own.name.as_str())
+            .map(|clash| clash.theirs.name.as_str())
             .collect();
         let clashing_files: BTreeSet<&[u8]> = self
             .file_clashes
@@ -323,9 +480,10 @@ impl Sorted<'_> {
             .filter(|package| !clashing.contains(package.name.as_str()))
             .cloned()
             .collect();
-        let files = ours
-            .by_hand()
-            .filter(|file| !clashing_files.contains(file.path.as_slice()));
+        let files = ours.by_hand().filter(|file| {
+            !clashing_files.contains(file.path.as_slice())
+                && self.given_up_with(&file.path).is_none()
+        });
         for change in part(ours, packages, files).changes(from) {
             add(Fate::Copied, change);
         }
@@ -352,12 +510,13 @@ impl Sorted<'_> {
             let picked = taken.get(&id).copied();
             clashes.push(Clash { id, a, b, picked });
         };
-        for (own, theirs) in &self.package_clashes {
-            add(Fate::Clash, theirs.change(into, 1));
+        let (booted, other) = (&self.checked.booted, &self.checked.other);
+        for package in &self.package_clashes {
+            add(Fate::Clash, package.theirs.change(into, 1));
             clash(
-                package_id(&own.name),
-                package_side(own),
-                package_side(theirs),
+                package_id(&package.theirs.name),
+                self.package_side(package, booted, ours),
+                self.package_side(package, other, &self.checked.other_own),
             );
         }
         for file in &self.file_clashes {
@@ -404,19 +563,19 @@ impl Sorted<'_> {
     }
 
     /// The plan to save, once `taken` answers every clash.
-    fn decide(&self, taken: &BTreeMap<String, Slot>) -> (Programs, Vec<SavedFile>) {
+    fn decide(&self, taken: &BTreeMap<String, Slot>) -> (Programs, Vec<SavedFile>, Vec<GivenUp>) {
         let into = self.checked.other.slot;
         let mut programs = Programs {
             schema_version: 1,
             ..Programs::default()
         };
         let theirs = |id: &str| taken.get(id) == Some(&into);
-        let clashing = self.package_clashes.iter().map(|(_, theirs)| *theirs);
+        let clashing = self.package_clashes.iter().map(|clash| clash.theirs);
         for package in self.packages.iter().copied().chain(clashing) {
             let clash = self
                 .package_clashes
                 .iter()
-                .any(|(own, _)| own.name == package.name);
+                .any(|clash| clash.theirs.name == package.name);
             let list = if clash && !theirs(&package_id(&package.name)) {
                 &mut programs.drop
             } else if package.to.is_some() {
@@ -426,6 +585,8 @@ impl Sorted<'_> {
             };
             list.push(package.name.clone());
         }
+        let other_by_hand = self.checked.other_own.by_hand();
+        let other_by_hand = other_by_hand.chain(self.checked.alike.by_hand());
         let picked: Vec<&FileChange> = self
             .files
             .iter()
@@ -436,6 +597,16 @@ impl Sorted<'_> {
                     .copied()
                     .filter(|file| theirs(&file_id(&file.path))),
             )
+            .chain(other_by_hand.filter(|file| {
+                self.given_up_with(&file.path)
+                    .is_some_and(|clash| theirs(&package_id(&clash.theirs.name)))
+            }))
+            .collect();
+        let given_up = self
+            .package_clashes
+            .iter()
+            .filter(|clash| theirs(&package_id(&clash.theirs.name)))
+            .flat_map(|clash| clash.given_up.iter().cloned())
             .collect();
         // The new folders the files are in come with them.
         let needed: BTreeSet<&[u8]> = picked
@@ -470,6 +641,9 @@ impl Sorted<'_> {
                     .owners(&file.path)
                     .iter()
                     .any(|(name, _)| programs.put_back.contains(name)),
+                program: self
+                    .given_up_with(&file.path)
+                    .map(|clash| clash.theirs.name.clone()),
             })
             .collect();
         files.sort_by(|a, b| a.node.path.cmp(&b.node.path));
@@ -478,15 +652,7 @@ impl Sorted<'_> {
                 file.content = Some(at.to_string());
             }
         }
-        (programs, files)
-    }
-}
-
-fn package_side(package: &PackageChange) -> ClashSide {
-    ClashSide {
-        version: package.to.as_ref().map(|to| to.version.clone()),
-        description: package.to.is_none().then(|| "removed".to_string()),
-        lines: Vec::new(),
+        (programs, files, given_up)
     }
 }
 
@@ -698,7 +864,7 @@ fn begin(running: &Running, taken: &BTreeMap<String, Slot>, events: bool) -> Res
         return Ok(None);
     }
     require_answers(&sorted.plan(taken), taken)?;
-    let (programs, files) = sorted.decide(taken);
+    let (programs, files, given_up) = sorted.decide(taken);
     if !programs.is_empty() {
         crate::update::resolve("recipe", "recab combine")?;
     }
@@ -714,7 +880,9 @@ fn begin(running: &Running, taken: &BTreeMap<String, Slot>, events: bool) -> Res
         taken: taken.clone(),
         programs,
         files,
+        given_up,
         copied: false,
+        cleared: false,
         programs_done: false,
     };
     if let Err(err) = save(&dir(running), &checked.other.root, &saved) {
@@ -840,6 +1008,16 @@ fn resume(running: &Running, taken: &BTreeMap<String, Slot>) -> Result<Saved> {
             )));
         }
         programs.drop.push(name.to_string());
+        saved
+            .files
+            .retain(|file| file.program.as_deref() != Some(name));
+        let given_up = saved.given_up.len();
+        saved.given_up.retain(|file| file.program != name);
+        if saved.cleared && saved.given_up.len() != given_up {
+            // The booted root's files are wanted after all: copy again.
+            saved.copied = false;
+            saved.cleared = false;
+        }
         saved.taken.insert(id.clone(), *slot);
     }
     let bytes = serde_json::to_vec_pretty(&saved.programs)?;
@@ -883,6 +1061,12 @@ fn finish(
     let mut lock = Some(lock);
     if !saved.programs_done {
         step(events, "files", "running");
+        // Once only: Recipe may have written the program's own since.
+        if !saved.cleared {
+            clear(point, &saved.given_up)?;
+            saved.cleared = true;
+            store(&folder, &saved)?;
+        }
         place(&folder, point, &saved.files, false)?;
         step(events, "files", "done");
         step(events, "programs", "running");
@@ -986,6 +1170,47 @@ fn replay(folder: &Path, events: bool) -> Result<()> {
         why.trim(),
         target_root::status_text(status)
     ))
+}
+
+/// Clear away what is given up for the other root's programs in the root at
+/// `point`, a copy of the booted one: the files go, and so does the note that
+/// the program there owns them. Recipe then finds nothing changed. A file
+/// that another program there owns too stays, for Recipe to decide. Can be
+/// done again, until Recipe has written.
+fn clear(point: &Path, given_up: &[GivenUp]) -> Result<()> {
+    if given_up.is_empty() {
+        return Ok(());
+    }
+    let root = Root::open(point)?;
+    let text = crate::receipt::text(point)?.unwrap_or_default();
+    let receipt = Receipt::read(Some(&text))?;
+    let mut disowned: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for file in given_up {
+        let path = Path::new(&file.path);
+        if let Some(folder) = &file.folder {
+            let mut report = crate::sync::SyncReport::default();
+            crate::sync::metadata(folder, &root.entry(path, false)?, &mut report)?;
+            continue;
+        }
+        let shared = receipt
+            .owners(file.path.as_bytes())
+            .iter()
+            .any(|(name, _)| *name != file.program);
+        if !shared && root.file_type(path)?.is_some() {
+            root.entry(path, false)?
+                .remove()
+                .with_context(|| format!("removing '/{}'", file.path))?;
+        }
+        disowned
+            .entry(&file.program)
+            .or_default()
+            .insert(&file.path);
+    }
+    let text = crate::receipt::without(&text, &disowned)?;
+    let path = point.join(SYSTEM_RECEIPT);
+    target_root::write_durable(&path, text.as_bytes(), Some(0o644))
+        .with_context(|| format!("writing '{}'", path.display()))?;
+    crate::filesystem::flush(&root)
 }
 
 /// Put the saved files into the root at `point`: removals first, deepest

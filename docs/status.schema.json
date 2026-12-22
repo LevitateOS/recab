@@ -277,6 +277,26 @@
       ],
       "type": "string"
     },
+    "Unfinished": {
+      "description": "What did not finish in the other root, so it is not whole.",
+      "oneOf": [
+        {
+          "const": "copy",
+          "description": "A copy or an update.",
+          "type": "string"
+        },
+        {
+          "const": "combine",
+          "description": "`recab combine`; the next one finishes it.",
+          "type": "string"
+        },
+        {
+          "const": "recipe",
+          "description": "A system change by Recipe.",
+          "type": "string"
+        }
+      ]
+    },
     "Writing": {
       "description": "A Recipe write into the other root that began and was not recorded as\nfinished (`other.json` `writing`).",
       "properties": {
@@ -507,6 +527,17 @@
     "startup": {
       "description": "This boot's startup verdict, from `/run/recab/started.json`:\n`starting`, `default`, `made_default`, `held_back`, `restarting`,\n`inconclusive`, or `unknown` when `recab started` left none.",
       "type": "string"
+    },
+    "unfinished": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Unfinished"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What did not finish in the other root; `relation_note` says how to go\non. Status takes no lock, so it may also still be running."
     }
   },
   "required": [

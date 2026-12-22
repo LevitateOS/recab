@@ -16,7 +16,7 @@ use crate::init_system::{Health, Startup};
 use crate::installation::Installation;
 use crate::inventory::Inventory;
 use crate::other::OTHER_MOUNT;
-use crate::changes::{Change, Relation};
+use crate::changes::{Change, Relation, Unfinished};
 use crate::copy_when::CopyWhen;
 use crate::guard::Guarded;
 use crate::other_record::{Holds, Overwrite, Writing};
@@ -134,6 +134,9 @@ pub struct Status {
     /// Why the relation cannot be told or the other root is not whole, with
     /// the way forward.
     pub relation_note: Option<String>,
+    /// What did not finish in the other root; `relation_note` says how to go
+    /// on. Status takes no lock, so it may also still be running.
+    pub unfinished: Option<Unfinished>,
     /// When the other root is made a copy again without being asked.
     pub copy_when: CopyWhen,
     /// What the other root holds, as recorded.
@@ -172,13 +175,16 @@ pub struct Status {
 }
 
 pub fn status() -> Result<Status> {
-    let running = Running::read()?;
+    status_of(&Running::read()?)
+}
+
+pub(crate) fn status_of(running: &Running) -> Result<Status> {
     let settings = crate::settings::state(&running.target)?;
-    let record = crate::other_record::read(&running)?;
-    let state = crate::proven::started_state(&running);
-    let health = crate::proven::cached_health(&running);
-    let quick = crate::changes::quick(&running, record.as_ref())?;
-    let copy_when = crate::copy_when::when(&running, record.as_ref(), quick.relation)?;
+    let record = crate::other_record::read(running)?;
+    let state = crate::proven::started_state(running);
+    let health = crate::proven::cached_health(running);
+    let quick = crate::changes::quick(running, record.as_ref())?;
+    let copy_when = crate::copy_when::when(running, record.as_ref(), quick.relation)?;
     let boot_default = running.esp.default_slot()?;
     let encryption = match crate::other::device(running.record.uuid(running.booted))
         .ok()
@@ -208,6 +214,7 @@ pub fn status() -> Result<Status> {
         changes: quick.changes,
         by_hand_checked: quick.by_hand_checked,
         relation_note: quick.note,
+        unfinished: quick.unfinished,
         copy_when,
         other_holds: record.as_ref().and_then(|r| r.holds),
         other_serial: record.as_ref().and_then(|r| r.serial),

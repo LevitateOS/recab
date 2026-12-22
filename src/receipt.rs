@@ -1,11 +1,12 @@
 //! What recab reads of Recipe's receipt (`usr/lib/recipe/system.json`), the
 //! list of the packages a root holds with every file they own. Recipe owns the
-//! format (its `src/system.rs`); recab only reads it.
+//! format (its `src/system.rs`). recab only reads it, but for [`without`], which
+//! `combine` uses on the copy it is making.
 
 use anyhow::{Context, Result};
 use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::error::refuse;
@@ -103,6 +104,33 @@ struct Extra {
 }
 
 impl Recorded {
+    pub fn is_folder(&self) -> bool {
+        self.kind == 'd'
+    }
+
+    /// The folder `node` with the mode, owner and attributes Recipe gave it.
+    pub fn restored(&self, node: &Node) -> Node {
+        let mut node = node.clone();
+        node.mode = self.mode & 0o7777;
+        if self.extra.user.is_none() {
+            node.uid = self.extra.uid;
+        }
+        if self.extra.group.is_none() {
+            node.gid = self.extra.gid;
+        }
+        node.xattrs.retain(|(name, _)| name == SELINUX);
+        for (name, value) in &self.extra.xattrs {
+            if name.as_bytes() != SELINUX {
+                let value = (0..value.len() / 2)
+                    .filter_map(|at| u8::from_str_radix(value.get(2 * at..2 * at + 2)?, 16).ok())
+                    .collect();
+                node.xattrs.push((name.as_bytes().to_vec(), value));
+            }
+        }
+        node.xattrs.sort();
+        node
+    }
+
     /// Whether `node` is what Recipe wrote. An owner Recipe recorded by name
     /// is not compared: the name's number belongs to the root.
     pub fn matches(&self, node: &Node) -> bool {
@@ -233,6 +261,46 @@ fn parse<F: for<'de> Deserialize<'de>>(text: &str) -> Result<Raw<F>> {
     Ok(raw)
 }
 
+/// The receipt `text` without the files `drop` names, by package: those
+/// packages no longer say they own them.
+pub(crate) fn without(text: &str, drop: &BTreeMap<&str, BTreeSet<&str>>) -> Result<String> {
+    let unusable = || format!("/{RECEIPT} is not a receipt recab can read");
+    parse::<IgnoredAny>(text)?;
+    let mut receipt: serde_json::Value = serde_json::from_str(text).with_context(unusable)?;
+    for (name, paths) in drop {
+        let files = receipt["packages"]
+            .get_mut(name)
+            .and_then(|package| package["files"].as_array_mut());
+        let Some(rows) = files else {
+            continue;
+        };
+        // Each path is told by what it shares with the one before it, so the
+        // one after a dropped path is told anew.
+        let (mut before, mut kept) = (String::new(), String::new());
+        let mut left = Vec::with_capacity(rows.len());
+        for mut row in std::mem::take(rows) {
+            let shared = row[0].as_u64().with_context(unusable)? as usize;
+            let rest = row[1].as_str().with_context(unusable)?;
+            let path = format!("{}{rest}", before.get(..shared).with_context(unusable)?);
+            if !paths.contains(path.as_str()) {
+                let shared: usize = path
+                    .chars()
+                    .zip(kept.chars())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(a, _)| a.len_utf8())
+                    .sum();
+                row[0] = shared.into();
+                row[1] = path[shared..].into();
+                left.push(row);
+                kept.clone_from(&path);
+            }
+            before = path;
+        }
+        *rows = left;
+    }
+    Ok(serde_json::to_string(&receipt)?)
+}
+
 /// The packages of the receipt `text`, without their files: quick.
 pub(crate) fn versions(text: Option<&str>) -> Result<Versions> {
     let Some(text) = text else {
@@ -294,6 +362,16 @@ impl Receipt {
             .ok()
             .and_then(|path| self.owners.get(path))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// The files package `name` owns.
+    pub fn files<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a str, &'a Recorded)> {
+        self.owners.iter().flat_map(move |(path, owners)| {
+            owners
+                .iter()
+                .filter(move |(owner, _)| owner == name)
+                .map(move |(_, file)| (path.as_str(), file))
+        })
     }
 
     /// Only the packages `keep` names.

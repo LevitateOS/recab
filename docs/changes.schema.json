@@ -98,6 +98,67 @@
         }
       ]
     },
+    "CopyMode": {
+      "oneOf": [
+        {
+          "const": "before-change",
+          "description": "Right before the next change of a program goes into the other root.",
+          "type": "string"
+        },
+        {
+          "const": "days",
+          "description": "`days` days after the other root fell behind.",
+          "type": "string"
+        }
+      ]
+    },
+    "CopyWhen": {
+      "description": "`recab copy-when --json`, and `copy_when` in `recab status`.",
+      "properties": {
+        "days": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "due": {
+          "description": "When the next copy is due (RFC 3339): with `days`, while the other\nroot is behind.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/CopyMode"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "type": "object"
+    },
+    "Holds": {
+      "description": "What the other root holds.",
+      "oneOf": [
+        {
+          "const": "copy",
+          "description": "A copy of the booted root (`recab copy`).",
+          "type": "string"
+        },
+        {
+          "const": "update",
+          "description": "A release (`recab update`; `serial` names it).",
+          "type": "string"
+        },
+        {
+          "const": "previous",
+          "description": "The system that ran before the booted root became the default.",
+          "type": "string"
+        }
+      ]
+    },
     "Relation": {
       "description": "Which root has changes the other lacks.",
       "oneOf": [
@@ -128,6 +189,86 @@
         }
       ]
     },
+    "SavePoint": {
+      "description": "A copy of the upper `recab settings save` saved (`saved-<UTC time>`).",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "saved_at": {
+          "description": "When it was saved (RFC 3339, UTC), from its name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "saved_at"
+      ],
+      "type": "object"
+    },
+    "Saved": {
+      "description": "A copy of the upper `recab update` saved (`before-<serial>`).",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "serial": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "serial",
+        "path"
+      ],
+      "type": "object"
+    },
+    "SetAside": {
+      "description": "What the last boot set aside (`recab status`): the newest folder in\n`set-aside/`.",
+      "properties": {
+        "boot_id": {
+          "description": "The boot that set these paths aside.",
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "fstab": {
+          "description": "The set-aside fstab, when the boot set one aside.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paths": {
+          "description": "The paths moved, relative to /etc, in the order they were moved\n(`upper` for a whole upper moved away by a restore).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "this_boot": {
+          "description": "That boot is the running one.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "boot_id",
+        "this_boot",
+        "folder",
+        "paths"
+      ],
+      "type": "object"
+    },
     "Slot": {
       "description": "Root identifier (A/B). Its one spelling (`A`, `B`) is used by the CLI\nand the JSON.",
       "enum": [
@@ -135,13 +276,301 @@
         "B"
       ],
       "type": "string"
+    },
+    "Status": {
+      "description": "`recab status --json`.",
+      "properties": {
+        "boot_default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The root the boot loader starts by default: the one that last\nfinished starting. `None` when the default names neither root."
+        },
+        "booted": {
+          "$ref": "#/$defs/Slot",
+          "description": "The booted root: locked (read-only)."
+        },
+        "booted_is_default": {
+          "description": "The booted root is the boot default. While it is not and the other\nroot can be started, nothing writes the other root ('recab keep').",
+          "type": "boolean"
+        },
+        "by_hand_checked": {
+          "description": "Both roots were read since the last write recab knows of, so\n`changes` names every change made by hand.",
+          "type": "boolean"
+        },
+        "changes": {
+          "description": "The changes each root has of its own: programs and releases, and what\nthe last `recab changes` of this boot found changed by hand.",
+          "items": {
+            "$ref": "#/$defs/Change"
+          },
+          "type": "array"
+        },
+        "copy_when": {
+          "$ref": "#/$defs/CopyWhen",
+          "description": "When the other root is made a copy again without being asked."
+        },
+        "encryption": {
+          "description": "Disk encryption: `luks2` when the booted root is a LUKS container,\nelse `none`.",
+          "type": "string"
+        },
+        "new_failures": {
+          "description": "What failed at this start that did not fail at the last good start\nof the default root (a held-back start names them here).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "next_boot_once": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The root picked for the next boot only, if any."
+        },
+        "other": {
+          "$ref": "#/$defs/Slot",
+          "description": "The other root: unlocked (read-write); changes go there."
+        },
+        "other_bootable": {
+          "description": "The other root has a boot entry whose files are on the ESP, so it\ncan be started. `false` after a copy that did not finish.",
+          "type": "boolean"
+        },
+        "other_changed": {
+          "description": "The record says the other root was changed by hand. Status does not\nread the other root.",
+          "type": "boolean"
+        },
+        "other_healthy": {
+          "description": "The other root's checks of this boot: `None` when none ran this boot\nor a write into it began since. Status never runs them itself.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "other_holds": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Holds"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the other root holds, as recorded."
+        },
+        "other_mount": {
+          "description": "Where the other root is mounted; `None` when it is not mounted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "other_notes": {
+          "description": "Facts about the other root that do not stop it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "other_problems": {
+          "description": "Why the other root should not be started, with the way forward.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "other_recorded": {
+          "description": "When recab or Recipe last recorded the other root.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "other_serial": {
+          "description": "The release the other root holds, when it holds an update.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "other_writing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Writing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A Recipe write into the other root that began and was not recorded\nas finished: still running, or interrupted (status takes no lock, so\nit cannot tell which; a writer under the lock can)."
+        },
+        "relation": {
+          "$ref": "#/$defs/Relation",
+          "description": "Which root has changes the other lacks, since the last copy."
+        },
+        "relation_note": {
+          "description": "Why the relation cannot be told or the other root is not whole, with\nthe way forward.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "settings": {
+          "description": "This boot's settings in /etc: `shared`, `temporary` or `locked`;\n`None` when the boot did not say (an older initramfs).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settings_reason": {
+          "description": "Why the settings are locked, or a note on a temporary boot.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settings_requests": {
+          "description": "What the next boot does with the stored settings.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "settings_save_points": {
+          "description": "The save points of `recab settings save`, newest first.",
+          "items": {
+            "$ref": "#/$defs/SavePoint"
+          },
+          "type": "array"
+        },
+        "settings_saved": {
+          "description": "The settings `recab update` saved, newest first.",
+          "items": {
+            "$ref": "#/$defs/Saved"
+          },
+          "type": "array"
+        },
+        "settings_set_aside": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SetAside"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the last boot that set something aside moved out of the stored\nsettings."
+        },
+        "startup": {
+          "description": "This boot's startup verdict, from `/run/recab/started.json`:\n`starting`, `default`, `made_default`, `held_back`, `restarting`,\n`inconclusive`, or `unknown` when `recab started` left none.",
+          "type": "string"
+        },
+        "unfinished": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Unfinished"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What did not finish in the other root; `relation_note` says how to go\non. Status takes no lock, so it may also still be running."
+        }
+      },
+      "required": [
+        "schema_version",
+        "booted",
+        "other",
+        "other_bootable",
+        "settings_saved",
+        "settings_save_points",
+        "settings_requests",
+        "relation",
+        "changes",
+        "by_hand_checked",
+        "copy_when",
+        "other_changed",
+        "booted_is_default",
+        "startup",
+        "new_failures",
+        "other_problems",
+        "other_notes",
+        "encryption"
+      ],
+      "type": "object"
+    },
+    "Unfinished": {
+      "description": "What did not finish in the other root, so it is not whole.",
+      "oneOf": [
+        {
+          "const": "copy",
+          "description": "A copy or an update.",
+          "type": "string"
+        },
+        {
+          "const": "combine",
+          "description": "`recab combine`; the next one finishes it.",
+          "type": "string"
+        },
+        {
+          "const": "recipe",
+          "description": "A system change by Recipe.",
+          "type": "string"
+        }
+      ]
+    },
+    "Writing": {
+      "description": "A Recipe write into the other root that began and was not recorded as\nfinished (`other.json` `writing`).",
+      "properties": {
+        "by": {
+          "description": "The command that writes (`--by`, else the writer's command line).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pid": {
+          "description": "The writing Recipe's process id.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "since": {
+          "description": "When `recab other-check` recorded the write's start (RFC 3339, UTC).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pid",
+        "since"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "`recab changes --json`.",
+  "description": "`recab changes --json`: one call says all a front end shows.",
   "properties": {
     "booted": {
       "$ref": "#/$defs/Slot"
+    },
+    "by_hand_checked": {
+      "description": "`false`: the roots could not be compared (`note` says why), and\n`changes` holds what is known without that.",
+      "type": "boolean"
     },
     "changes": {
       "items": {
@@ -166,6 +595,20 @@
       "format": "uint32",
       "minimum": 0,
       "type": "integer"
+    },
+    "status": {
+      "$ref": "#/$defs/Status",
+      "description": "What `recab status --json` prints, taken after the check."
+    },
+    "unfinished": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Unfinished"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -173,8 +616,10 @@
     "booted",
     "other",
     "relation",
-    "changes"
+    "changes",
+    "by_hand_checked",
+    "status"
   ],
-  "title": "Changes",
+  "title": "ChangesAnswer",
   "type": "object"
 }

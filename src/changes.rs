@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::ab::Running;
+use crate::ab::{Running, Status};
 use crate::base::{Accounts, Base, Manifest, ACCOUNT_FILES};
 use crate::inventory::{Inventory, Node};
 use crate::other::{Mounted, OTHER_MOUNT};
@@ -150,7 +150,34 @@ impl Change {
     }
 }
 
-/// `recab changes --json`.
+/// What did not finish in the other root, so it is not whole.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unfinished {
+    /// A copy or an update.
+    Copy,
+    /// `recab combine`; the next one finishes it.
+    Combine,
+    /// A system change by Recipe.
+    Recipe,
+}
+
+/// `recab changes --json`: one call says all a front end shows.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangesAnswer {
+    #[serde(flatten)]
+    pub found: Changes,
+    /// `false`: the roots could not be compared (`note` says why), and
+    /// `changes` holds what is known without that.
+    pub by_hand_checked: bool,
+    pub unfinished: Option<Unfinished>,
+    /// What `recab status --json` prints, taken after the check.
+    pub status: Status,
+}
+
+/// The changes of both roots, as a check found them.
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Changes {
@@ -379,7 +406,7 @@ fn kept_by_tools(path: &str, node: &Node) -> bool {
             && node.link.as_deref() == Some(crate::runtime::NM_RESOLV.as_bytes()))
 }
 
-fn at_or_below(path: &[u8], folder: &[u8]) -> bool {
+pub(crate) fn at_or_below(path: &[u8], folder: &[u8]) -> bool {
     path.strip_prefix(folder)
         .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
 }
@@ -499,12 +526,18 @@ fn explained(was: &Was, now: &Side, path: &str, node: Option<&Node>) -> bool {
             changed(name) && (HIDDEN.contains(&name.as_str()) || file.matches(node))
         }),
         None => {
-            owners.is_empty()
-                && was
-                    .receipt
-                    .owners(path.as_bytes())
+            let owned = |receipt: &Receipt, path: &[u8], files_only: bool| {
+                receipt
+                    .owners(path)
                     .iter()
-                    .any(|(name, _)| changed(name))
+                    .any(|(name, file)| changed(name) && !(files_only && file.is_folder()))
+            };
+            // Or it was in a folder that stood where a package has a file.
+            owners.is_empty()
+                && (owned(was.receipt, path.as_bytes(), false)
+                    || above(path.as_bytes()).any(|folder| {
+                        owned(was.receipt, folder, true) || owned(&now.receipt, folder, true)
+                    }))
         }
     }
 }
@@ -797,17 +830,28 @@ fn step(events: bool, id: &str, status: &str) {
 /// `events`: tell the three steps of `recab changes`. The result is kept for
 /// `status`.
 pub(crate) fn check(running: &Running, events: bool) -> Result<Checked> {
+    check_at(running, other_root(running)?, events)
+}
+
+/// Where the other root can be read: where it is mounted, else mounted
+/// read-only for this run.
+fn other_root(running: &Running) -> Result<(PathBuf, Option<Mounted>)> {
+    if let Some(point) = running.other_mount()? {
+        return Ok((point, None));
+    }
+    let device = crate::other::device(running.record.uuid(running.other()))?;
+    let device = crate::luks::open_other(&device, &format!("root {}", running.other()))?;
+    let point = Path::new(OTHER_MOUNT).with_file_name("changes");
+    let mounted = Mounted::new(&device, &point, "ro,noload,nosuid,nodev,noexec")?;
+    Ok((point, Some(mounted)))
+}
+
+fn check_at(
+    running: &Running,
+    (point, mounted): (PathBuf, Option<Mounted>),
+    events: bool,
+) -> Result<Checked> {
     let source = running.bare_root()?;
-    let (point, mounted) = match running.other_mount()? {
-        Some(point) => (point, None),
-        None => {
-            let device = crate::other::device(running.record.uuid(running.other()))?;
-            let device = crate::luks::open_other(&device, &format!("root {}", running.other()))?;
-            let point = Path::new(OTHER_MOUNT).with_file_name("changes");
-            let mounted = Mounted::new(&device, &point, "ro,noload,nosuid,nodev,noexec")?;
-            (point, Some(mounted))
-        }
-    };
     let boundaries = crate::booted::boundaries(Some(&point))?;
     let state_dir = &running.target.state_dir;
     let base = crate::base::read(state_dir)?;
@@ -834,7 +878,9 @@ pub(crate) fn check(running: &Running, events: bool) -> Result<Checked> {
 }
 
 /// `recab changes`: what each root has of its own, hand changes included.
-pub fn changes(events: bool) -> Result<Changes> {
+/// A root that is not whole, or that cannot be mounted, is not compared: the
+/// answer then says so and holds what is known.
+pub fn changes(events: bool) -> Result<ChangesAnswer> {
     require_root("changes")?;
     let running = Running::read()?;
     let _lock = running.target.lock()?;
@@ -846,24 +892,46 @@ pub fn changes(events: bool) -> Result<Changes> {
         ]);
     }
     let record = crate::other_record::read(&running)?;
-    let answer = match half_written(record.as_ref()) {
-        Some(_) => {
-            let quick = quick(&running, record.as_ref())?;
-            Changes {
-                schema_version: CHANGES_SCHEMA_VERSION,
-                booted: running.booted,
-                other: running.other(),
-                relation: quick.relation,
-                changes: quick.changes,
-                note: quick.note,
+    let mut no_mount = None;
+    let found = if half_written(record.as_ref()).is_some() {
+        None
+    } else {
+        match other_root(&running) {
+            Ok(root) => Some(check_at(&running, root, events)?.answer()),
+            Err(err) => {
+                crate::stop::check()?;
+                no_mount = Some(format!(
+                    "Root {other} could not be mounted, so what it holds is not known ({err:#}). If nothing in it matters, 'recab copy --discard-changes' overwrites it.",
+                    other = running.other()
+                ));
+                None
             }
         }
-        None => check(&running, events)?.answer(),
     };
+    let mut status = crate::ab::status_of(&running)?;
+    if no_mount.is_some() {
+        status.relation = Relation::Unknown;
+        status.relation_note = no_mount;
+        status.by_hand_checked = false;
+    }
+    let by_hand_checked = found.is_some();
+    let found = found.unwrap_or_else(|| Changes {
+        schema_version: CHANGES_SCHEMA_VERSION,
+        booted: status.booted,
+        other: status.other,
+        relation: status.relation,
+        changes: status.changes.clone(),
+        note: status.relation_note.clone(),
+    });
     if events {
         crate::stop::done();
     }
-    Ok(answer)
+    Ok(ChangesAnswer {
+        found,
+        by_hand_checked,
+        unfinished: status.unfinished,
+        status,
+    })
 }
 
 /// Why the other root is not whole.
@@ -877,6 +945,14 @@ pub(crate) enum Half {
 }
 
 impl Half {
+    fn unfinished(&self) -> Unfinished {
+        match self {
+            Half::Copy => Unfinished::Copy,
+            Half::Combine => Unfinished::Combine,
+            Half::Recipe(_) => Unfinished::Recipe,
+        }
+    }
+
     /// What happened and how to go on.
     pub fn text(&self, other: Slot) -> String {
         match self {
@@ -914,6 +990,7 @@ pub(crate) struct Quick {
     /// The hand changes are of a full check nothing was written since.
     pub by_hand_checked: bool,
     pub note: Option<String>,
+    pub unfinished: Option<Unfinished>,
 }
 
 /// The two receipts against the base, and the hand changes the last full
@@ -927,6 +1004,22 @@ pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick>
         .and_then(|point| versions(&point))
         .filter(|_| !matches!(half, Some(Half::Copy)));
     let kept = kept(running, base.as_ref());
+    let by_hand_checked = kept
+        .as_ref()
+        .is_some_and(|kept| kept.record == record_digest(running));
+    // Not mounted now: a check that still holds knows it.
+    if let Some(Kept { changes, .. }) = kept
+        .as_ref()
+        .filter(|_| by_hand_checked && half.is_none() && other.is_none())
+    {
+        return Ok(Quick {
+            relation: changes.relation,
+            changes: changes.changes.clone(),
+            by_hand_checked,
+            note: changes.note.clone(),
+            unfinished: None,
+        });
+    }
     let of = |slot: Slot, own: Option<&Versions>, beside: Option<&Versions>| -> Vec<Change> {
         let Some(own) = own else {
             return Vec::new();
@@ -948,9 +1041,6 @@ pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick>
     };
     let mut changes = of(running.booted, booted.as_ref(), other.as_ref());
     changes.extend(of(running.other(), other.as_ref(), booted.as_ref()));
-    let by_hand_checked = kept
-        .as_ref()
-        .is_some_and(|kept| kept.record == record_digest(running));
     if let Some(kept) = kept.filter(|_| half.is_none()) {
         changes.extend(kept.changes.changes.into_iter().filter(|c| c.by_hand));
     }
@@ -963,6 +1053,7 @@ pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick>
             .iter()
             .any(|c| c.by_hand && c.root == running.other());
     let mut note = half.as_ref().map(|half| half.text(running.other()));
+    let unfinished = half.as_ref().map(Half::unfinished);
     let relation = match half {
         Some(Half::Copy) => Relation::Behind,
         Some(_) => Relation::Unknown,
@@ -991,6 +1082,7 @@ pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick>
         changes,
         by_hand_checked,
         note,
+        unfinished,
     })
 }
 

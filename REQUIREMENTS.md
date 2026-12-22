@@ -402,6 +402,14 @@ belongs to the root that has it.
   release from the receipts, plus the files the kept answer names.
   `by_hand_checked` says whether that answer still holds, and
   `relation_note` why a relation cannot be told, with the way forward.
+  `unfinished` says what did not finish in the other root: `copy` (or an
+  update), `combine`, `recipe`, or null.
+- `recab changes --json` also carries `status`, all that `recab status --json`
+  prints, taken after the check: one call as root tells a front end
+  everything. When the other root is not whole or cannot be mounted there is
+  nothing to compare: the answer has `by_hand_checked: false`, the reason in
+  `note` and in `relation_note` of `status`, and exit 0. An error while
+  reading a root is still an error.
 
 **REQ-11. `recab combine` brings the changes of both roots together in the
 other root.** It makes that root a copy of the booted one and puts back what
@@ -412,6 +420,14 @@ only it had. The booted root is never written.
   or `file:/PATH`). `--dry-run` gives the plan, the clashes and, for small text
   files everyone may read, the lines that differ. It changes nothing. File contents are
   never merged.
+- Recipe never writes over a program's file that was changed by hand, so that
+  is a clash too: the other root updated, removed or installed a program, and
+  the booted root has a file of it changed, removed or added by hand. It is one
+  question, `package:NAME`, and both sides name such files. The other root's
+  answer gives the booted root's files up in the copy, before Recipe runs; the
+  booted root's answer drops the program's change. Not a question: a file in
+  `/etc` changed by hand. Recipe keeps it, and puts the program's new
+  version beside it as `.recipe-new`.
 - It refuses without a base, and when the other root holds another release:
   a release cannot be put back into a copy. It does nothing when the booted
   root has no changes of its own.

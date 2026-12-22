@@ -22,7 +22,7 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::error::{ErrorClass, classified};
+use crate::error::{ErrorClass, classified, error_class};
 
 /// What a stopped command fails with.
 pub(crate) const MESSAGE: &str = "stopped: what started it asked it to stop";
@@ -37,6 +37,16 @@ static CHILD: AtomicU32 = AtomicU32::new(0);
 /// The error a stopped command fails with: the `stopped` class, exit 23.
 pub(crate) fn stopped() -> anyhow::Error {
     classified(ErrorClass::Stopped, MESSAGE)
+}
+
+/// What a run that ended with `err` fails with. A signal to the whole process
+/// group also ends the program recab was waiting for: after a stop was asked,
+/// an error without a class of its own is that stop.
+pub fn or_stopped(err: anyhow::Error) -> anyhow::Error {
+    if is_stopped() && error_class(&err).is_none() {
+        return classified(ErrorClass::Stopped, format!("{MESSAGE} ({err:#})"));
+    }
+    err
 }
 
 /// Whether a stop was asked.
