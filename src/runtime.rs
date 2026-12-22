@@ -14,6 +14,10 @@ use anyhow::{Context, Result};
 use distro_profile::InitSystem;
 use std::path::Path;
 
+/// The name of every drop-in recab writes.
+pub(crate) const POLICY_FILE: &str = "90-recab-immutable.conf";
+/// Where NetworkManager keeps the running system's resolv.conf.
+pub(crate) const NM_RESOLV: &str = "/run/NetworkManager/resolv.conf";
 const DROPIN: &str = "[Unit]\nConditionKernelCommandLine=!recab.immutable\n";
 const NM_DYNAMIC: &str = "[main]\nrc-manager=symlink\n";
 const NM_STATIC: &str = "[main]\nrc-manager=unmanaged\n";
@@ -88,7 +92,7 @@ impl Policy {
             let target = if p == "etc/mtab" {
                 "/proc/self/mounts"
             } else {
-                "/run/NetworkManager/resolv.conf"
+                NM_RESOLV
             };
             match meta {
                 Some(libc::S_IFLNK) => {

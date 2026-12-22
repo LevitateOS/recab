@@ -19,7 +19,9 @@ root and the roles swap. The boot default is the root that last finished\n\
 starting, so a root that does not finish starting is not booted again by default.\n\
 /etc is this computer's settings, shared by both roots and kept on /var.\n\n\
 Common tasks:\n  recab status        Which root is booted, which is the other, what boots next\n  \
+recab changes       What each root has that the other lacks, hand changes included\n  \
 recab copy          Make the other root a copy of the booted root\n  \
+recab combine       The same, and keep what only the other root has\n  \
 recab update        Install the newest release into the other root and start it once\n  \
 recab boot-other    Start the other root at the next boot, once\n  \
 recab keep          Make the booted root the boot default now"
@@ -34,8 +36,8 @@ struct Cli {
     /// Stop a changing command at its next safe point when its standard
     /// input closes: how a graphical front end stops a run through the root
     /// helper, which cannot signal it. Bytes read on standard input are
-    /// reserved and thrown away. Only `copy`, `update` and `compare` take
-    /// it, and only with `--machine-events` or `--json`, so the front end
+    /// reserved and thrown away. Only `copy`, `combine`, `update`,
+    /// `changes` and `compare` take it, and only with `--machine-events` or `--json`, so the front end
     /// can tell a stop from a failure; a stop fails with the `stopped`
     /// class and exit 23.
     #[arg(long, global = true)]
@@ -50,18 +52,51 @@ enum Command {
     /// where it is mounted, the boot default and any one-time pick.
     Status,
 
+    /// Say what each root has of its own since the last copy: programs, the
+    /// release, and files changed by hand. Reads both roots and changes
+    /// neither.
+    Changes,
+
     /// Make the other root a copy of the booted root, boot files included.
-    /// Creates its filesystem anew when it cannot be mounted or what it
+    /// Refuses while the other root has changes the booted root lacks
+    /// ('recab combine' keeps them). Creates its filesystem anew when what it
     /// holds stops the copy. A filesystem that is not this installation's
     /// ext4 is kept: pass --fresh to erase it.
     Copy {
-        /// Overwrite the other root although it was changed by hand since
-        /// recab or Recipe last wrote it.
+        /// Overwrite the other root although it has changes of its own, or
+        /// cannot be read to tell. Those changes are gone.
         #[arg(long)]
         discard_changes: bool,
+        /// Copy only when 'recab copy-when days N' is set and the time has
+        /// come; else do nothing. recab's daily job runs this.
+        #[arg(long, conflicts_with_all = ["discard_changes", "fresh"])]
+        if_due: bool,
         /// Create the other root's filesystem anew in any case.
         #[arg(long)]
         fresh: bool,
+    },
+
+    /// Make the other root a copy of the booted root and put back what only
+    /// the other root had, so it holds both roots' changes. What both roots
+    /// changed differently must be answered with --take. A run that was cut
+    /// off is finished by running it again.
+    Combine {
+        /// Only say what would happen.
+        #[arg(long)]
+        dry_run: bool,
+        /// For something both roots changed (ID as --dry-run names it, such
+        /// as package:kitty or file:/etc/hosts), keep the one of root A or B.
+        /// Can be given again for each.
+        #[arg(long, num_args = 2, value_names = ["A|B", "ID"], action = clap::ArgAction::Append)]
+        take: Vec<String>,
+    },
+
+    /// Print when the other root is made a copy again without being asked,
+    /// or set it: 'before-change' (right before the next change of a
+    /// program), or 'days N' (N days after it fell behind).
+    CopyWhen {
+        #[command(subcommand)]
+        when: Option<CopyWhenAction>,
     },
 
     /// Install the newest release into the other root and start it at the
@@ -72,8 +107,8 @@ enum Command {
         /// Apply the newest release also when the booted root has all of it.
         #[arg(long)]
         reinstall: bool,
-        /// Overwrite the other root although it was changed by hand since
-        /// recab or Recipe last wrote it.
+        /// Overwrite the other root although it has changes nothing would
+        /// write again.
         #[arg(long)]
         discard_changes: bool,
         /// Create the other root's filesystem anew in any case (also over a
@@ -114,6 +149,11 @@ enum Command {
         action: SettingsAction,
     },
 
+    /// Run by Recipe before it reads the other root for a change: make that
+    /// root a copy of the booted one when it is only behind and
+    /// 'recab copy-when' says so.
+    OtherPrepare,
+
     /// Run by Recipe before its first write into the other root: note when
     /// the other root was changed by hand since it was last recorded, and
     /// record that a write begins. Refuses while the booted root is not the
@@ -134,7 +174,8 @@ enum Command {
     OtherWritten,
 
     /// Start the other root at the next boot, once. Its filesystem, slot
-    /// marker, init and unfinished writes are checked first.
+    /// marker, init and unfinished writes are checked first, and that it does
+    /// not lack changes of the booted root.
     BootOther {
         /// Clear the one-time pick instead.
         #[arg(long)]
@@ -143,6 +184,9 @@ enum Command {
         /// refuses: there is nothing to start).
         #[arg(long, conflicts_with = "cancel")]
         unchecked: bool,
+        /// Start it although it lacks changes of the booted root.
+        #[arg(long, conflicts_with = "cancel")]
+        older: bool,
     },
 
     /// Make the booted root the boot default now, whatever its startup said.
@@ -232,8 +276,8 @@ enum Command {
     },
 
     /// Write recab's package contents into a tree: the recab-started service
-    /// (systemd unit or OpenRC service), enabled, and the read-only root's
-    /// runtime policy.
+    /// (systemd unit or OpenRC service), enabled, the daily job of
+    /// 'recab copy --if-due', and the read-only root's runtime policy.
     InstallUnit {
         /// Root of the tree (a package tree, or a system).
         #[arg(long, default_value = "/")]
@@ -244,6 +288,17 @@ enum Command {
         /// Where recab is installed in the tree, as the service runs it.
         #[arg(long, value_name = "PATH", default_value = recab::RECAB_BIN)]
         bin: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CopyWhenAction {
+    /// Right before the next change of a program goes into the other root.
+    BeforeChange,
+    /// Some days after the other root fell behind.
+    Days {
+        #[arg(value_name = "N")]
+        days: u32,
     },
 }
 
@@ -277,17 +332,30 @@ fn main() -> ExitCode {
     let events = cli.machine_events;
     if cli.stop_on_stdin_close {
         match &cli.cmd {
-            Command::Copy { .. } | Command::Update { .. } | Command::Compare { .. } => {}
-            _ => usage("--stop-on-stdin-close is for `copy`, `update` and `compare`"),
+            Command::Copy { .. }
+            | Command::Combine { .. }
+            | Command::Update { .. }
+            | Command::Changes
+            | Command::Compare { .. } => {}
+            _ => usage(
+                "--stop-on-stdin-close is for `copy`, `combine`, `update`, `changes` and `compare`",
+            ),
         }
         if !json && !events {
             usage("--stop-on-stdin-close needs --machine-events or --json");
         }
         recab::stop::arm();
     }
+    // Run by another program, which stops them with a signal.
+    if matches!(cli.cmd, Command::OtherPrepare | Command::Copy { if_due: true, .. }) {
+        recab::stop::arm_signals();
+    }
     let operation = match &cli.cmd {
         Command::Status => "status",
+        Command::Changes => "changes",
         Command::Copy { .. } => "copy",
+        Command::Combine { .. } => "combine",
+        Command::CopyWhen { .. } => "copy-when",
         Command::Update { .. } => "update",
         Command::Passphrase { .. } => "passphrase",
         Command::Settings {
@@ -299,6 +367,7 @@ fn main() -> ExitCode {
         Command::Settings {
             action: SettingsAction::Restore { .. },
         } => "settings restore",
+        Command::OtherPrepare => "other-prepare",
         Command::OtherCheck { .. } => "other-check",
         Command::OtherWritten => "other-written",
         Command::BootOther { .. } => "boot-other",
@@ -357,9 +426,67 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 print_status(&status);
             }
         }
+        Command::Changes => {
+            let answer = recab::changes(cli.machine_events)?;
+            if json {
+                println!("{}", serde_json::to_string(&answer)?);
+            } else {
+                println!("{}", relation_text(answer.relation, answer.booted, answer.other));
+                print_changes(&answer.changes, answer.booted, answer.other);
+                if let Some(note) = &answer.note {
+                    println!("{note}");
+                }
+            }
+        }
+        Command::Copy { if_due: true, .. } => print_prepared(&recab::copy_if_due()?, json)?,
+        Command::OtherPrepare => print_prepared(&recab::other_prepare()?, json)?,
+        Command::Combine { dry_run, take } => {
+            let take = take
+                .chunks(2)
+                .map(|pair| {
+                    let slot = pair[0].parse().unwrap_or_else(|err: String| usage(&err));
+                    (slot, pair[1].clone())
+                })
+                .collect::<Vec<_>>();
+            if dry_run {
+                let plan = recab::combine_plan(&take)?;
+                if json {
+                    println!("{}", serde_json::to_string(&plan)?);
+                } else {
+                    print_plan(&plan);
+                }
+            } else {
+                let combined = recab::combine(&take, cli.machine_events)?;
+                if json {
+                    println!("{}", serde_json::to_string(&combined)?);
+                } else {
+                    for note in &combined.notes {
+                        println!("{note}");
+                    }
+                    if combined.changed {
+                        println!(
+                            "Root {into} now holds the changes of both roots. 'recab boot-other' starts it at the next boot, once.",
+                            into = combined.into
+                        );
+                    }
+                }
+            }
+        }
+        Command::CopyWhen { when } => {
+            let when = recab::copy_when(when.map(|when| match when {
+                CopyWhenAction::BeforeChange => (recab::CopyMode::BeforeChange, None),
+                CopyWhenAction::Days { days } => (recab::CopyMode::Days, Some(days)),
+            }))?;
+            if json {
+                println!("{}", serde_json::to_string(&when)?);
+            } else {
+                println!("{}", copy_when_text(&when));
+            }
+        }
         Command::Copy {
             discard_changes,
             fresh,
+            if_due: false,
         } => {
             let copied = recab::copy(
                 recab::CopyOptions {
@@ -367,6 +494,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     fresh,
                 },
                 json || cli.machine_events,
+                cli.machine_events,
             )?;
             if json {
                 println!("{}", serde_json::to_string(&copied)?);
@@ -440,8 +568,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("{note}");
             }
         }
-        Command::BootOther { cancel, unchecked } => {
-            let picked = recab::boot_other(cancel, unchecked)?;
+        Command::BootOther {
+            cancel,
+            unchecked,
+            older,
+        } => {
+            let picked = recab::boot_other(cancel, unchecked, older)?;
             if json {
                 println!("{}", serde_json::to_string(&picked)?);
             } else {
@@ -462,7 +594,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string(&kept)?);
             } else if kept.made_default {
                 println!(
-                    "Root {} is now the boot default. Root {} is the previous system; 'recab copy' or 'recab update' will overwrite it.",
+                    "Root {} is now the boot default. Root {} is the previous system; 'recab copy' or 'recab update' will overwrite it, unless it has changes of its own.",
                     kept.booted, kept.previous
                 );
             } else {
@@ -601,6 +733,11 @@ fn print_status(status: &Status) {
         settings_saved,
         settings_save_points,
         settings_requests,
+        relation,
+        changes,
+        by_hand_checked,
+        relation_note,
+        copy_when,
         other_holds,
         other_serial,
         other_recorded,
@@ -638,7 +775,7 @@ fn print_status(status: &Status) {
     }
     if !other_bootable {
         println!(
-            "Root {other} cannot be started: it has no complete boot entry (a copy did not finish; run 'recab copy')"
+            "Root {other} cannot be started: it has no complete boot entry"
         );
     }
     match boot_default {
@@ -649,6 +786,15 @@ fn print_status(status: &Status) {
         Some(slot) => println!("Next boot, once: {slot}"),
         None => println!("Next boot, once: nothing picked"),
     }
+    println!("{}", relation_text(*relation, *booted, *other));
+    print_changes(changes, *booted, *other);
+    if let Some(note) = relation_note {
+        println!("{note}");
+    }
+    if !by_hand_checked {
+        println!("Files changed by hand were not looked for since the last start or write ('recab changes' looks)");
+    }
+    println!("{}", copy_when_text(copy_when));
     match (other_holds, other_recorded) {
         (Some(holds), Some(when)) => {
             let what = match holds {
@@ -676,7 +822,7 @@ fn print_status(status: &Status) {
         // status takes no lock, so it cannot tell a running write from an
         // interrupted one; the next writer, under the lock, can.
         println!(
-            "A Recipe write (process {}) into root {other} began at {} and is not recorded as finished: it is still running, or it was interrupted; what it wrote stays, and 'recab copy' overwrites it.",
+            "A Recipe write (process {}) into root {other} began at {} and is not recorded as finished: it is still running, or it was interrupted; what it wrote stays, and running the same command again finishes it.",
             writing.pid, writing.since
         );
         if let Some(by) = &writing.by {
@@ -698,7 +844,7 @@ fn print_status(status: &Status) {
     }
     if *other_changed {
         println!(
-            "Root {other} was changed by hand since it was last recorded; 'recab copy' and 'recab update' refuse to overwrite it without '--discard-changes' ('recab compare' lists the differences)"
+            "Root {other} was changed by hand since it was last recorded; 'recab copy' and 'recab update' do not overwrite that without '--discard-changes' ('recab changes' says what it is)"
         );
     }
     match encryption.as_str() {
@@ -778,6 +924,77 @@ fn print_status(status: &Status) {
     }
     for request in settings_requests {
         println!("At the next boot: {request}");
+    }
+}
+
+fn relation_text(relation: recab::Relation, booted: recab::Slot, other: recab::Slot) -> String {
+    match relation {
+        recab::Relation::Same => format!("Roots {booted} and {other} have the same system"),
+        recab::Relation::Ahead => format!("Root {other} has changes that root {booted} does not have yet"),
+        recab::Relation::Behind => format!("Root {other} is behind root {booted}"),
+        recab::Relation::Both => format!(
+            "Roots {booted} and {other} each have changes the other lacks ('recab combine' brings them together)"
+        ),
+        recab::Relation::Unknown => format!("What root {other} has and root {booted} lacks cannot be told"),
+    }
+}
+
+fn print_changes(changes: &[recab::Change], booted: recab::Slot, other: recab::Slot) {
+    for slot in [booted, other] {
+        let own: Vec<_> = changes.iter().filter(|change| change.root == slot).collect();
+        if !own.is_empty() {
+            println!("Only in root {slot}:");
+        }
+        for change in own {
+            println!("  {}", change.line());
+        }
+    }
+}
+
+fn print_prepared(prepared: &recab::Prepared, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(prepared)?);
+    } else if let Some(note) = &prepared.note {
+        println!("{note}");
+    }
+    Ok(())
+}
+
+fn print_plan(plan: &recab::CombinePlan) {
+    println!(
+        "Root {} becomes a copy of root {}, with its own changes put back:",
+        plan.into, plan.from
+    );
+    for item in &plan.items {
+        println!("  {}", item.line());
+    }
+    for clash in &plan.clashes {
+        println!("{}:", clash.id);
+        for (slot, side) in [(recab::Slot::A, &clash.a), (recab::Slot::B, &clash.b)] {
+            let what = side.version.as_ref().or(side.description.as_ref());
+            println!("  root {slot}: {}", what.map_or("", String::as_str));
+            for line in &side.lines {
+                println!("    {line}");
+            }
+        }
+        match clash.picked {
+            Some(slot) => println!("  root {slot}'s is kept"),
+            None => println!("  not decided: --take A {id}, or --take B {id}", id = clash.id),
+        }
+    }
+}
+
+fn copy_when_text(when: &recab::CopyWhen) -> String {
+    match (when.mode, when.days) {
+        (recab::CopyMode::Days, Some(days)) => {
+            let due = when
+                .due
+                .as_ref()
+                .map(|due| format!("; the next copy is due {due}"))
+                .unwrap_or_default();
+            format!("Next copy: {days} days after the other root falls behind{due}")
+        }
+        _ => "Next copy: right before the next change of a program".to_string(),
     }
 }
 

@@ -1,0 +1,13 @@
+# Packaged by `recab install-unit --init systemd`; recab-copy-due.timer starts
+# it once a day. It does nothing unless `recab copy-when days` is set and the
+# copy is due.
+[Unit]
+Description=@DESCRIPTION@
+# Only an A/B root has the root marker.
+ConditionPathExists=/usr/lib/recab/immutable
+
+[Service]
+Type=oneshot
+ExecStart=@RECAB@ copy --if-due
+Nice=19
+IOSchedulingClass=idle

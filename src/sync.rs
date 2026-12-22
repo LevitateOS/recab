@@ -151,7 +151,8 @@ fn metadata_matches(node: &Node, entry: &Entry) -> Result<bool> {
         && m.mtime_nsec() == node.modified_ns
         && filesystem::xattrs(&entry.path())? == node.xattrs)
 }
-fn metadata(node: &Node, entry: &Entry, report: &mut SyncReport) -> Result<()> {
+/// Give `entry` the owner, mode, attributes and time of `node`.
+pub(crate) fn metadata(node: &Node, entry: &Entry, report: &mut SyncReport) -> Result<()> {
     if metadata_matches(node, entry)? {
         return Ok(());
     }
@@ -1409,15 +1410,16 @@ impl Synchronization {
         Ok(report)
     }
 
-    pub fn verify(&self, destination: &Path) -> Result<()> {
+    /// Read the finished copy again and check that it is the booted root;
+    /// what was read is returned.
+    pub fn verify(&self, destination: &Path) -> Result<Inventory> {
         let known = self.verified_files.lock().unwrap_or_else(|e| e.into_inner());
         let known_ref = (!known.is_empty()).then_some(&*known);
-        if Inventory::capture_with_known(destination, &self.boundaries, known_ref)?.digest()?
-            != self.desired.digest()?
-        {
+        let copy = Inventory::capture_with_known(destination, &self.boundaries, known_ref)?;
+        if copy.digest()? != self.desired.digest()? {
             return Err(refuse("the copy does not match the booted root"));
         }
-        Ok(())
+        Ok(copy)
     }
 }
 

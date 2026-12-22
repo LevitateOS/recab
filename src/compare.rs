@@ -324,21 +324,6 @@ pub(crate) fn set_beside(
     }
 }
 
-/// One line of JSON on stderr for a front end that follows along. Never
-/// panics: a failed write means the front end is gone, which is itself a stop.
-fn tell(events: bool, event: serde_json::Value) {
-    if events {
-        crate::stop::tell(event);
-    }
-}
-
-fn step(events: bool, step: &str, status: &str) {
-    tell(
-        events,
-        serde_json::json!({"event": "step", "step": step, "status": status}),
-    );
-}
-
 /// Read the running system and the other root and set them side by side.
 /// With `events`, each step is reported on stderr as it starts and ends.
 pub fn compare(events: bool) -> Result<Comparison> {
@@ -358,14 +343,18 @@ pub fn compare(events: bool) -> Result<Comparison> {
     };
     let booted = side(running.booted)?;
     let other = side(running.other())?;
-    tell(
-        events,
-        serde_json::json!({"event": "plan", "steps": [
-            ["running", "Read the running system"],
-            ["other", "Read the other system"],
-            ["compare", "Compare them"],
-        ]}),
-    );
+    if events {
+        crate::stop::plan(&[
+            ("running", "Read the running system"),
+            ("other", "Read the other system"),
+            ("compare", "Compare them"),
+        ]);
+    }
+    let step = |id: &str, status: &str| {
+        if events {
+            crate::stop::step(id, status);
+        }
+    };
 
     // The other root where it is mounted, else mounted read-only for this run.
     let (point, _mounted) = match running.other_mount()? {
@@ -380,22 +369,24 @@ pub fn compare(events: bool) -> Result<Comparison> {
     };
     let boundaries = crate::booted::boundaries(Some(&point))?;
 
-    step(events, "running", "running");
+    step("running", "running");
     let running_inventory = Inventory::capture(&source, &boundaries)?;
     crate::stop::check()?;
-    step(events, "running", "done");
+    step("running", "done");
 
-    step(events, "other", "running");
+    step("other", "running");
     let other_inventory = Inventory::capture(&point, &boundaries)?;
     crate::stop::check()?;
-    step(events, "other", "done");
+    step("other", "done");
 
-    step(events, "compare", "running");
+    step("compare", "running");
     let mut comparison = set_beside(&running_inventory, &other_inventory, booted, other);
     comparison.hidden_settings = crate::settings::hidden(&running.target, &source.join("etc"))?;
     crate::stop::check()?;
-    step(events, "compare", "done");
-    tell(events, serde_json::json!({"event": "done"}));
+    step("compare", "done");
+    if events {
+        crate::stop::done();
+    }
     Ok(comparison)
 }
 

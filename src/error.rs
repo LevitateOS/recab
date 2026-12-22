@@ -53,8 +53,8 @@ classes! {
     StateOrDetection => "state_or_detection", 21, "RECAB_ERR_STATE";
     /// Something changed and something did not; the message says what.
     PartialUpdate => "partial_update", 22, "RECAB_ERR_PARTIAL_UPDATE";
-    /// The window that started the change asked it to stop
-    /// (`--stop-on-stdin-close`): nothing after the last safe point changed.
+    /// What started the change asked it to stop (`--stop-on-stdin-close`, or
+    /// a signal): nothing after the last safe point changed.
     Stopped => "stopped", 23, "RECAB_ERR_STOPPED";
 }
 

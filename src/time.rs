@@ -41,7 +41,7 @@ pub(crate) fn now() -> String {
 
 /// Seconds since 1970 of an RFC 3339 time (`Z` or a `+hh:mm` offset,
 /// fractions of a second ignored); `None` when `text` is not one.
-fn parse(text: &str) -> Option<i64> {
+pub(crate) fn parse(text: &str) -> Option<i64> {
     let number = |range: std::ops::Range<usize>| -> Option<i64> {
         let part = text.get(range)?;
         part.bytes()

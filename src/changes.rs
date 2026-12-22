@@ -1,0 +1,1076 @@
+//! What each root has of its own: every root against the last copy
+//! ([`crate::base`]). A program or release that changed explains its files
+//! (Recipe's receipt says what it wrote); every other difference was made by
+//! hand. What both roots have alike is no difference, and neither are the
+//! files recab and Recipe keep for themselves.
+//!
+//! `recab changes` reads both roots. `recab status` compares the two
+//! receipts with the base and adds the hand changes the last full check of
+//! this boot found ([`CACHE`]).
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::ab::Running;
+use crate::base::{Accounts, Base, Manifest, ACCOUNT_FILES};
+use crate::inventory::{Inventory, Node};
+use crate::other::{Mounted, OTHER_MOUNT};
+use crate::other_record::{Overwrite, Record};
+use crate::receipt::{Receipt, Version, Versions, HIDDEN, RELEASE};
+use crate::target::require_root;
+use crate::Slot;
+
+/// The schema of [`Changes`].
+pub const CHANGES_SCHEMA_VERSION: u32 = 1;
+/// The last full check of this boot, for `status`.
+const CACHE: &str = "/run/recab/changes.json";
+/// From this many files on, hand changes in one folder are one entry.
+const GROUPED: usize = 4;
+/// The paths one entry names; the rest is counted in `more`.
+const LISTED_PATHS: usize = 200;
+/// With more entries than this for one root, files are grouped by higher
+/// folders.
+const LISTED_ENTRIES: usize = 200;
+
+/// Which root has changes the other lacks.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Relation {
+    /// Neither.
+    Same,
+    /// Only the other root.
+    Ahead,
+    /// Only the booted root.
+    Behind,
+    /// Both, different ones.
+    Both,
+    /// It cannot be told: there was no copy yet since recab keeps track, or
+    /// the other root cannot be read or is half-written.
+    Unknown,
+}
+
+impl Relation {
+    fn of(booted: bool, other: bool) -> Self {
+        match (booted, other) {
+            (false, false) => Relation::Same,
+            (false, true) => Relation::Ahead,
+            (true, false) => Relation::Behind,
+            (true, true) => Relation::Both,
+        }
+    }
+}
+
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    /// A program, by its package name.
+    Package,
+    /// The release; `count` is how many of its packages came with it.
+    Release,
+    /// One file, link or folder.
+    File,
+    /// Several files in the folder `name`.
+    Files,
+}
+
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeAction {
+    Installed,
+    Updated,
+    Removed,
+    Changed,
+    Added,
+}
+
+/// One change a root has of its own.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    /// The root that has it.
+    pub root: Slot,
+    pub kind: ChangeKind,
+    /// The package, or the absolute path.
+    pub name: String,
+    pub action: ChangeAction,
+    /// The version before and after, for a package or release.
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// Made by hand, not by Recipe or recab.
+    pub by_hand: bool,
+    /// The packages or files it stands for.
+    pub count: u64,
+    /// The files of a `files` entry, and how many are not named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl Change {
+    /// One line for a person.
+    pub fn line(&self) -> String {
+        let action = match self.action {
+            ChangeAction::Installed => "installed",
+            ChangeAction::Updated => "updated",
+            ChangeAction::Removed => "removed",
+            ChangeAction::Changed => "changed",
+            ChangeAction::Added => "added",
+        };
+        let hand = if self.by_hand { " by hand" } else { "" };
+        match self.kind {
+            ChangeKind::Files => format!("{}: {} files {action}{hand}", self.name, self.count),
+            ChangeKind::File => format!("{}: {action}{hand}", self.name),
+            ChangeKind::Package | ChangeKind::Release => {
+                let name = match self.kind {
+                    ChangeKind::Release => "the release",
+                    _ => &self.name,
+                };
+                match (&self.from, &self.to) {
+                    (Some(from), Some(to)) if from != to => {
+                        format!("{name}: {action} from {from} to {to}")
+                    }
+                    (_, Some(version)) | (Some(version), None) => {
+                        format!("{name} {version}: {action}")
+                    }
+                    (None, None) => format!("{name}: {action}"),
+                }
+            }
+        }
+    }
+}
+
+/// `recab changes --json`.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Changes {
+    pub schema_version: u32,
+    pub booted: Slot,
+    pub other: Slot,
+    pub relation: Relation,
+    pub changes: Vec<Change>,
+    /// Why the relation cannot be told, with the way forward.
+    pub note: Option<String>,
+}
+
+/// A package a root holds in another version than at the last copy.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PackageChange {
+    pub name: String,
+    pub from: Option<Version>,
+    pub to: Option<Version>,
+}
+
+impl PackageChange {
+    pub fn action(&self) -> ChangeAction {
+        match (&self.from, &self.to) {
+            (None, _) => ChangeAction::Installed,
+            (_, None) => ChangeAction::Removed,
+            _ => ChangeAction::Updated,
+        }
+    }
+
+    pub fn change(&self, root: Slot, count: u64) -> Change {
+        let version = |v: &Option<Version>| v.as_ref().map(|v| v.version.clone());
+        Change {
+            root,
+            kind: match self.name.as_str() {
+                RELEASE => ChangeKind::Release,
+                _ => ChangeKind::Package,
+            },
+            name: self.name.clone(),
+            action: self.action(),
+            from: version(&self.from),
+            to: version(&self.to),
+            by_hand: false,
+            count,
+            paths: Vec::new(),
+            more: 0,
+        }
+    }
+}
+
+/// What made a file differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cause {
+    Hand,
+    /// A changed package, as its receipt says.
+    Package,
+    /// A folder that is there, or gone, with what is in it.
+    Contents,
+}
+
+/// A file, link or folder that differs from the last copy.
+#[derive(Debug, Clone)]
+pub(crate) struct FileChange {
+    pub path: Vec<u8>,
+    pub action: ChangeAction,
+    /// What it is; `None` when it is gone.
+    pub now: Option<Node>,
+    /// What it was; `None` when it is new.
+    was: Option<Node>,
+    pub cause: Cause,
+}
+
+impl FileChange {
+    /// What it is, or was when it is gone.
+    pub fn node(&self) -> &Node {
+        self.now
+            .as_ref()
+            .or(self.was.as_ref())
+            .expect("a change has a file before or after")
+    }
+}
+
+/// One root, read whole.
+pub(crate) struct Side {
+    pub slot: Slot,
+    pub root: PathBuf,
+    pub files: Inventory,
+    pub receipt: Receipt,
+    pub accounts: Accounts,
+}
+
+impl Side {
+    fn read(
+        slot: Slot,
+        root: &Path,
+        boundaries: &BTreeSet<Vec<u8>>,
+        before: Option<&Inventory>,
+    ) -> Result<Self> {
+        let known = before.map(Inventory::known);
+        Ok(Side {
+            slot,
+            root: root.to_path_buf(),
+            files: Inventory::capture_with_known(root, boundaries, known.as_ref())?,
+            receipt: Receipt::read(crate::receipt::text(root)?.as_deref())?,
+            accounts: crate::base::accounts(root)?,
+        })
+    }
+}
+
+/// What one root has of its own.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Own {
+    pub packages: Vec<PackageChange>,
+    pub files: Vec<FileChange>,
+}
+
+impl Own {
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty() && self.by_hand().next().is_none()
+    }
+
+    /// The changes for a person, as those of root `slot`.
+    pub fn changes(&self, slot: Slot) -> Vec<Change> {
+        let mut changes = package_changes(slot, &self.packages);
+        changes.extend(file_changes(slot, self));
+        changes
+    }
+
+    pub fn by_hand(&self) -> impl Iterator<Item = &FileChange> {
+        self.files.iter().filter(|file| file.cause == Cause::Hand)
+    }
+}
+
+/// Both roots compared with the last copy.
+pub(crate) struct Checked {
+    pub booted: Side,
+    pub other: Side,
+    pub booted_own: Own,
+    pub other_own: Own,
+    /// What both changed alike since the last copy.
+    pub alike: Own,
+    /// There is a base to compare with.
+    pub based: bool,
+    /// Where the other root is read, when it is mounted for this alone.
+    mounted: Option<Mounted>,
+}
+
+impl Checked {
+    pub fn relation(&self) -> Relation {
+        match Relation::of(!self.booted_own.is_empty(), !self.other_own.is_empty()) {
+            Relation::Same => Relation::Same,
+            _ if !self.based => Relation::Unknown,
+            relation => relation,
+        }
+    }
+
+    pub fn changes(&self) -> Vec<Change> {
+        let mut changes = self.booted_own.changes(self.booted.slot);
+        changes.extend(self.other_own.changes(self.other.slot));
+        changes
+    }
+
+    pub fn answer(&self) -> Changes {
+        let relation = self.relation();
+        Changes {
+            schema_version: CHANGES_SCHEMA_VERSION,
+            booted: self.booted.slot,
+            other: self.other.slot,
+            relation,
+            changes: self.changes(),
+            note: (relation == Relation::Unknown).then(|| NO_BASE.to_string()),
+        }
+    }
+}
+
+const NO_BASE: &str = "recab has no record of the last copy, so it cannot tell which root made which change. Look at both; the next copy starts the record.";
+
+// ---- comparing ----
+
+/// The same file for a person: folders and links of any age, and files of
+/// any age with the same content. A change of the time alone is none.
+fn same(a: &Node, b: &Node) -> bool {
+    a.kind == b.kind
+        && a.uid == b.uid
+        && a.gid == b.gid
+        && (a.kind == "link" || a.mode == b.mode)
+        && a.xattrs == b.xattrs
+        && a.link == b.link
+        && a.content == b.content
+}
+
+/// The same in both roots: a root's own names in its slot files apart.
+pub(crate) fn same_in_both(a: &Node, b: &Node) -> bool {
+    if a.normalized.is_none() || a.normalized != b.normalized {
+        return same(a, b);
+    }
+    let bare = |node: &Node| Node {
+        content: None,
+        ..node.clone()
+    };
+    same(&bare(a), &bare(b))
+}
+
+/// Files recab and Recipe keep for themselves in a root.
+fn kept_by_tools(path: &str, node: &Node) -> bool {
+    const FILES: &[&str] = &[
+        recinit::installed::IMMUTABLE_CONFIG,
+        ".recipe-target-metadata.json",
+        "etc/ld.so.cache",
+        "usr/lib/recipe/system.json",
+        "usr/lib/recipe/system.json.new",
+        "usr/lib/recipe/change.json",
+        "usr/lib/recipe/effects-due",
+        "usr/lib/recipe/ldconfig-due",
+        "usr/lib/recipe/modes-checked",
+        "usr/lib/recipe/profile",
+    ];
+    let name = path.rsplit('/').next().unwrap_or_default();
+    FILES.contains(&path)
+        || path.starts_with("usr/lib/recipe/profile/")
+        || path
+            .split('/')
+            .any(|part| part.starts_with(".recipe-write-") || part.starts_with(".recipe-old-"))
+        || name == crate::runtime::POLICY_FILE
+        || (path == "etc/mtab" && node.kind == "link")
+        || (path == "etc/resolv.conf"
+            && node.link.as_deref() == Some(crate::runtime::NM_RESOLV.as_bytes()))
+}
+
+fn at_or_below(path: &[u8], folder: &[u8]) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+}
+
+/// The folders above `path`, nearest first.
+pub(crate) fn above(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut path = path;
+    std::iter::from_fn(move || {
+        path = &path[..path.iter().rposition(|byte| *byte == b'/')?];
+        Some(path)
+    })
+}
+
+/// What a root was at the last copy.
+struct Was<'a> {
+    files: &'a Inventory,
+    receipt: &'a Receipt,
+    accounts: &'a Accounts,
+}
+
+/// Every file of `now` that is not as it was. `boundaries` were not read.
+fn differing(was: &Was, now: &Side, boundaries: &BTreeSet<Vec<u8>>) -> Vec<FileChange> {
+    let mut pairs: BTreeMap<&[u8], (Option<&Node>, Option<&Node>)> = BTreeMap::new();
+    for node in &was.files.entries {
+        if !boundaries.iter().any(|b| at_or_below(&node.path, b)) {
+            pairs.entry(&node.path).or_default().0 = Some(node);
+        }
+    }
+    for node in &now.files.entries {
+        pairs.entry(&node.path).or_default().1 = Some(node);
+    }
+    let mut found = Vec::new();
+    // Folders something came into or went from.
+    let mut full: HashSet<(Vec<u8>, ChangeAction)> = HashSet::new();
+    for (path, pair) in pairs {
+        let action = match pair {
+            (Some(old), Some(new)) if same(old, new) => continue,
+            (Some(_), Some(_)) => ChangeAction::Changed,
+            (None, _) => ChangeAction::Added,
+            (_, None) => ChangeAction::Removed,
+        };
+        let text = String::from_utf8_lossy(path);
+        if pair
+            .0
+            .or(pair.1)
+            .is_some_and(|node| kept_by_tools(&text, node))
+            || pair.1.is_some_and(|node| kept_by_tools(&text, node))
+        {
+            full.extend(above(path).map(|folder| (folder.to_vec(), action)));
+            continue;
+        }
+        found.push(FileChange {
+            path: path.to_vec(),
+            action,
+            now: pair.1.cloned(),
+            was: pair.0.cloned(),
+            cause: match explained(was, now, &text, pair.1) {
+                true => Cause::Package,
+                false => Cause::Hand,
+            },
+        });
+    }
+    // A folder that came or went with its contents is no change of its own.
+    for file in &found {
+        full.extend(above(&file.path).map(|folder| (folder.to_vec(), file.action)));
+    }
+    let folders = folders(was.files, &now.files);
+    for file in &mut found {
+        if file.cause == Cause::Hand
+            && file.action != ChangeAction::Changed
+            && folders.contains(&file.path)
+            && full.contains(&(file.path.clone(), file.action))
+        {
+            file.cause = Cause::Contents;
+        }
+    }
+    found
+}
+
+fn folders(a: &Inventory, b: &Inventory) -> HashSet<Vec<u8>> {
+    a.entries
+        .iter()
+        .chain(&b.entries)
+        .filter(|node| node.kind == "dir")
+        .map(|node| node.path.clone())
+        .collect()
+}
+
+/// Whether the packages that changed since `was` explain what `path` is now.
+fn explained(was: &Was, now: &Side, path: &str, node: Option<&Node>) -> bool {
+    let changed = |name: &str| {
+        HIDDEN.contains(&name) || was.receipt.versions.get(name) != now.receipt.versions.get(name)
+    };
+    if ACCOUNT_FILES.contains(&path) {
+        return accounts_explained(was, now, path, &changed);
+    }
+    // A new version of a settings file that was changed by hand is put
+    // beside it.
+    let beside = path
+        .strip_suffix(".recipe-new")
+        .filter(|path| path.starts_with("etc/"));
+    if let Some(config) = beside {
+        let owners = now.receipt.owners(config.as_bytes());
+        return match node {
+            Some(node) => owners
+                .iter()
+                .any(|(name, file)| changed(name) && file.sha256 == node.content),
+            None => {
+                let old = was.receipt.owners(config.as_bytes());
+                owners.iter().chain(old).any(|(name, _)| changed(name))
+            }
+        };
+    }
+    let owners = now.receipt.owners(path.as_bytes());
+    match node {
+        Some(node) => owners.iter().any(|(name, file)| {
+            changed(name) && (HIDDEN.contains(&name.as_str()) || file.matches(node))
+        }),
+        None => {
+            owners.is_empty()
+                && was
+                    .receipt
+                    .owners(path.as_bytes())
+                    .iter()
+                    .any(|(name, _)| changed(name))
+        }
+    }
+}
+
+/// Every line of an account file that differs is of an account a changed
+/// package brought.
+fn accounts_explained(was: &Was, now: &Side, path: &str, changed: &dyn Fn(&str) -> bool) -> bool {
+    let (Some(before), Some(after)) = (was.accounts.get(path), now.accounts.get(path)) else {
+        return false;
+    };
+    let brought: HashSet<&str> = now
+        .receipt
+        .accounts
+        .iter()
+        .filter(|(package, _)| changed(package))
+        .flat_map(|(_, accounts)| accounts)
+        .flat_map(|account| [Some(account.name.as_str()), account.group.as_deref()])
+        .flatten()
+        .collect();
+    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut differing = names
+        .into_iter()
+        .filter(|name| before.get(*name) != after.get(*name))
+        .peekable();
+    // The same lines in another order, or another owner of the file.
+    differing.peek().is_some()
+        && differing.all(|name| {
+            brought.contains(name.as_str())
+                || (changed(RELEASE) && !before.contains_key(name.as_str()))
+        })
+}
+
+/// The packages `now` holds otherwise than `was`.
+fn differing_packages(was: &Versions, now: &Versions) -> Vec<PackageChange> {
+    let names: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+    names
+        .into_iter()
+        .filter(|name| !HIDDEN.contains(&name.as_str()) && was.get(*name) != now.get(*name))
+        .map(|name| PackageChange {
+            name: name.clone(),
+            from: was.get(name).cloned(),
+            to: now.get(name).cloned(),
+        })
+        .collect()
+}
+
+/// Compare both roots with `manifest`, the last copy. Without one, what the
+/// roots have alike stands for it: then a difference is known, but not which
+/// root made it.
+pub(crate) fn compare(
+    manifest: Option<Manifest>,
+    booted: Side,
+    other: Side,
+    boundaries: &BTreeSet<Vec<u8>>,
+) -> Result<Checked> {
+    let based = manifest.is_some();
+    let (was, accounts, roots) = match manifest {
+        Some(manifest) => (
+            Receipt::read(manifest.receipt.as_deref())?,
+            manifest.accounts,
+            manifest.roots,
+        ),
+        None => alike(&booted, &other)?,
+    };
+    // What `side` has of its own, and what it changed as `beside` did.
+    let own = |side: &Side, beside: &Side| -> (Own, Own) {
+        let theirs: HashMap<&[u8], &Node> = beside
+            .files
+            .entries
+            .iter()
+            .map(|node| (node.path.as_slice(), node))
+            .collect();
+        let empty = Inventory {
+            version: 1,
+            entries: Vec::new(),
+        };
+        let was = Was {
+            files: roots.get(&side.slot).unwrap_or(&empty),
+            receipt: &was,
+            accounts: &accounts,
+        };
+        let (files, alike_files) =
+            differing(&was, side, boundaries)
+                .into_iter()
+                .partition(|file| match (&file.now, theirs.get(file.path.as_slice())) {
+                    (Some(ours), Some(theirs)) => !same_in_both(ours, theirs),
+                    (None, None) => false,
+                    _ => true,
+                });
+        let (packages, alike_packages) =
+            differing_packages(&was.receipt.versions, &side.receipt.versions)
+                .into_iter()
+                .partition(|package| {
+                    side.receipt.versions.get(&package.name)
+                        != beside.receipt.versions.get(&package.name)
+                });
+        let alike = Own {
+            packages: alike_packages,
+            files: alike_files,
+        };
+        (Own { packages, files }, alike)
+    };
+    let (booted_own, alike) = own(&booted, &other);
+    let (other_own, _) = own(&other, &booted);
+    Ok(Checked {
+        booted_own,
+        other_own,
+        alike,
+        booted,
+        other,
+        based,
+        mounted: None,
+    })
+}
+
+/// What two roots have alike, in place of a base: the packages of the same
+/// version, and each file that is the same in both or is, in one of them,
+/// as such a package brought it.
+fn alike(a: &Side, b: &Side) -> Result<(Receipt, Accounts, BTreeMap<Slot, Inventory>)> {
+    let mut receipt = Receipt::read(crate::receipt::text(&a.root)?.as_deref())?;
+    receipt.retain(|name| a.receipt.versions.get(name) == b.receipt.versions.get(name));
+    let as_brought = |node: &Node| {
+        receipt
+            .owners(&node.path)
+            .iter()
+            .any(|(_, file)| file.matches(node))
+    };
+    let index = |side: &Side| -> HashMap<Vec<u8>, Node> {
+        side.files
+            .entries
+            .iter()
+            .map(|node| (node.path.clone(), node.clone()))
+            .collect()
+    };
+    let (in_a, in_b) = (index(a), index(b));
+    let mut roots = BTreeMap::new();
+    for (side, own, theirs) in [(a, &in_a, &in_b), (b, &in_b, &in_a)] {
+        let paths: BTreeSet<&Vec<u8>> = own.keys().chain(theirs.keys()).collect();
+        let entries = paths
+            .into_iter()
+            .filter_map(|path| {
+                let (own, theirs) = (own.get(path), theirs.get(path));
+                match (own, theirs) {
+                    (Some(own), Some(theirs)) if same_in_both(own, theirs) => Some(own),
+                    _ => [own, theirs]
+                        .into_iter()
+                        .flatten()
+                        .find(|node| as_brought(node)),
+                }
+            })
+            .cloned()
+            .collect();
+        roots.insert(
+            side.slot,
+            Inventory {
+                version: 1,
+                entries,
+            },
+        );
+    }
+    Ok((receipt, b.accounts.clone(), roots))
+}
+
+// ---- telling ----
+
+/// `packages` of root `slot` for a person. With another release, the release
+/// packages it updated are counted in it.
+fn package_changes(slot: Slot, packages: &[PackageChange]) -> Vec<Change> {
+    let release = packages.iter().any(|package| package.name == RELEASE);
+    let came_along = |package: &&PackageChange| {
+        release
+            && package.name != RELEASE
+            && package.action() == ChangeAction::Updated
+            && package.to.as_ref().is_some_and(Version::of_release)
+    };
+    let along = packages.iter().filter(came_along).count() as u64;
+    let mut changes: Vec<Change> = packages
+        .iter()
+        .filter(|package| !came_along(package))
+        .map(|package| {
+            let count = if package.name == RELEASE {
+                1 + along
+            } else {
+                1
+            };
+            package.change(slot, count)
+        })
+        .collect();
+    changes.sort_by_key(|change| change.kind != ChangeKind::Release);
+    changes
+}
+
+pub(crate) fn shown(path: &[u8]) -> String {
+    format!("/{}", String::from_utf8_lossy(path))
+}
+
+/// The hand change `file` of root `slot`, alone.
+pub(crate) fn file_change(slot: Slot, file: &FileChange) -> Change {
+    Change {
+        root: slot,
+        kind: ChangeKind::File,
+        name: shown(&file.path),
+        action: file.action,
+        from: None,
+        to: None,
+        by_hand: true,
+        count: 1,
+        paths: Vec::new(),
+        more: 0,
+    }
+}
+
+/// The hand changes of root `slot`, many in one folder as one entry.
+fn file_changes(slot: Slot, own: &Own) -> Vec<Change> {
+    // New and gone folders: what is in them is told under the topmost.
+    let whole: HashSet<(&[u8], ChangeAction)> = own
+        .files
+        .iter()
+        .filter(|file| file.cause == Cause::Contents)
+        .map(|file| (file.path.as_slice(), file.action))
+        .collect();
+    let files: Vec<(&[u8], &FileChange)> = own
+        .by_hand()
+        .map(|file| {
+            let mut folders = above(&file.path);
+            let nearest = folders.next().unwrap_or_default();
+            let topmost = std::iter::once(nearest)
+                .chain(folders)
+                .filter(|folder| whole.contains(&(*folder, file.action)))
+                .last();
+            (topmost.unwrap_or(nearest), file)
+        })
+        .collect();
+    let mut depth = files
+        .iter()
+        .map(|(folder, _)| folder.split(|byte| *byte == b'/').count())
+        .max()
+        .unwrap_or_default();
+    loop {
+        let changes = grouped(slot, &files, depth);
+        if changes.len() <= LISTED_ENTRIES || depth == 0 {
+            return changes;
+        }
+        // One step up from very deep joins little.
+        depth = (depth - 1).min(4);
+    }
+}
+
+/// `files` grouped by action and folder, folders cut to `depth` names.
+fn grouped(slot: Slot, files: &[(&[u8], &FileChange)], depth: usize) -> Vec<Change> {
+    let mut groups: BTreeMap<(Vec<u8>, ChangeAction), Vec<&FileChange>> = BTreeMap::new();
+    for (folder, file) in files {
+        let names: Vec<&[u8]> = folder.split(|byte| *byte == b'/').take(depth).collect();
+        let key = (names.join(&b'/'), file.action);
+        groups.entry(key).or_default().push(file);
+    }
+    let mut changes = Vec::new();
+    for ((folder, _), files) in groups {
+        if files.len() < GROUPED {
+            changes.extend(files.iter().map(|file| file_change(slot, file)));
+            continue;
+        }
+        changes.push(Change {
+            kind: ChangeKind::Files,
+            name: shown(&folder),
+            count: files.len() as u64,
+            paths: files
+                .iter()
+                .take(LISTED_PATHS)
+                .map(|file| shown(&file.path))
+                .collect(),
+            more: files.len().saturating_sub(LISTED_PATHS) as u64,
+            ..file_change(slot, files[0])
+        });
+    }
+    changes.sort_by(|a, b| a.name.cmp(&b.name));
+    changes
+}
+
+// ---- reading ----
+
+fn step(events: bool, id: &str, status: &str) {
+    if events {
+        crate::stop::step(id, status);
+    }
+}
+
+/// Read both roots and compare them with the last copy (the caller holds
+/// the lock). Only files whose identity changed since are read again.
+/// `events`: tell the three steps of `recab changes`. The result is kept for
+/// `status`.
+pub(crate) fn check(running: &Running, events: bool) -> Result<Checked> {
+    let source = running.bare_root()?;
+    let (point, mounted) = match running.other_mount()? {
+        Some(point) => (point, None),
+        None => {
+            let device = crate::other::device(running.record.uuid(running.other()))?;
+            let device = crate::luks::open_other(&device, &format!("root {}", running.other()))?;
+            let point = Path::new(OTHER_MOUNT).with_file_name("changes");
+            let mounted = Mounted::new(&device, &point, "ro,noload,nosuid,nodev,noexec")?;
+            (point, Some(mounted))
+        }
+    };
+    let boundaries = crate::booted::boundaries(Some(&point))?;
+    let state_dir = &running.target.state_dir;
+    let base = crate::base::read(state_dir)?;
+    let manifest = match &base {
+        Some(base) => crate::base::manifest(state_dir, base)?,
+        None => None,
+    };
+    let read = |id: &str, slot: Slot, root: &Path| -> Result<Side> {
+        step(events, id, "running");
+        let before = manifest.as_ref().and_then(|m| m.roots.get(&slot));
+        let side = Side::read(slot, root, &boundaries, before)?;
+        crate::stop::check()?;
+        step(events, id, "done");
+        Ok(side)
+    };
+    let booted = read("running", running.booted, &source)?;
+    let other = read("other", running.other(), &point)?;
+    step(events, "compare", "running");
+    let mut checked = compare(manifest, booted, other, &boundaries)?;
+    checked.mounted = mounted;
+    keep(running, base.as_ref(), &checked.answer());
+    step(events, "compare", "done");
+    Ok(checked)
+}
+
+/// `recab changes`: what each root has of its own, hand changes included.
+pub fn changes(events: bool) -> Result<Changes> {
+    require_root("changes")?;
+    let running = Running::read()?;
+    let _lock = running.target.lock()?;
+    if events {
+        crate::stop::plan(&[
+            ("running", "Read the running system"),
+            ("other", "Read the other system"),
+            ("compare", "Compare them with the last copy"),
+        ]);
+    }
+    let record = crate::other_record::read(&running)?;
+    let answer = match half_written(record.as_ref()) {
+        Some(_) => {
+            let quick = quick(&running, record.as_ref())?;
+            Changes {
+                schema_version: CHANGES_SCHEMA_VERSION,
+                booted: running.booted,
+                other: running.other(),
+                relation: quick.relation,
+                changes: quick.changes,
+                note: quick.note,
+            }
+        }
+        None => check(&running, events)?.answer(),
+    };
+    if events {
+        crate::stop::done();
+    }
+    Ok(answer)
+}
+
+/// Why the other root is not whole.
+pub(crate) enum Half {
+    /// A copy or update into it did not finish: nothing in it is anyone's.
+    Copy,
+    /// `recab combine` did not finish.
+    Combine,
+    /// A Recipe change into it did not finish.
+    Recipe(crate::other_record::Writing),
+}
+
+impl Half {
+    /// What happened and how to go on.
+    pub fn text(&self, other: Slot) -> String {
+        match self {
+            Half::Copy => format!("A copy into root {other} did not finish. Run 'recab copy' again."),
+            Half::Combine => format!(
+                "'recab combine' did not finish: root {other} does not have all of its changes back yet, and recab keeps them. Run 'recab combine' again to finish it."
+            ),
+            Half::Recipe(writing) => format!(
+                "A system change into root {other} did not finish{}. Run the same command again to finish it.",
+                writing
+                    .by
+                    .as_deref()
+                    .map(|by| format!(" ('{by}')"))
+                    .unwrap_or_default()
+            ),
+        }
+    }
+}
+
+/// Whether the other root is not whole, as recorded. `status` takes no lock,
+/// so there a write may also still be running.
+pub(crate) fn half_written(record: Option<&Record>) -> Option<Half> {
+    let record = record?;
+    match record.overwriting {
+        Some(Overwrite::Combine) => Some(Half::Combine),
+        Some(_) => Some(Half::Copy),
+        None => record.writing.clone().map(Half::Recipe),
+    }
+}
+
+/// What can be told without reading the roots.
+pub(crate) struct Quick {
+    pub relation: Relation,
+    pub changes: Vec<Change>,
+    /// The hand changes are of a full check nothing was written since.
+    pub by_hand_checked: bool,
+    pub note: Option<String>,
+}
+
+/// The two receipts against the base, and the hand changes the last full
+/// check of this boot found. Works without root.
+pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick> {
+    let base = crate::base::read(&running.target.state_dir)?;
+    let half = half_written(record);
+    let booted = versions(&running.target.root);
+    let other = running
+        .other_mount()?
+        .and_then(|point| versions(&point))
+        .filter(|_| !matches!(half, Some(Half::Copy)));
+    let kept = kept(running, base.as_ref());
+    let of = |slot: Slot, own: Option<&Versions>, beside: Option<&Versions>| -> Vec<Change> {
+        let Some(own) = own else {
+            return Vec::new();
+        };
+        let was = match (&base, beside) {
+            (Some(base), _) => base.packages.clone(),
+            (None, Some(beside)) => own
+                .iter()
+                .filter(|(name, version)| beside.get(*name) == Some(version))
+                .map(|(name, version)| (name.clone(), version.clone()))
+                .collect(),
+            (None, None) => return Vec::new(),
+        };
+        let mut packages = differing_packages(&was, own);
+        if let Some(beside) = beside {
+            packages.retain(|package| own.get(&package.name) != beside.get(&package.name));
+        }
+        package_changes(slot, &packages)
+    };
+    let mut changes = of(running.booted, booted.as_ref(), other.as_ref());
+    changes.extend(of(running.other(), other.as_ref(), booted.as_ref()));
+    let by_hand_checked = kept
+        .as_ref()
+        .is_some_and(|kept| kept.record == record_digest(running));
+    if let Some(kept) = kept.filter(|_| half.is_none()) {
+        changes.extend(kept.changes.changes.into_iter().filter(|c| c.by_hand));
+    }
+    let has = |slot: Slot| changes.iter().any(|change| change.root == slot);
+    let relation = Relation::of(has(running.booted), has(running.other()));
+    // Changed by hand, says the record, and nobody looked what it is.
+    let flagged = record.is_some_and(|record| record.changed_by_hand)
+        && !by_hand_checked
+        && !changes
+            .iter()
+            .any(|c| c.by_hand && c.root == running.other());
+    let mut note = half.as_ref().map(|half| half.text(running.other()));
+    let relation = match half {
+        Some(Half::Copy) => Relation::Behind,
+        Some(_) => Relation::Unknown,
+        None if booted.is_none() || other.is_none() => {
+            note = Some(format!(
+                "What root {} holds could not be read. 'recab changes' (as root) reads it.",
+                running.other()
+            ));
+            Relation::Unknown
+        }
+        None if flagged => {
+            note = Some(format!(
+                "Root {} was changed by hand. 'recab changes' (as root) says what.",
+                running.other()
+            ));
+            Relation::Unknown
+        }
+        None if base.is_none() && relation != Relation::Same => {
+            note = Some(NO_BASE.to_string());
+            Relation::Unknown
+        }
+        None => relation,
+    };
+    Ok(Quick {
+        relation,
+        changes,
+        by_hand_checked,
+        note,
+    })
+}
+
+/// The packages of the root at `root`; `None` when that cannot be read here
+/// or it has no receipt.
+fn versions(root: &Path) -> Option<Versions> {
+    let text = crate::receipt::text(root).ok()??;
+    crate::receipt::versions(Some(&text)).ok()
+}
+
+/// [`CACHE`].
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    boot_id: String,
+    /// The base it was compared with.
+    base: Option<String>,
+    /// The digest of `other.json` then: every write recab knows of changes it.
+    record: String,
+    changes: Changes,
+}
+
+fn record_digest(running: &Running) -> String {
+    let record = std::fs::read(crate::other_record::path(running)).unwrap_or_default();
+    format!("{:x}", Sha256::digest(record))
+}
+
+/// Keep `changes`, found with both roots read, for `status`.
+pub(crate) fn keep(running: &Running, base: Option<&Base>, changes: &Changes) {
+    let kept = Kept {
+        boot_id: crate::proven::boot_id(running),
+        base: base.map(|base| base.id.clone()),
+        record: record_digest(running),
+        changes: changes.clone(),
+    };
+    if let Err(err) = crate::proven::write_json(Path::new(CACHE), &kept) {
+        crate::stop::emit(&format!("recab: warning: {err:#}"));
+    }
+}
+
+/// The last full check of this boot, when it was against `base`.
+fn kept(running: &Running, base: Option<&Base>) -> Option<Kept> {
+    crate::proven::read_json::<Kept>(Path::new(CACHE)).filter(|kept| {
+        kept.boot_id == crate::proven::boot_id(running)
+            && kept.base.as_ref() == base.map(|base| &base.id)
+            && kept.changes.booted == running.booted
+    })
+}
+
+/// The last full check, when nothing recab knows of was written since.
+pub(crate) fn still_known(running: &Running) -> Result<Option<Changes>> {
+    let base = crate::base::read(&running.target.state_dir)?;
+    Ok(kept(running, base.as_ref())
+        .filter(|kept| kept.record == record_digest(running))
+        .map(|kept| kept.changes))
+}
+
+/// The other root is a fresh copy: nothing differs.
+pub(crate) fn keep_same(running: &Running) -> Result<()> {
+    let base = crate::base::read(&running.target.state_dir)?;
+    let same = Changes {
+        schema_version: CHANGES_SCHEMA_VERSION,
+        booted: running.booted,
+        other: running.other(),
+        relation: Relation::Same,
+        changes: Vec::new(),
+        note: None,
+    };
+    keep(running, base.as_ref(), &same);
+    Ok(())
+}
+
+/// At most `most` of `changes` as indented lines, for a refusal.
+pub(crate) fn list(changes: &[Change], most: usize) -> String {
+    let mut text: String = changes
+        .iter()
+        .take(most)
+        .map(|change| format!("\n  {}", change.line()))
+        .collect();
+    if changes.len() > most {
+        text.push_str(&format!("\n  and {} more", changes.len() - most));
+    }
+    text
+}

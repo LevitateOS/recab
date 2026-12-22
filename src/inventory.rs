@@ -48,13 +48,16 @@ pub(crate) struct KnownFileHash {
     pub(crate) content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Extent {
     pub(crate) offset: u64,
     pub(crate) length: u64,
 }
+/// One file, folder or link. Kept in the last copy's manifest
+/// ([`crate::base`]), without `extents`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Node {
+    #[serde(with = "text::bytes")]
     pub(crate) path: Vec<u8>,
     pub(crate) kind: String,
     pub(crate) mode: u32,
@@ -63,17 +66,32 @@ pub(crate) struct Node {
     pub(crate) size: u64,
     pub(crate) modified: i64,
     pub(crate) modified_ns: i64,
+    #[serde(
+        with = "text::pairs",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub(crate) xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) normalized: Option<String>,
+    #[serde(
+        with = "text::optional",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) link: Option<Vec<u8>>,
+    #[serde(
+        with = "text::optional",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) hardlink: Option<Vec<u8>>,
+    #[serde(skip)]
     pub(crate) extents: Option<Vec<Extent>>,
-    #[serde(skip)]
     pub(crate) ino: u64,
-    #[serde(skip)]
     pub(crate) ctime: i64,
-    #[serde(skip)]
     pub(crate) ctime_nsec: i64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,7 +100,96 @@ pub(crate) struct Inventory {
     pub(crate) entries: Vec<Node>,
 }
 
+/// Bytes that are nearly always UTF-8 (paths, link targets, attributes) as
+/// JSON strings; anything else as `\0x` and its hex digits.
+mod text {
+    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+
+    const HEX: &str = "\0x";
+
+    fn encode(bytes: &[u8]) -> String {
+        match std::str::from_utf8(bytes) {
+            Ok(text) if !text.starts_with(HEX) => text.to_string(),
+            _ => bytes
+                .iter()
+                .fold(HEX.to_string(), |text, byte| text + &format!("{byte:02x}")),
+        }
+    }
+
+    fn decode<E: de::Error>(text: String) -> Result<Vec<u8>, E> {
+        let Some(hex) = text.strip_prefix(HEX) else {
+            return Ok(text.into_bytes());
+        };
+        hex.as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect::<Option<_>>()
+            .ok_or_else(|| E::custom("bytes that are not hex digits"))
+    }
+
+    pub mod bytes {
+        use super::*;
+        pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(&encode(bytes))
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+            decode(String::deserialize(d)?)
+        }
+    }
+
+    pub mod optional {
+        use super::*;
+        pub fn serialize<S: Serializer>(bytes: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+            bytes.as_deref().map(encode).serialize(s)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+            Option::<String>::deserialize(d)?.map(decode).transpose()
+        }
+    }
+
+    pub mod pairs {
+        use super::*;
+        pub fn serialize<S: Serializer>(
+            pairs: &[(Vec<u8>, Vec<u8>)],
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            s.collect_seq(pairs.iter().map(|(name, value)| (encode(name), encode(value))))
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, D::Error> {
+            Vec::<(String, String)>::deserialize(d)?
+                .into_iter()
+                .map(|(name, value)| Ok((decode(name)?, decode(value)?)))
+                .collect()
+        }
+    }
+}
+
 impl Inventory {
+    /// The content hash of every file, by path, for a later
+    /// [`Inventory::capture_with_known`] of the same root.
+    pub(crate) fn known(&self) -> HashMap<Vec<u8>, KnownFileHash> {
+        self.entries
+            .iter()
+            .filter(|node| node.kind == "file")
+            .filter_map(|node| {
+                Some((
+                    node.path.clone(),
+                    KnownFileHash {
+                        ino: node.ino,
+                        size: node.size,
+                        mtime: node.modified,
+                        mtime_ns: node.modified_ns,
+                        ctime: node.ctime,
+                        ctime_nsec: node.ctime_nsec,
+                        content: node.content.clone()?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     /// Everything `path` holds, its own files (fstab, slot marker) with
     /// their root-specific parts left out of the comparable digest.
     /// Paths in `boundaries` (mount points, see

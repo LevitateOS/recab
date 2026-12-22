@@ -1,0 +1,6 @@
+#!/bin/sh
+# Packaged by `recab install-unit --init openrc`; crond runs it once a day. It
+# does nothing unless `recab copy-when days` is set and the copy is due.
+# Only an A/B root has the root marker.
+[ -e /usr/lib/recab/immutable ] || exit 0
+exec nice -n 19 "@RECAB@" copy --if-due

@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::ab::Running;
+use crate::changes::{half_written, Half};
 use crate::error::refuse;
 use crate::Slot;
 
@@ -65,7 +66,7 @@ pub(crate) struct StartedState {
     pub init: Option<String>,
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut text = serde_json::to_vec_pretty(value)?;
     text.push(b'\n');
     if let Some(parent) = path.parent() {
@@ -74,7 +75,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     target_root::write_durable(path, &text, Some(0o644)).with_context(|| format!("writing '{}'", path.display()))
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_str(&target_root::read_optional(path).ok()??).ok()
 }
 
@@ -191,7 +192,7 @@ pub(crate) fn check_other_with_fingerprint(
     let fsdev = match crate::luks::open_other(&device, &format!("root {other}")) {
         Ok(fsdev) => fsdev,
         Err(err) => {
-            problems.push(format!("{err:#}. 'recab copy' creates it anew."));
+            problems.push(format!("{err:#}. 'recab copy --discard-changes' creates it anew."));
             let health = OtherHealth {
                 schema_version: 1,
                 boot_id: boot_id(running),
@@ -219,7 +220,7 @@ pub(crate) fn check_other_with_fingerprint(
                     }
                     Err(err) => {
                         problems.push(format!(
-                            "root {other}'s filesystem does not mount ({err:#}). 'recab copy' creates it anew."
+                            "root {other}'s filesystem does not mount ({err:#}). 'recab copy --discard-changes' creates it anew."
                         ));
                         None
                     }
@@ -227,13 +228,13 @@ pub(crate) fn check_other_with_fingerprint(
             }
             Fsck::TimedOut => {
                 problems.push(format!(
-                    "e2fsck -n did not finish within {OTHER_FSCK_SECS} s, so the state of root {other}'s filesystem is unknown. 'recab copy' creates it anew."
+                    "e2fsck -n did not finish within {OTHER_FSCK_SECS} s, so the state of root {other}'s filesystem is unknown. 'recab copy --discard-changes' creates it anew."
                 ));
                 None
             }
             Fsck::Errors(code) => {
                 problems.push(format!(
-                    "root {other}'s filesystem has errors (e2fsck -n exit {code}), so this boot did not mount it. 'recab copy' creates it anew."
+                    "root {other}'s filesystem has errors (e2fsck -n exit {code}), so this boot did not mount it. 'recab copy --discard-changes' creates it anew."
                 ));
                 None
             }
@@ -279,10 +280,13 @@ pub(crate) fn check_other_with_fingerprint(
         }
     }
     let record = crate::other_record::read(running)?;
+    if let Some(half @ (Half::Copy | Half::Combine)) = half_written(record.as_ref()) {
+        problems.push(half.text(other));
+    }
     if let Some(writing) = record.as_ref().and_then(|r| r.writing.as_ref()) {
         let what = writing.by.as_deref().map(|b| format!("'{b}', ")).unwrap_or_default();
         problems.push(format!(
-            "a system change into root {other} ({what}process {}, started {}) did not finish. Run the same command again, or 'recab copy'.",
+            "a system change into root {other} ({what}process {}, started {}) did not finish. Run the same command again to finish it, or 'recab copy --discard-changes'.",
             writing.pid,
             crate::time::local_clock(&writing.since)
         ));

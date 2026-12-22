@@ -1,8 +1,8 @@
 # recab Requirements
 
-**Version:** 1.2.0
+**Version:** 1.3.0
 
-**Last Updated:** 2026-12-07
+**Last Updated:** 2026-12-22
 
 recab manages the two root filesystems of an A/B installation of LevitateOS
 and AcornOS: root A and root B, two ext4 partitions. `/var` is a third,
@@ -28,7 +28,7 @@ this.
 **REQ-4. At installation the other root starts as a copy of the installed
 system.** `recab init` copies root A to root B, writes the boot entries and
 makes A the boot default. Root A's entries are plain; root B's carry the
-trial option (REQ-6).
+trial option (REQ-6). The finished copy is the first base (REQ-10).
 - Before it saves its record or writes anything, it checks that the
   partition given as root B is root B of this install. Structure (recpart's
   shared check, which `recsetup plan` also runs): on root A's disk, GPT type
@@ -84,13 +84,14 @@ afterwards.
   `/proc/self/mountinfo` that it is the root's own filesystem, read-only,
   with nothing mounted below it; when nothing is mounted there it binds it
   itself, and anything else mounted there is refused by name.
-- First the guard: when `/var/lib/recab/other.json` says the other root
-  holds a copy or an update and it was changed by hand since (its flag, or
-  its fingerprint differs), the copy refuses (exit 21) before anything is
-  planned, removed or recreated. `--discard-changes` overwrites it. A
-  fingerprint difference while `writing` names another process is a Recipe
-  write that was interrupted, not a hand change (every writer holds recab's
-  lock, so no other write can be running): the copy goes on.
+- First the guard: both roots are compared with the base (REQ-10), and the
+  copy refuses (exit 21) before anything is planned, removed or recreated
+  when the other root has changes the booted one lacks, or when that cannot
+  be ruled out: there is no base and the roots differ, or the other root
+  cannot be read. What `other.json` says it holds makes no difference. It
+  also refuses while a `combine` (REQ-11) or a Recipe write into that root
+  did not finish. `--discard-changes` overwrites it in all these cases. A
+  copy that was cut off is finished without asking.
   When it holds the previous system, the copy says first that there is no previous
   system to start afterwards.
 - Then everything is read and checked before anything is written. A problem
@@ -123,11 +124,29 @@ afterwards.
   nothing on the booted root, its entry or the boot default changed; run
   'recab copy' again: <cause>". A failure before that keeps its class.
 - After the copy, the runtime policy (section 3) is applied to the other
-  root; what cannot be applied is a warning, not a failure.
+  root; what cannot be applied is a warning, not a failure. Then the copy
+  is written as the new base (REQ-10), and only then the boot entries.
 - Only the root filesystem is copied: every mount point of the running
   system (except the settings on `/etc`) and of the other root keeps its
   folder, and nothing below it is copied or removed.
 - At the end `other.json` records that the other root holds a copy.
+- `recab copy-when` says when recab makes this copy without being asked:
+  - `before-change` (the default): right before the next change of a
+    program. Recipe runs `recab other-prepare` before it reads the other
+    root for a change. When that root is only behind (after the full
+    comparison) and the booted root is the boot default, it is made a copy
+    first, and the answer says that the older system is gone.
+  - `days N` (1 to 365): N days after the other root became the previous
+    system, or after the last copy. `recab copy --if-due` makes it: once a
+    day (a systemd timer, a daily script of OpenRC's crond) and after a good
+    start. It does nothing, with exit 0, unless the time has come, the
+    other root is only behind and the booted root is the boot default. A
+    copy that was cut off is finished by the next run.
+  - `other-prepare` never copies over changes of the other root. When both
+    roots changed, when that cannot be told, or in mode `days`, it says so
+    and the change goes on. It refuses (exit 21) only when the next run
+    would replace what the change writes: a `combine` did not finish, or a
+    copy did not and may not be finished here.
 - On an encrypted install the other root is opened with this root's disk
   key (`usr/lib/recab/disk.key`, `--key-slot 2`) before it is read, and
   never prompts: when the key does not open it, the copy refuses with the
@@ -211,9 +230,12 @@ the boot default; REQ-6 decides what happens after the reboot.
   with exit 0, saying so (`up_to_date: true`); `--reinstall` goes on. When
   `other.json` says the other root holds that release from an update, it was
   not changed since (flag clear, fingerprint equal) and both its entries are
-  there, only step 5 runs. Otherwise the write rule (REQ-9) and REQ-5's
-  guard apply here, before step 1 (`--discard-changes` overrides the guard,
-  `recab keep` the write rule).
+  there, only step 5 runs. Otherwise the write rule (REQ-9) and a guard
+  apply here, before step 1 (`--discard-changes` overrides the guard,
+  `recab keep` the write rule). The guard refuses (exit 21) when the other
+  root was changed by hand, holds a change of a program that Recipe will not
+  write again after the update, cannot be read, or has an unfinished
+  `combine` or Recipe write. A release that waits there is replaced.
 - After step 1 and before step 2, it saves a faithful copy of the stored
   settings (REQ-8) as `before-<serial>`; the two newest are kept, and a
   re-run for the same serial keeps the first snapshot. The
@@ -240,7 +262,9 @@ the boot default; REQ-6 decides what happens after the reboot.
   root would not boot.
 - Steps:
   1. fetch (`recupdate fetch`);
-  2. REQ-5's copy (with `--fresh` when given), then the other root's entries are removed again;
+  2. REQ-5's copy (with `--fresh` when given), without its boot entries. The
+     base (REQ-10) is written here, so the release counts as a change of the
+     other root;
   3. `recipe --system apply-release <folder>`, with the recab lock passed to
      it; then recab lists the settings that hide what the new root ships
      (`hidden_settings`) and applies the runtime policy to the other root;
@@ -306,7 +330,7 @@ ships; recab reads it at `/run/recab/booted/etc`.
   clears `writing`), both under the recab lock. When `other-check` finds a
   difference while `writing` names a process that is gone, it prints "A
   Recipe write into root B was interrupted (started <time>); what it wrote
-  stays, and 'recab copy' overwrites it." and does not mark a hand change.
+  stays; this change finishes it first." and does not mark a hand change.
 - When the next boot sets a path aside and its name in the set-aside folder
   is taken, the boot uses `<name>.1`, `<name>.2`, ... and lists that name;
   it never stops the boot. `recab settings reset` drops a path below
@@ -315,15 +339,15 @@ ships; recab reads it at `/run/recab/booted/etc`.
 **REQ-9. The other root is written only while the booted root is proven.**
 While the booted root is not the boot default and the other root can be
 started, it is the root that starts if the booted one fails, so `copy`,
-`update` and `other-check` (every Recipe system change) refuse (exit 21),
+`combine`, `update` and `other-check` (every Recipe system change) refuse (exit 21),
 with text by state: still starting, held back (naming the services), or
 another reason. `recab keep` is the one override. `boot-other` only picks
 and is allowed. Every writer of the other root holds the recab lock.
 - The other root's checks, cheapest first: mounted, else `e2fsck -n` on it
   (at most 30 seconds; a timeout has its own text); its slot marker names the
   other slot, this machine's `/var` and the booted root; its `/sbin/init`
-  resolves inside it to an executable file; `other.json` has no `writing`. A
-  hand change is a note. Only `boot-other`, update step 5 and `started` run
+  resolves inside it to an executable file; `other.json` has no `writing` and
+  no `overwriting`. A hand change is a note. Only `boot-other`, update step 5 and `started` run
   them, under the lock, and cache the result for this boot in
   `/run/recab/other-health.json`; `copy`, `update` and `other-check` remove
   that file when they begin writing. `status` only reads it
@@ -333,36 +357,114 @@ and is allowed. Every writer of the other root holds the recab lock.
   still refuses: there is nothing to start. When the firmware variables
   cannot be written it fails with class `backend_unavailable` (exit 20) and
   says how to pick the root in the boot menu.
+- `boot-other` also refuses (exit 21) when the other root lacks changes the
+  booted one has (REQ-10, after the full comparison): it lists them and names
+  `recab copy`, `recab combine` and `--older`, which starts that root all the
+  same. `--older` skips only this, and `--unchecked` does not cover it. While
+  the booted root is not the boot default this is a note, because going back
+  is what the other root is for. The automatic way back and the boot menu
+  never ask.
+
+**REQ-10. recab knows which root changed what since they were last the
+same.** The last finished copy is the base. A difference from the base
+belongs to the root that has it.
+- The base is `/var/lib/recab/base.json` and a manifest beside it (section
+  3): the receipt, the account names, and of both roots every file with its
+  kind, mode, owner, size, times, content hash, link, extended attributes,
+  inode number and change time, taken after the runtime policy. It names
+  roots by letter, so it stays valid when the roots swap. A file whose inode
+  number and change time are as recorded is not read again; every other file
+  is, so a change that keeps size and modification time is found.
+- `copy`, `update` (at its copy), `combine` (at its copy) and `init` write
+  it. The manifest is on disk before `base.json` names it, and a copy that
+  did not finish keeps the old base.
+- `discarded_before` in it is when changes were last dropped with
+  `--discard-changes`; every later base carries it over. Recipe does not
+  write again what it recorded before that time.
+- The relation is `same`, `ahead` (only the other root has changes),
+  `behind` (only the booted root has), `both` or `unknown`. A change both
+  roots made alike is none.
+- A change is a program (by the receipts), the release (the entry `base`,
+  with the programs it updated counted in it) or a file changed by hand. A
+  file is not changed by hand when a program that changed explains it: it is
+  as that program's receipt says, or it went with that program; a line in an
+  account file is explained by the account a program brought. Never listed:
+  the root's own fstab and marker, the runtime policy, the receipt and
+  Recipe's own files, `ld.so.cache`, modification times alone, and mount
+  points.
+- Without a base (an installation made before recab wrote one) the relation is `same`
+  when nothing differs, else `unknown`. The next copy writes a base.
+- `recab changes` reads both roots and gives the whole answer. Four or more
+  hand changes in one folder are one `files` entry with their number and
+  paths. The answer is kept in `/run/recab/changes.json` until the next
+  write or restart.
+- `recab status` reads no root in full: it gives the programs and the
+  release from the receipts, plus the files the kept answer names.
+  `by_hand_checked` says whether that answer still holds, and
+  `relation_note` why a relation cannot be told, with the way forward.
+
+**REQ-11. `recab combine` brings the changes of both roots together in the
+other root.** It makes that root a copy of the booted one and puts back what
+only it had. The booted root is never written.
+- What one root changed is taken. What both changed alike stays. What both
+  changed differently is a clash, and recab never picks: the run refuses (exit 21)
+  and lists them until each is answered with `--take A|B ID` (`package:NAME`
+  or `file:/PATH`). `--dry-run` gives the plan, the clashes and, for small text
+  files everyone may read, the lines that differ. It changes nothing. File contents are
+  never merged.
+- It refuses without a base, and when the other root holds another release:
+  a release cannot be put back into a copy. It does nothing when the booted
+  root has no changes of its own.
+- Before the first write it saves the plan, the other root's receipt and the
+  contents of its changed files in `/var/lib/recab/combine/` (0700, files
+  0600), checks each against its hash, and checks that `/var` has the room.
+  Then `other.json` says `overwriting: combine`: from here the plan counts.
+- Then: REQ-5's copy, without boot entries, which is the new base, so what is
+  put back counts as the other root's; the saved files and removals that
+  belong to no returning program; `recipe replay` for the programs, without
+  recab's lock (Recipe takes it itself; recab then checks that nothing else
+  wrote the root); the hand-changed files of returning programs; the boot
+  entries; the record. The folder is removed last.
+- Until the boot entries are written nothing can start the other root. A run that
+  was stopped, cut off or failed is finished by running `recab combine`
+  again, from the saved plan. A program that cannot be put back is named
+  (exit 22), and `--take <booted root> package:NAME` leaves it out. `copy`,
+  `update` and `other-prepare` refuse until then; `--discard-changes` of
+  `copy` and `update` gives the saved plan up.
 
 ## 2. Commands
 
 | Command | What it does |
 |---|---|
 | `recab status [--json]` | The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick, this boot's startup verdict and the other root's cached checks. `encryption` is `luks2` on an encrypted install, else `none`. |
-| `recab copy [--discard-changes] [--fresh]` | REQ-5. |
+| `recab changes` | REQ-10: what each root has of its own since the last copy, files changed by hand included; reads only. |
+| `recab copy [--discard-changes] [--fresh] [--if-due]` | REQ-5. |
+| `recab copy-when [before-change \| days N]` | REQ-5: print or set when the other root is made a copy without being asked. |
+| `recab combine [--dry-run] [--take A\|B ID]...` | REQ-11. |
 | `recab update [--reinstall] [--discard-changes] [--fresh] [--allow-initramfs-without-unlock]` | REQ-7. |
 | `recab passphrase [--recovery-key] [--stdin] [--short-passphrase]` | Change the passphrase (or, with `--recovery-key`, the recovery key) of root A, root B and `/var` together, authorized by the disk key. It asks for the current passphrase or recovery key (checked against the booted root) and the new one twice; slots are killed and re-added (authorized by the disk key in slot 2), so a run that stops half way is finished by running it again. A rerun skips partitions that already take it. On a plain install it refuses. |
 | `recab settings reset PATH...` | REQ-8: at the next boot, these settings (relative to `/etc`, or absolute below it) go back to what the root ships. |
 | `recab settings save` | REQ-8: save the settings as they are now, as `saved-<UTC time>`. |
 | `recab settings restore NAME [--yes]` | REQ-8: at the next boot, saved settings come back: `before-<serial>` (before that update) or `saved-<UTC time>`. |
+| `recab other-prepare` | Recipe, before it reads the other root for a change: REQ-5's copy when `copy-when` says so. SIGTERM and SIGINT stop it at its next safe point (exit 23). |
 | `recab other-check [--pid N] [--by COMMAND]` | Recipe, before its first write into the other root: refuse by REQ-9; mark it changed by hand when it differs from the record; record `writing` with pid N (default: recab's parent process, the Recipe that runs it) and `by` (default: that process's command line). |
 | `recab other-written` | Recipe, after its last write into the other root: record its fingerprint. |
-| `recab boot-other [--cancel] [--unchecked]` | Pick the other root for the next boot only after its checks (REQ-9), or clear the pick. |
+| `recab boot-other [--cancel] [--unchecked] [--older]` | Pick the other root for the next boot only after its checks (REQ-9), or clear the pick. |
 | `recab keep` | REQ-6: make the booted root the boot default now; ends a trial or a held-back start. |
 | `recab started` | REQ-6: wait for startup; finished with nothing new failing on a root that is not the default: make it the default; something new failed: hold it back; did not finish: restart into the default when there is one. On a recovery boot (shipped settings) it only reports. |
 | `recab compare [--roots RUNNING OTHER]` | How alike the two roots are, and the settings that hide what the booted root ships; reads only. With `--roots`, two system trees mounted at those paths instead of this computer's two roots. |
 | `recab health` | How startup ended; reads only. |
 | `recab init [--slot-b-erase PARTUUID] [--take-fallback] [--esp-type-any] [--disk-key FILE] [--allow-initramfs-without-unlock]` | Set up an installed system (REQ-4), or the one entry of a mutable install. It refuses an initramfs that is not recinit's installed init for this boot protocol. |
 | `recab verify-installation` | Check an installation before the installer finishes: both roots and their boot entries with A the default, each root's slot marker, and on an encrypted install that both roots hold the same disk key, the key opens `/var` and the other root, and both fstabs name their mappings. |
-| `recab install-unit` | Write the `recab-started` service and the locked root's runtime policy into a package tree. |
+| `recab install-unit` | Write the `recab-started` service, the daily job of `recab copy --if-due` (`recab-copy-due`: a systemd timer and service, or a script in `etc/periodic/daily`) and the locked root's runtime policy into a package tree. |
 
 Global flags:
 
 | Flag | What it does |
 |---|---|
 | `--json` | Print the result as JSON (below). |
-| `--machine-events` | Also print `started`, `finished` and `failed` JSON lines on stderr (`docs/event.schema.json`); stdout stays the command's result. Not with `compare --roots`. |
-| `--stop-on-stdin-close` | `copy`, `update` and `compare` stop at their next safe point when their standard input closes (how a front end stops a run through the root helper); only with `--machine-events` or `--json`. A stop fails with the `stopped` class. |
+| `--machine-events` | Also print `started`, `finished` and `failed` JSON lines on stderr (`docs/event.schema.json`); stdout stays the command's result. `copy`, `combine`, `changes` and `compare` add `plan`, `step`, `progress` and `output` lines. Not with `compare --roots`. |
+| `--stop-on-stdin-close` | `copy`, `combine`, `update`, `changes` and `compare` stop at their next safe point when their standard input closes (how a front end stops a run through the root helper); only with `--machine-events` or `--json`. A stop fails with the `stopped` class. |
 
 With `--json` every command prints its result as one JSON object
 (`docs/*.schema.json`), except `update`, which prints JSON lines on stdout
@@ -416,12 +518,22 @@ started the change asked it to stop).
   - `/var/lib/recab/other.json`: what the other root holds
     (`schema_version`, `slot`, `holds`: `copy`, `update`, `previous`, or
     null while it is being overwritten; `serial`, `written`, `fingerprint`,
-    `changed_by_hand`, and `writing`: `{"pid": N, "since": "<RFC 3339>",
+    `changed_by_hand`, `overwriting`: `copy`, `discard` (`copy
+    --discard-changes`) or `combine` from before the first write until the
+    root is whole, absent otherwise; and `writing`: `{"pid": N, "since": "<RFC 3339>",
     "by": "<command>"}` while a Recipe write runs, absent otherwise; set by `other-check`,
     cleared by `other-written`, `copy`, `update` and `started`). Written by recab only, under its lock, by rename, and
     read back after writing; fields it does not know are kept. The
     fingerprint is one `stat` pass over the other root's own filesystem:
     each node's path, kind, size, inode number, change time, mode and owner.
+  - `/var/lib/recab/base.json` (0644): the last common state (REQ-10):
+    `schema_version`, `id`, `time`, `packages` (name to `version` and
+    `digest`), `release` (its serial) and `discarded_before` (Unix seconds).
+    `base-<id>.json.zst` (0600) is its manifest; only the one `base.json` names
+    is kept.
+  - `/var/lib/recab/copy-when.json`: the setting of `recab copy-when`.
+  - `/var/lib/recab/combine/` (0700): what an unfinished `combine` saved
+    (REQ-11): `plan.json`, `receipt.json`, `recipe-plan.json` and `files/`.
   - `/var/lib/recab/last-good.json`: the last good start of the default
     root (`schema_version`, `slot`, `boot_id`, `init`, `failed`, `at`),
     written by `started` and `keep` under the lock.
@@ -434,8 +546,9 @@ started the change asked it to stop).
   (written by the initramfs: `shared`, `temporary` or `locked`, and a second
   line with the reason or a note), `/run/recab/boot-files/` (`update`: the
   unpacked kernel and initramfs, removed when the run ends),
-`/run/recab/started.json` (this boot's startup verdict, REQ-6) and
-`/run/recab/other-health.json` (the other root's checks of this boot, REQ-9). `update` reads
+`/run/recab/started.json` (this boot's startup verdict, REQ-6),
+`/run/recab/other-health.json` (the other root's checks of this boot, REQ-9)
+  and `/run/recab/changes.json` (the last full comparison, REQ-10). `update` reads
   the release folder recupdate fetched into (`/var/cache/recupdate/<serial>/`,
   or under `$RECUPDATE_CACHE_DIR`).
 - The recab lock, `/run/lock/recab.lock`, is held by every writer of the
@@ -470,15 +583,15 @@ wrong with the other root never stops the boot.
 A mutable install has one root and no A/B. recab is in the base of both OSes
 (`/usr/bin/recab`), so a mutable install has the program too, together with
 the Recab app's program; it runs nothing of it: no `recab-started` service
-(which would also do nothing without the root marker), no root marker
+and no daily job (which would also do nothing without the root marker), no root marker
 (`usr/lib/recab/immutable`), no `/var/lib/recab/installation.json` and no
 Recab app launcher. recab decides whether a system is A/B by that marker,
 never by whether `/usr/bin/recab` exists. `/etc` there is the one writable
 root's, so REQ-8 does not apply.
 
-On a mutable install every A/B command (`status`, `copy`, `update`,
-`boot-other`, `keep`, `started`, `compare` without `--roots`, `settings`,
-`other-check`, `other-written`) refuses (exit 21): it says this is not an
+On a mutable install every A/B command (`status`, `changes`, `copy`,
+`copy-when`, `combine`, `update`, `boot-other`, `keep`, `started`, `compare` without `--roots`, `settings`,
+`other-prepare`, `other-check`, `other-written`) refuses (exit 21): it says this is not an
 A/B system and names the way forward: change `/etc` directly, update with
 `recupdate apply`. `recab init --mode mutable` is what the installer runs to
 write that root's one entry. The `update` scenario checks both modes after an

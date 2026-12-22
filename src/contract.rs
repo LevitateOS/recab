@@ -6,15 +6,21 @@ use anyhow::Result;
 use tool_contract::Contract;
 
 use crate::{
-    BootOther, Comparison, Copied, ErrorPayload, Event, Health, Kept, OtherRecorded,
-    SettingsRequests, SettingsSaved, Started, Status, UpdateLine, VerifiedInstallation,
+    BootOther, Changes, CombinePlan, Combined, Comparison, Copied, CopyWhen, ErrorPayload, Event,
+    Health, Kept, OtherRecorded, Prepared, SettingsRequests, SettingsSaved, Started, Status,
+    UpdateLine, VerifiedInstallation,
 };
 
 pub fn export() -> Result<Contract> {
     let docs = concat!(env!("CARGO_MANIFEST_DIR"), "/docs");
     let mut c = Contract::new("recab", &["recab"]);
     c.schema::<Status>(docs, "status")?
+        .schema::<Changes>(docs, "changes")?
         .schema::<Copied>(docs, "copy")?
+        .schema::<CopyWhen>(docs, "copy-when")?
+        .schema::<CombinePlan>(docs, "combine-plan")?
+        .schema::<Combined>(docs, "combine")?
+        .schema::<Prepared>(docs, "other-prepare")?
         .schema::<Started>(docs, "started")?
         .schema::<Comparison>(docs, "comparison")?
         .schema::<Health>(docs, "health")?

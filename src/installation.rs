@@ -343,6 +343,7 @@ nothing was erased. Check the partition (e2fsck), or pass {} {} to create its fi
     };
     let boundaries = crate::filesystem::boundaries(&[&target.root, &destination.point])?;
     let desired = Inventory::capture(&target.root, &boundaries)?;
+    let from_files = desired.clone();
     let prepared = Synchronization::prepare(
         &target.root,
         desired,
@@ -354,7 +355,17 @@ nothing was erased. Check the partition (e2fsck), or pass {} {} to create its fi
     let observed = Synchronization::observe(&destination.point, &boundaries)?;
     let sync = Synchronization::plan(&prepared, observed)?;
     sync.apply()?;
-    sync.verify(&destination.point)?;
+    let to_files = sync.verify(&destination.point)?;
+    crate::base::write(
+        &target.state_dir,
+        crate::base::Copy {
+            source: &target.root,
+            from: Slot::A,
+            from_files,
+            to_files,
+            discarded: false,
+        },
+    )?;
     drop(sync);
     drop(destination);
 

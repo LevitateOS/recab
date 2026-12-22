@@ -8,7 +8,8 @@
 //! wrote it, with both entries, only step 5 runs. Otherwise the write rule
 //! applies (the booted root must be the boot default, or the other root
 //! unbootable; 'recab keep' overrides), and the other root
-//! must not have been changed by hand (`--discard-changes` overrides), and
+//! must hold no change that nothing would write again (`--discard-changes`
+//! overrides), and
 //! this computer's settings are saved as `before-<serial>` before step 2.
 //!
 //! 1. `recupdate fetch --json` downloads and verifies the release into
@@ -51,9 +52,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::ab::{copy_locked, pick_other, Picked, Running};
+use crate::ab::{copy_locked, pick_other, CopyRun, Picked, Running};
 use crate::entry::{INITRD_FILE, KERNEL_FILE};
 use crate::error::{classified, error_class, or_class, refuse, ErrorClass};
+use crate::guard::Guarded;
 use crate::other::OTHER_MOUNT;
 use crate::other_record::Holds;
 use crate::settings::HiddenSetting;
@@ -72,7 +74,7 @@ const BOOT_FILES_DIR: &str = "/run/recab/boot-files";
 pub struct UpdateOptions {
     /// Apply the newest release also when the booted root has it already.
     pub reinstall: bool,
-    /// Overwrite the other root although it was changed by hand.
+    /// Overwrite the other root although it has changes of its own.
     pub discard_changes: bool,
     /// Create the other root's filesystem anew in any case (also over a
     /// filesystem that is not this installation's ext4).
@@ -280,8 +282,8 @@ fn find_on_path(name: &str) -> std::result::Result<PathBuf, String> {
         .ok_or(searched)
 }
 
-/// `name` on `PATH`, or a refusal before anything was started or written.
-fn resolve(name: &str) -> Result<PathBuf> {
+/// `name` on `PATH` for `command`, or a refusal before anything was started or written.
+pub(crate) fn resolve(name: &str, command: &str) -> Result<PathBuf> {
     find_on_path(name).map_err(|searched| {
         let searched = if searched.split(':').any(|dir| dir.starts_with('/')) {
             format!("searched: {searched}")
@@ -289,7 +291,7 @@ fn resolve(name: &str) -> Result<PathBuf> {
             "PATH is empty".to_string()
         };
         refuse(format!(
-            "recab update needs '{name}' on PATH ({searched}). It is part of the base system; \
+            "{command} needs '{name}' on PATH ({searched}). It is part of the base system; \
 nothing was changed. Run it from a root shell whose PATH includes /usr/bin."
         ))
     })
@@ -651,8 +653,8 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     let (from, to) = (running.booted, running.other());
 
     let programs = Programs {
-        recupdate: resolve("recupdate")?,
-        recipe: resolve("recipe")?,
+        recupdate: resolve("recupdate", "recab update")?,
+        recipe: resolve("recipe", "recab update")?,
     };
     let os_name = running.target.os_name()?;
     let record = crate::other_record::read(&running)?;
@@ -717,8 +719,8 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     // that starts if the booted one fails.
     crate::proven::require_proven(&running)?;
 
-    // Rule 3: a root changed by hand is not overwritten.
-    let guarded = crate::other_record::guard(&running, options.discard_changes)?;
+    // Rule 3: a change that nothing writes again is not overwritten.
+    crate::guard::update(&running, options.discard_changes)?;
 
     if !checked.unfinished.is_empty() {
         report.note(&format!(
@@ -781,10 +783,13 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     crate::stop::check()?;
     copy_locked(
         &running,
-        &guarded.quiet_about_previous(),
-        options.fresh,
-        report.json,
-        false,
+        // The previous system goes by design: the booted root becomes it.
+        &Guarded::passed(),
+        CopyRun {
+            fresh: options.fresh,
+            quiet: report.json,
+            ..CopyRun::default()
+        },
     )?;
 
     report.step(
@@ -825,17 +830,12 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         .and_then(|()| running.esp.require_bootable(to))
         .map_err(|err| other_left(to, err))?;
     drop(boot);
-    let before = crate::other_record::read(&running)?;
-    let fingerprint = crate::other_record::fingerprint(point)?;
-    let record = crate::other_record::record(
+    let fingerprint = crate::other_record::record_written(
         &running,
-        before.as_ref(),
-        Some(Holds::Update),
+        Holds::Update,
         Some(fetched.serial),
-        Some(fingerprint.clone()),
-        false,
-    );
-    crate::other_record::write(&running, &record, Some(point)).map_err(|err| {
+    )
+    .map_err(|err| {
         classified(
             ErrorClass::PartialUpdate,
             format!(

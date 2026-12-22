@@ -6,6 +6,8 @@
 //!   read-write at [`OTHER_MOUNT`]. Changes are made there.
 //! - Which is which follows only from which root booted.
 //! - `copy` makes the other root a copy of the booted root.
+//! - `changes` says what each root has of its own since the last copy, and
+//!   `combine` brings both together in the other root.
 //! - `update` installs a release into the other root and picks it for the
 //!   next boot.
 //! - The boot loader's default is the root that last finished starting;
@@ -20,15 +22,20 @@
 //! the settings at boot.
 
 mod ab;
+mod base;
 mod boot;
 mod booted;
+mod changes;
+mod combine;
 mod compare;
 #[cfg(feature = "contracts")]
 pub mod contract;
+mod copy_when;
 mod entry;
 mod error;
 mod filesystem;
 mod fstab;
+mod guard;
 mod immutable;
 mod init;
 mod init_system;
@@ -40,6 +47,7 @@ mod other_record;
 mod package;
 mod passphrase;
 mod proven;
+mod receipt;
 mod runtime;
 mod settings;
 mod slot_b;
@@ -58,10 +66,18 @@ pub use ab::{
     boot_other, copy, keep, started, status, BootOther, Copied, CopyOptions, Kept, Started, Status,
     STATUS_SCHEMA_VERSION,
 };
+pub use changes::{
+    changes, Change, ChangeAction, ChangeKind, Changes, Relation, CHANGES_SCHEMA_VERSION,
+};
+pub use combine::{
+    combine, combine_plan, Clash, ClashSide, CombineItem, CombinePlan, Combined, Fate,
+    COMBINE_SCHEMA_VERSION,
+};
 pub use compare::{
     compare, compare_roots, ComparedSystem, Comparison, Difference, DifferenceKind, FolderSize,
     Same, COMPARISON_SCHEMA_VERSION,
 };
+pub use copy_when::{copy_if_due, copy_when, other_prepare, CopyMode, CopyWhen, Prepared};
 pub use distro_profile::InitSystem;
 pub use entry::{entry_name, layout_name, shipped_entry_name, ENTRIES_DIR};
 pub use error::{error_text, stable_exit_code, ErrorClass, ErrorPayload};

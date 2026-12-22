@@ -635,6 +635,16 @@ pub(crate) fn boundaries(roots: &[&Path]) -> Result<std::collections::BTreeSet<V
     Ok(found)
 }
 
+/// The bytes free on the filesystem `root` is on, the reserved ones left out.
+pub(crate) fn free_bytes(root: &Root) -> Result<u64> {
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: fstatvfs fills the buffer for an open descriptor.
+    if unsafe { libc::fstatvfs(root.0.as_raw_fd(), &mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize.max(1)))
+}
+
 pub(crate) fn flush(root: &Root) -> Result<()> {
     if unsafe { libc::syncfs(root.0.as_raw_fd()) } != 0 {
         return Err(std::io::Error::last_os_error()).context("flushing synchronized system");

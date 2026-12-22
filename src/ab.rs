@@ -16,14 +16,17 @@ use crate::init_system::{Health, Startup};
 use crate::installation::Installation;
 use crate::inventory::Inventory;
 use crate::other::OTHER_MOUNT;
-use crate::other_record::{Guarded, Holds, Writing};
+use crate::changes::{Change, Relation};
+use crate::copy_when::CopyWhen;
+use crate::guard::Guarded;
+use crate::other_record::{Holds, Overwrite, Writing};
 use crate::settings::{SavePoint, Saved, SetAside};
 use crate::sync::{SyncReport, Synchronization};
 use crate::target::{require_root, Target};
 use crate::Slot;
 
 /// The schema of [`Status`].
-pub const STATUS_SCHEMA_VERSION: u32 = 12;
+pub const STATUS_SCHEMA_VERSION: u32 = 13;
 
 /// The running system as an A/B installation.
 pub(crate) struct Running {
@@ -120,6 +123,19 @@ pub struct Status {
     pub settings_save_points: Vec<SavePoint>,
     /// What the next boot does with the stored settings.
     pub settings_requests: Vec<String>,
+    /// Which root has changes the other lacks, since the last copy.
+    pub relation: Relation,
+    /// The changes each root has of its own: programs and releases, and what
+    /// the last `recab changes` of this boot found changed by hand.
+    pub changes: Vec<Change>,
+    /// Both roots were read since the last write recab knows of, so
+    /// `changes` names every change made by hand.
+    pub by_hand_checked: bool,
+    /// Why the relation cannot be told or the other root is not whole, with
+    /// the way forward.
+    pub relation_note: Option<String>,
+    /// When the other root is made a copy again without being asked.
+    pub copy_when: CopyWhen,
     /// What the other root holds, as recorded.
     pub other_holds: Option<Holds>,
     /// The release the other root holds, when it holds an update.
@@ -161,6 +177,8 @@ pub fn status() -> Result<Status> {
     let record = crate::other_record::read(&running)?;
     let state = crate::proven::started_state(&running);
     let health = crate::proven::cached_health(&running);
+    let quick = crate::changes::quick(&running, record.as_ref())?;
+    let copy_when = crate::copy_when::when(&running, record.as_ref(), quick.relation)?;
     let boot_default = running.esp.default_slot()?;
     let encryption = match crate::other::device(running.record.uuid(running.booted))
         .ok()
@@ -186,6 +204,11 @@ pub fn status() -> Result<Status> {
         settings_saved: settings.saved,
         settings_save_points: settings.save_points,
         settings_requests: settings.requests,
+        relation: quick.relation,
+        changes: quick.changes,
+        by_hand_checked: quick.by_hand_checked,
+        relation_note: quick.note,
+        copy_when,
         other_holds: record.as_ref().and_then(|r| r.holds),
         other_serial: record.as_ref().and_then(|r| r.serial),
         other_recorded: record.as_ref().map(|r| r.written.clone()),
@@ -226,7 +249,7 @@ pub struct Copied {
 /// The flags of `recab copy`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CopyOptions {
-    /// Overwrite the other root although it was changed by hand.
+    /// Overwrite the other root although it has changes of its own.
     pub discard_changes: bool,
     /// Create the other root's filesystem anew in any case.
     pub fresh: bool,
@@ -242,31 +265,83 @@ fn say(quiet: bool, text: &str) {
 /// filesystem that is not this installation's ext4 is never reformatted
 /// without `--fresh`.
 ///
-/// First the guard: a root changed by hand since recab or Recipe last wrote
-/// it is not overwritten without `--discard-changes`. Then everything is
+/// First the guard: a root with changes the booted one lacks, or that cannot
+/// be compared, is not overwritten without `--discard-changes`. Then everything is
 /// read and checked before anything is written. Then the other root's boot
 /// entries are removed, the copy is made, and the entries are written
 /// back as the last step: a copy that did not finish cannot be started. An
 /// error about the booted root, or a copy that does not fit even a new
-/// filesystem, leaves the other root as it was. At the end the record says
-/// the other root holds a copy.
-pub fn copy(options: CopyOptions, quiet: bool) -> Result<Copied> {
+/// filesystem, leaves the other root as it was. The finished copy is the new
+/// base ([`crate::base`]), and at the end the record says the other root
+/// holds a copy. `events`: tell the steps on stderr.
+pub fn copy(options: CopyOptions, quiet: bool, events: bool) -> Result<Copied> {
     require_root("copy")?;
     let running = Running::read()?;
     let _lock = running.target.lock()?;
-    let guarded = crate::other_record::guard(&running, options.discard_changes)?;
-    let copied = copy_locked(&running, &guarded, options.fresh, quiet, true)?;
-    let point = Path::new(OTHER_MOUNT);
-    let before = crate::other_record::read(&running)?;
-    let record = crate::other_record::record(
-        &running,
-        before.as_ref(),
-        Some(Holds::Copy),
-        None,
-        Some(crate::other_record::fingerprint(point)?),
-        false,
-    );
-    crate::other_record::write(&running, &record, Some(point)).map_err(|err| {
+    crate::proven::require_proven(&running)?;
+    if events {
+        crate::stop::plan(&[
+            ("check", "Look at both systems"),
+            ("copy", "Copy the running system"),
+            ("boot", "Make the copy ready to start"),
+        ]);
+        crate::stop::step("check", "running");
+    }
+    let guarded = crate::guard::copy(&running, options.discard_changes)?;
+    let run = CopyRun {
+        fresh: options.fresh,
+        quiet,
+        events,
+        discard: options.discard_changes,
+        combine: false,
+    };
+    if events {
+        crate::stop::step("check", "done");
+    }
+    let copied = copy_recorded(&running, &guarded, run)?;
+    if events {
+        crate::stop::done();
+    }
+    Ok(copied)
+}
+
+/// How [`copy_locked`] runs.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CopyRun {
+    /// Create the other root's filesystem anew in any case.
+    pub fresh: bool,
+    pub quiet: bool,
+    /// Tell the step `copy` on stderr (and [`copy_recorded`] `boot`).
+    pub events: bool,
+    /// The other root's own changes are dropped on purpose.
+    pub discard: bool,
+    /// For `combine`, which has saved them.
+    pub combine: bool,
+}
+
+/// [`copy_locked`], then the boot entries and the record.
+pub(crate) fn copy_recorded(
+    running: &Running,
+    guarded: &Guarded,
+    run: CopyRun,
+) -> Result<Copied> {
+    let copied = copy_locked(running, guarded, run)?;
+    if run.events {
+        crate::stop::step("boot", "running");
+    }
+    let (from, to) = (copied.from, copied.to);
+    say(run.quiet, &format!("writing root {to}'s boot files on the ESP"));
+    running
+        .esp
+        .copy_slot(from, to, running.record.uuid(to))
+        .and_then(|()| running.esp.require_bootable(to))
+        .map_err(|err| {
+            classified(
+                ErrorClass::PartialUpdate,
+                format!("root {to} holds the copy, but its boot entries could not be written; run 'recab copy' again: {err:#}"),
+            )
+        })?;
+    crate::other_record::record_written(running, Holds::Copy, None).map_err(|err| {
         classified(
             ErrorClass::PartialUpdate,
             format!(
@@ -275,6 +350,10 @@ pub fn copy(options: CopyOptions, quiet: bool) -> Result<Copied> {
             ),
         )
     })?;
+    crate::changes::keep_same(running)?;
+    if run.events {
+        crate::stop::step("boot", "done");
+    }
     Ok(copied)
 }
 
@@ -291,16 +370,18 @@ enum Plan {
 /// and plan, refuse a foreign filesystem without `--fresh`, check the ESP
 /// has room for the boot files, remove the entries, write (creating the
 /// filesystem anew when what the other root holds stops the copy, at plan
-/// or at write time, once), apply the runtime policy to the other root,
-/// write the entries. The record is the caller's.
+/// or at write time, once), apply the runtime policy to the other root and
+/// write the base. The entries and the record are the caller's.
 pub(crate) fn copy_locked(
     running: &Running,
     guarded: &Guarded,
-    fresh: bool,
-    quiet: bool,
-    write_boot: bool,
+    run: CopyRun,
 ) -> Result<Copied> {
     crate::proven::require_proven(running)?;
+    let CopyRun { fresh, quiet, .. } = run;
+    if run.events {
+        crate::stop::step("copy", "running");
+    }
     let (from, to) = (running.booted, running.other());
     let mut notes = Vec::new();
     if guarded.previous {
@@ -358,6 +439,8 @@ pub(crate) fn copy_locked(
             &format!("reading the booted root {from} at {}", source.display()),
         );
         let desired = Inventory::capture(&source, &boundaries)?;
+        // As the booted root has it; the copy gets its own slot files.
+        let booted_files = desired.clone();
         let prepared = Synchronization::prepare(
             &source,
             desired,
@@ -434,9 +517,9 @@ pub(crate) fn copy_locked(
         // The last moment a stop leaves everything as it was: the overwrite
         // begins right after this.
         crate::stop::check()?;
-        Ok((prepared, plan))
+        Ok((prepared, plan, booted_files))
     })();
-    let (prepared, plan) = match checked {
+    let (prepared, plan, booted_files) = match checked {
         Ok(checked) => checked,
         Err(err) => {
             if mounted_here {
@@ -447,7 +530,14 @@ pub(crate) fn copy_locked(
     };
 
     crate::proven::forget_health();
-    crate::other_record::begin_overwrite(running)?;
+    let why = crate::other_record::begin_overwrite(
+        running,
+        match run {
+            CopyRun { combine: true, .. } => Overwrite::Combine,
+            CopyRun { discard: true, .. } => Overwrite::Discard,
+            _ => Overwrite::Copy,
+        },
+    )?;
     running.esp.remove_entry(to)?;
     // From here root `to` has no boot entry: any failure leaves it
     // half-written and unbootable, with the booted root untouched.
@@ -478,11 +568,8 @@ pub(crate) fn copy_locked(
             quiet,
             &format!("copying root {from} to root {to} at {OTHER_MOUNT}"),
         );
-        let report = match sync.apply() {
-            Ok(report) => {
-                sync.verify(point)?;
-                report
-            }
+        let (report, copy) = match sync.apply() {
+            Ok(report) => (report, sync.verify(point)?),
             Err(err)
                 if recreated_because.is_none()
                     && destination_cause(&err) == Some(DestinationCause::Contents) =>
@@ -492,26 +579,31 @@ pub(crate) fn copy_locked(
                     format!("{err:#}; root {to} is half-written, so it is made anew and copied again");
                 let again = recreate(&reason)?;
                 let report = again.apply()?;
-                again.verify(point)?;
+                let copy = again.verify(point)?;
                 recreated_because = Some(reason);
-                report
+                (report, copy)
             }
             Err(err) => return Err(err),
         };
-        if write_boot {
-            for note in crate::runtime::apply_to_other(point) {
-                say(quiet, &note);
-                notes.push(note);
-            }
-            say(quiet, &format!("writing root {to}'s boot files on the ESP"));
-            running.esp.copy_slot(from, to, &to_uuid).map_err(|err| {
-                classified(
-                    ErrorClass::PartialUpdate,
-                    format!("root {to} holds the copy, but its boot entries could not be written; run 'recab copy' again: {err:#}"),
-                )
-            })?;
-            running.esp.require_bootable(to)?;
+        for note in crate::runtime::apply_to_other(point) {
+            say(quiet, &note);
+            notes.push(note);
         }
+        crate::filesystem::flush(&crate::filesystem::Root::open(point)?)?;
+        crate::base::write(
+            &running.target.state_dir,
+            crate::base::Copy {
+                source: &source,
+                from,
+                from_files: booted_files,
+                to_files: Inventory::capture_with_known(
+                    point,
+                    prepared.boundaries(),
+                    Some(&copy.known()),
+                )?,
+                discarded: why == Overwrite::Discard,
+            },
+        )?;
         Ok((report, recreated_because))
     })();
     let (report, recreated_because) = written.map_err(|err| {
@@ -531,6 +623,9 @@ pub(crate) fn copy_locked(
     })?;
     if let Some(reason) = &recreated_because {
         notes.push(format!("root {to}'s filesystem was created anew: {reason}"));
+    }
+    if run.events {
+        crate::stop::step("copy", "done");
     }
     Ok(Copied {
         from,
@@ -557,9 +652,10 @@ pub struct BootOther {
 
 /// Pick the other root for the next boot only (`cancel`: clear the pick).
 /// Unless `unchecked`, the other root's checks run first and any problem
-/// refuses. A machine whose firmware variables cannot be changed gets the
+/// refuses. Unless `older`, a root that lacks changes of the booted one is
+/// refused too ([`crate::guard::boot_other`]). A machine whose firmware variables cannot be changed gets the
 /// boot-menu way as a BackendUnavailable error.
-pub fn boot_other(cancel: bool, unchecked: bool) -> Result<BootOther> {
+pub fn boot_other(cancel: bool, unchecked: bool, older: bool) -> Result<BootOther> {
     require_root("boot-other")?;
     let running = Running::read()?;
     let _lock = running.target.lock()?;
@@ -588,6 +684,10 @@ pub fn boot_other(cancel: bool, unchecked: bool) -> Result<BootOther> {
         }
         notes = health.notes;
     }
+    if !older {
+        require_entry(&running)?;
+        notes.extend(crate::guard::boot_other(&running)?);
+    }
     match pick_other(&running)? {
         Picked::Next(slot) => Ok(BootOther {
             schema_version: 1,
@@ -607,21 +707,31 @@ pub(crate) enum Picked {
     ChooseInMenu(String),
 }
 
-/// Pick the other root for the next boot only, with the recab lock already
-/// held by the caller. Refuses when its entry or a file it loads is missing:
-/// there is nothing to start. The health checks are the caller's.
-pub(crate) fn pick_other(running: &Running) -> Result<Picked> {
+/// Refuse when the other root has no complete boot entry.
+fn require_entry(running: &Running) -> Result<()> {
     let other = running.other();
     if running.esp.entry(Some(other))?.is_none() {
-        return Err(refuse(format!(
-            "root {other} has no boot entry because a copy into it did not finish; run 'recab copy' to finish it"
-        )));
+        let record = crate::other_record::read(running)?;
+        let why = match crate::changes::half_written(record.as_ref()) {
+            Some(half) => half.text(other),
+            None => "Run 'recab copy' to write it.".to_string(),
+        };
+        return Err(refuse(format!("root {other} has no boot entry. {why}")));
     }
     if let Some(missing) = running.esp.missing_boot_file(other)? {
         return Err(refuse(format!(
             "root {other}'s entry loads '{missing}', which is missing; run 'recab copy' to give it the booted root's boot files"
         )));
     }
+    Ok(())
+}
+
+/// Pick the other root for the next boot only, with the recab lock already
+/// held by the caller. Refuses when its entry or a file it loads is missing:
+/// there is nothing to start. The health checks are the caller's.
+pub(crate) fn pick_other(running: &Running) -> Result<Picked> {
+    require_entry(running)?;
+    let other = running.other();
     let menu = |why: String| -> Result<Picked> {
         Ok(Picked::ChooseInMenu(format!(
             "the firmware variables cannot be changed here ({why}). To start root {other} once: restart, and choose '{}' in the boot menu (it shows for 5 seconds; press any key to stop the timer). If root {other} finishes starting, it becomes the default.",
@@ -680,7 +790,8 @@ pub struct Started {
 /// - Otherwise (shutting down) change nothing.
 ///
 /// Then, whatever the verdict, the entries are put in order and the other
-/// root's checks run once.
+/// root's checks run once. After a good start a copy that is due
+/// (`recab copy-when days`) is made.
 ///
 /// A boot from a shipped-settings entry (`recab.settings=temporary` on the
 /// kernel command line) is a recovery boot: it only reports how startup
@@ -728,7 +839,7 @@ pub fn started(timeout: Duration) -> Result<Started> {
         let _ = write_started_state(&finished(state(verdict), &result.health));
         return Ok(result);
     }
-    let _lock = running.target.lock()?;
+    let lock = running.target.lock()?;
     // `recab keep` may have run while startup ran.
     let kept = crate::proven::started_state(&running).is_some_and(|s| s.kept);
     match running.esp.reconcile_entries(running.booted) {
@@ -869,6 +980,26 @@ pub fn started(timeout: Duration) -> Result<Started> {
         ),
     }
     check_other_once(&running);
+    // A combine that finished and was cut off before it removed what it saved.
+    let combining = crate::other_record::read(&running)?
+        .is_some_and(|record| record.overwriting == Some(Overwrite::Combine));
+    if !combining {
+        if let Err(err) = crate::combine::forget(&running) {
+            eprintln!("recab: warning: {err:#}");
+        }
+    }
+    drop(lock);
+    if matches!(verdict.verdict.as_str(), "default" | "made_default") {
+        crate::stop::arm_signals();
+        match crate::copy_when::copy_if_due() {
+            Ok(done) => {
+                if let Some(note) = done.note {
+                    eprintln!("recab: {note}");
+                }
+            }
+            Err(err) => eprintln!("recab: warning: the copy that is due was not made: {err:#}"),
+        }
+    }
     Ok(result)
 }
 

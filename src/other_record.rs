@@ -1,6 +1,4 @@
-//! What the other root holds (`/var/lib/recab/other.json`) and the guard
-//! that keeps `copy` and `update` from overwriting a root someone changed by
-//! hand.
+//! What the other root holds (`/var/lib/recab/other.json`).
 //!
 //! - `holds`: `copy` after `recab copy`, `update` (with `serial`) after
 //!   `recab update`, `previous` when `recab started` made the booted root the
@@ -25,6 +23,10 @@
 //!   Absent from the file when not set. [`set_writing`] sets it; every
 //!   record built by [`record`] (copy, update, `other-written`, `started`)
 //!   has it cleared; [`Writing::interrupted`] tells a stopped write.
+//!
+//! - `overwriting`: why recab overwrites the root (`copy`, `discard`,
+//!   `combine`): set before the first write, gone with the record of the
+//!   finished root. While it is there the root is half-written.
 //!
 //! recab alone writes the file, under its lock, by rename. Fields it does
 //! not know are kept. After writing it reads the file and the root again: a
@@ -102,6 +104,19 @@ impl Writing {
     }
 }
 
+/// Why the other root is being overwritten (`other.json` `overwriting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Overwrite {
+    /// `copy` or `update`.
+    Copy,
+    /// `copy --discard-changes`. A copy that finishes it later still says
+    /// that the changes were dropped on purpose.
+    Discard,
+    /// `combine`, whose saved plan counts now ([`crate::combine`]).
+    Combine,
+}
+
 /// `/var/lib/recab/other.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Record {
@@ -118,12 +133,15 @@ pub(crate) struct Record {
     /// A Recipe write that began and was not recorded as finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writing: Option<Writing>,
+    /// The root is half-written: an overwrite began and did not finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overwriting: Option<Overwrite>,
     /// Fields of later recab versions, kept as they are.
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
-fn path(running: &Running) -> PathBuf {
+pub(crate) fn path(running: &Running) -> PathBuf {
     running.target.state_dir.join(RECORD)
 }
 
@@ -163,6 +181,7 @@ pub(crate) fn record(
         fingerprint,
         changed_by_hand,
         writing: None,
+        overwriting: None,
         rest: before.map(|b| b.rest.clone()).unwrap_or_default(),
     }
 }
@@ -204,14 +223,40 @@ pub(crate) fn write(running: &Running, record: &Record, root: Option<&Path>) -> 
 /// `holds`, the fingerprint and `writing` are cleared, and so is the hand-change flag,
 /// which the guard has passed or `--discard-changes` overrode. A run that
 /// stops from here leaves a record that guards nothing; the root is
-/// half-written and has no boot entry.
-pub(crate) fn begin_overwrite(running: &Running) -> Result<()> {
+/// half-written and has no boot entry. What an unfinished `combine` saved is
+/// given up, unless this is `combine`. Returns why, with a dropping copy
+/// that did not finish taken into account.
+pub(crate) fn begin_overwrite(running: &Running, why: Overwrite) -> Result<Overwrite> {
     let before = read(running)?;
-    write(
+    let why = match before.as_ref().and_then(|before| before.overwriting) {
+        Some(Overwrite::Discard) if why == Overwrite::Copy => Overwrite::Discard,
+        _ => why,
+    };
+    let mut after = record(running, before.as_ref(), None, None, None, false);
+    after.overwriting = Some(why);
+    write(running, &after, None)?;
+    if why != Overwrite::Combine {
+        crate::combine::forget(running)?;
+    }
+    Ok(why)
+}
+
+/// Record that the other root is whole again and holds `holds`, with its
+/// fingerprint now, which is returned.
+pub(crate) fn record_written(running: &Running, holds: Holds, serial: Option<u64>) -> Result<String> {
+    let point = Path::new(crate::other::OTHER_MOUNT);
+    let before = read(running)?;
+    let print = fingerprint(point)?;
+    let after = record(
         running,
-        &record(running, before.as_ref(), None, None, None, false),
-        None,
-    )
+        before.as_ref(),
+        Some(holds),
+        serial,
+        Some(print.clone()),
+        false,
+    );
+    write(running, &after, Some(point))?;
+    Ok(print)
 }
 
 /// Record that process `pid` begins writing into the other root (the
@@ -320,56 +365,6 @@ fn walk(dir: &std::fs::File, prefix: &[u8], device: u64, hash: &mut Sha256) -> R
     Ok(())
 }
 
-/// The refusal of a hand-changed other root (exit 21).
-fn changed_refusal(record: &Record) -> anyhow::Error {
-    refuse(format!(
-        "Root {} was changed after recab or Recipe last wrote it (recorded {}). 'recab compare' lists the differences. '--discard-changes' overwrites root {}.",
-        record.slot, record.written, record.slot
-    ))
-}
-
-/// Proof that the hand-change guard ran (or was overridden) under the lock
-/// before anything was planned, removed or recreated.
-pub(crate) struct Guarded {
-    /// The other root holds the previous system: after the overwrite there
-    /// is none to start.
-    pub previous: bool,
-}
-
-/// The guard of `copy` and `update`, with the lock held: refuse (exit 21)
-/// when the record says the other root holds a copy or an update and it
-/// was changed by hand (the flag, or its fingerprint differs).
-/// `discard_changes` overrides. No record: nothing to check.
-pub(crate) fn guard(running: &Running, discard_changes: bool) -> Result<Guarded> {
-    let Some(record) = read(running)? else {
-        return Ok(Guarded { previous: false });
-    };
-    let previous = record.holds == Some(Holds::Previous);
-    if discard_changes || !matches!(record.holds, Some(Holds::Copy | Holds::Update)) {
-        return Ok(Guarded { previous });
-    }
-    if record.changed_by_hand {
-        return Err(changed_refusal(&record));
-    }
-    // An interrupted Recipe write explains a different fingerprint; the
-    // overwrite is the way out of it.
-    if record
-        .writing
-        .as_ref()
-        .is_some_and(|writing| writing.interrupted(std::process::id()))
-    {
-        return Ok(Guarded { previous });
-    }
-    if let Some(recorded) = &record.fingerprint {
-        if let Some(now) = current_fingerprint(running)? {
-            if &now != recorded {
-                return Err(changed_refusal(&record));
-            }
-        }
-    }
-    Ok(Guarded { previous })
-}
-
 /// The other root's fingerprint where it is mounted, else mounted
 /// read-only for this call; `None` when it cannot be mounted (then there is
 /// nothing to read and nothing a copy could lose by reading).
@@ -451,7 +446,7 @@ pub fn other_check(pid: Option<u32>, by: Option<String>) -> Result<OtherRecorded
         match &before.writing {
             Some(writing) if differs && writing.interrupted(pid) => {
                 note = Some(format!(
-                    "A Recipe write into root {} was interrupted (started {}); what it wrote stays, and 'recab copy' overwrites it.",
+                    "A Recipe write into root {} was interrupted (started {}); what it wrote stays; this change finishes it first.",
                     before.slot, writing.since
                 ));
             }
@@ -466,7 +461,7 @@ pub fn other_check(pid: Option<u32>, by: Option<String>) -> Result<OtherRecorded
         }
         if after.as_ref().is_some_and(|r| r.changed_by_hand) {
             note = Some(format!(
-                "Root {} was changed by hand since {}; that change stays, and 'recab copy' will ask before it overwrites it",
+                "Root {} was changed by hand since {}; that change stays, and 'recab copy' does not overwrite it unless you say so",
                 before.slot, before.written
             ));
         }
@@ -502,7 +497,7 @@ pub fn other_written() -> Result<OtherRecorded> {
             crate::other::OTHER_MOUNT
         ))
     })?;
-    let after = record(
+    let mut after = record(
         &running,
         before.as_ref(),
         before.as_ref().and_then(|r| r.holds),
@@ -510,15 +505,8 @@ pub fn other_written() -> Result<OtherRecorded> {
         Some(fingerprint(&point)?),
         before.as_ref().is_some_and(|r| r.changed_by_hand),
     );
+    // Recipe also writes for a release or a combine that is not finished.
+    after.overwriting = before.as_ref().and_then(|r| r.overwriting);
     write(&running, &after, Some(&point))?;
     Ok(recorded(&running, Some(&after), None))
-}
-
-impl Guarded {
-    /// The same proof without the previous-system line: `update` overwrites
-    /// the previous system by design, and the booted root becomes the
-    /// previous one once the updated root starts.
-    pub(crate) fn quiet_about_previous(&self) -> Guarded {
-        Guarded { previous: false }
-    }
 }

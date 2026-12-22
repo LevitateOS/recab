@@ -13,8 +13,11 @@
 //! [`ErrorClass::Stopped`] class (exit 23), after its cleanup (unmounts, the
 //! lock released by dropping, its own children signalled). Short parts that
 //! must finish once begun hold no check, so a stop asked there takes effect
-//! after them. Without the flag nothing changes: the latch stays unset and
-//! every check passes.
+//! after them. A command that another program stops with a signal arms only
+//! that ([`arm_signals`]). Without either the latch stays unset and every
+//! check passes.
+//!
+//! The steps and progress a long run tells its front end are written here too.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -22,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::error::{ErrorClass, classified};
 
 /// What a stopped command fails with.
-pub(crate) const MESSAGE: &str = "stopped: the window that started it asked it to stop";
+pub(crate) const MESSAGE: &str = "stopped: what started it asked it to stop";
 
 static STOPPED: AtomicBool = AtomicBool::new(false);
 /// The pid of the child running now, if any (`update`'s fetch and apply
@@ -58,14 +61,10 @@ extern "C" fn interrupt(_signal: libc::c_int) {
     latch();
 }
 
-/// Start the contract: SIGINT and SIGTERM set the latch instead of ending
-/// the process at once, and the closed standard input sets it too. At most
-/// one watcher runs per process; install once, before the command runs.
-pub fn arm() {
-    static ARMED: AtomicBool = AtomicBool::new(false);
-    if ARMED.swap(true, Ordering::Relaxed) {
-        return;
-    }
+/// SIGINT and SIGTERM set the latch instead of ending the process at once:
+/// for a command another program runs and stops by a signal (`other-prepare`,
+/// which Recipe runs; `copy --if-due`, which a service runs).
+pub fn arm_signals() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = interrupt as *const () as usize;
@@ -78,6 +77,17 @@ pub fn arm() {
             return;
         }
     }
+}
+
+/// Start the contract: the signals of [`arm_signals`] set the latch, and the
+/// closed standard input sets it too. At most one watcher runs per process;
+/// install once, before the command runs.
+pub fn arm() {
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    if ARMED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    arm_signals();
     let _ = std::thread::Builder::new()
         .name("stop-on-stdin-close".into())
         .spawn(|| {
@@ -118,10 +128,30 @@ pub(crate) fn emit(text: &str) {
 }
 
 /// One line of a front-end event stream on stderr (`--machine-events`).
-pub(crate) fn tell(event: serde_json::Value) {
+fn tell(event: serde_json::Value) {
     if writeln!(std::io::stderr(), "{event}").is_err() {
         latch();
     }
+}
+
+/// The steps a run is about to take, each `[id, what it does]`.
+pub(crate) fn plan(steps: &[(&str, &str)]) {
+    tell(serde_json::json!({"event": "plan", "steps": steps}));
+}
+
+/// Step `id` of the [`plan`] is `running` or `done`.
+pub(crate) fn step(id: &str, status: &str) {
+    tell(serde_json::json!({"event": "step", "step": id, "status": status}));
+}
+
+/// A line another program said, for the front end's log.
+pub(crate) fn line(text: &str) {
+    tell(serde_json::json!({"event": "output", "line": text}));
+}
+
+/// The run ended well.
+pub(crate) fn done() {
+    tell(serde_json::json!({"event": "done"}));
 }
 
 /// One line on stdout that never panics (`recab update --json` lines): a

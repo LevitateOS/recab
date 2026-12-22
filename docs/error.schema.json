@@ -25,7 +25,7 @@
         },
         {
           "const": "stopped",
-          "description": "The window that started the change asked it to stop\n(`--stop-on-stdin-close`): nothing after the last safe point changed.",
+          "description": "What started the change asked it to stop (`--stop-on-stdin-close`, or\na signal): nothing after the last safe point changed.",
           "type": "string"
         }
       ]
