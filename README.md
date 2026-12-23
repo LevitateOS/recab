@@ -1,14 +1,17 @@
 # recab
 
 recab is the safety net for a computer that an AI agent administers. Give an agent
-the root tasks of an operating system and it will get something wrong one day. So
-the system exists twice: the agent changes the copy you are not using, and if it
-breaks that copy, you go back to the one that worked. Updates and changes you make
-by hand use the same net.
+the root tasks of an operating system and it will get something wrong one day, so
+its mistakes must be undoable. The installation has two root partitions, A and B.
+The one that is running is locked; the agent changes the other one, and you restart
+into it. If it is broken, you go back to the root you came from. Updates and changes
+you make by hand use the same net.
 
-The net covers the system, not everything on the disk. Both copies share `/home`
-and the settings in `/etc`: a bad setting is undone with `recab settings`, and
-deleted documents only with a backup.
+The net covers the system, not everything on the disk. Only the root filesystem
+exists twice. Both roots share `/var`, `/home` and the settings in `/etc`: a bad
+setting is undone with `recab settings`, and deleted documents only with a backup.
+Apps you install for yourself live in your own store in your home folder: they need
+no change to a root and no restart.
 
 recab manages the two root filesystems of an A/B installation, root A and
 root B. [REQUIREMENTS.md](REQUIREMENTS.md) is the contract. It is in the base
@@ -26,6 +29,27 @@ commands refuse and name `recupdate apply` instead.
   the previous root. A root that finishes starting with a service failing
   that worked on the default root is held back: it keeps running, but the
   next start goes back, unless you run `recab keep`.
+
+## One change, from start to finish
+
+Root A is running and is the default.
+
+1. `recab copy` makes root B a copy of root A, so the change starts from the system
+   you are running now. It is not needed when B already is that copy, as it is right
+   after installation.
+2. The agent, or you, changes root B. Root A keeps running, untouched.
+3. `recab boot-other` and a restart start root B, once.
+4. If B does not finish starting, the computer goes back to A. If B finishes and
+   nothing newly fails, B becomes the default. B is now locked and A is unlocked.
+5. Root A still holds the previous system. As long as it does, it is the way back:
+   `recab boot-other` and a restart.
+6. You decide when to give that up: `recab copy` makes A a copy of B. Do it at once,
+   after B has proved itself for a while, or just before the next change. After it
+   the previous system is gone, and both roots hold the current one. `recab update`
+   makes the same copy before it installs a release.
+
+So the other root is not a permanent spare: it is the previous system until you
+copy, a copy of the running one after that, and the next system once it is changed.
 
 ## Using it
 
