@@ -377,7 +377,10 @@ belongs to the root that has it.
   is, so a change that keeps size and modification time is found.
 - `copy`, `update` (at its copy), `combine` (at its copy) and `init` write
   it. The manifest is on disk before `base.json` names it, and a copy that
-  did not finish keeps the old base.
+  did not finish keeps the old base. A file somebody changes in the other root
+  while it is copied, after the copy was verified, is in the base as it was
+  copied: the copy says so, `status` does not call it checked, and the next
+  check lists it as changed by hand.
 - `discarded_before` in it is when changes were last dropped with
   `--discard-changes`; every later base carries it over. Recipe does not
   write again what it recorded before that time.

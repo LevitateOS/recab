@@ -5,7 +5,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::ab::{copy_recorded, CopyRun, Running};
+use crate::ab::{changed_meanwhile, copy_recorded, CopyRun, Fresh, Running};
 use crate::changes::{Half, Quick, Relation};
 use crate::error::{error_class, refuse, ErrorClass};
 use crate::other_record::{Holds, Record};
@@ -132,18 +132,23 @@ fn copy_behind(running: &Running, record: Option<&Record>) -> Result<Prepared> {
         quiet: true,
         ..CopyRun::default()
     };
-    copy_recorded(running, &crate::guard::Guarded::passed(), run)?;
-    let note = if record.is_some_and(|record| record.overwriting.is_some()) {
+    let (_, fresh) = copy_recorded(running, &crate::guard::Guarded::passed(), run)?;
+    let mut note = if record.is_some_and(|record| record.overwriting.is_some()) {
         format!("The last copy to root {other} did not finish, so it was made again.")
     } else {
         format!(
             "Root {other} was behind root {booted}, so it was made a copy of it first. The older system it held is gone."
         )
     };
+    let mut relation = Relation::Same;
+    if matches!(fresh, Fresh::Changed) {
+        relation = Relation::Ahead;
+        note.push_str(&format!(" But {}.", changed_meanwhile(other)));
+    }
     Ok(Prepared {
         schema_version: 1,
         copied: true,
-        relation: Relation::Same,
+        relation,
         note: Some(note),
     })
 }

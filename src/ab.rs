@@ -310,7 +310,7 @@ pub fn copy(options: CopyOptions, quiet: bool, events: bool) -> Result<Copied> {
     if events {
         crate::stop::step("check", "done");
     }
-    let copied = copy_recorded(&running, &guarded, run)?;
+    let (copied, _) = copy_recorded(&running, &guarded, run)?;
     if events {
         crate::stop::done();
     }
@@ -331,13 +331,22 @@ pub(crate) struct CopyRun {
     pub combine: bool,
 }
 
+/// The other root right after a copy.
+pub(crate) enum Fresh {
+    /// Nobody else wrote into it. The mark is of when the base was read.
+    Same(Option<Mark>),
+    /// Somebody changed files in it meanwhile. The base has them as they were
+    /// copied, so a check lists them.
+    Changed,
+}
+
 /// [`copy_locked`], then the boot entries and the record.
 pub(crate) fn copy_recorded(
     running: &Running,
     guarded: &Guarded,
     run: CopyRun,
-) -> Result<Copied> {
-    let (copied, mark) = copy_locked(running, guarded, run)?;
+) -> Result<(Copied, Fresh)> {
+    let (copied, fresh) = copy_locked(running, guarded, run)?;
     if run.events {
         crate::stop::step("boot", "running");
     }
@@ -362,11 +371,18 @@ pub(crate) fn copy_recorded(
             ),
         )
     })?;
-    crate::changes::keep_same(running, mark)?;
+    // Changed: nothing is kept, so status does not say it was checked.
+    if let Fresh::Same(mark) = &fresh {
+        crate::changes::keep_same(running, mark.clone())?;
+    }
     if run.events {
         crate::stop::step("boot", "done");
     }
-    Ok(copied)
+    Ok((copied, fresh))
+}
+
+pub(crate) fn changed_meanwhile(to: Slot) -> String {
+    format!("files in root {to} were changed while it was copied; they were left as they are, and 'recab changes' lists them")
 }
 
 /// What the read-only look at the other root decided.
@@ -384,12 +400,12 @@ enum Plan {
 /// filesystem anew when what the other root holds stops the copy, at plan
 /// or at write time, once), apply the runtime policy to the other root and
 /// write the base. The entries and the record are the caller's. Also returns
-/// the mark of the other root as the base has it.
+/// whether somebody else wrote into the other root meanwhile.
 pub(crate) fn copy_locked(
     running: &Running,
     guarded: &Guarded,
     run: CopyRun,
-) -> Result<(Copied, Option<Mark>)> {
+) -> Result<(Copied, Fresh)> {
     crate::proven::require_proven(running)?;
     let CopyRun { fresh, quiet, .. } = run;
     if run.events {
@@ -554,7 +570,7 @@ pub(crate) fn copy_locked(
     running.esp.remove_entry(to)?;
     // From here root `to` has no boot entry: any failure leaves it
     // half-written and unbootable, with the booted root untouched.
-    let written = (|| -> Result<(SyncReport, Option<String>, Option<Mark>)> {
+    let written = (|| -> Result<(SyncReport, Option<String>, Fresh)> {
         let recreate = |reason: &str| -> Result<Synchronization> {
             say(
                 quiet,
@@ -604,23 +620,30 @@ pub(crate) fn copy_locked(
         }
         crate::filesystem::flush(&crate::filesystem::Root::open(point)?)?;
         let mark = Mark::take(point);
+        let now = Inventory::capture_with_known(
+            point,
+            prepared.boundaries(),
+            Some(&copy.known()),
+        )?;
+        let clock = crate::runtime::clock_without_block(&source)?;
+        let (to_files, changed) = crate::changes::as_copied(copy, now, clock.as_deref());
         crate::base::write(
             &running.target.state_dir,
             crate::base::Copy {
                 source: &source,
                 from,
                 from_files: booted_files,
-                to_files: Inventory::capture_with_known(
-                    point,
-                    prepared.boundaries(),
-                    Some(&copy.known()),
-                )?,
+                to_files,
                 discarded: why == Overwrite::Discard,
             },
         )?;
-        Ok((report, recreated_because, mark))
+        let fresh = match changed {
+            true => Fresh::Changed,
+            false => Fresh::Same(mark),
+        };
+        Ok((report, recreated_because, fresh))
     })();
-    let (report, recreated_because, mark) = written.map_err(|err| {
+    let (report, recreated_because, fresh) = written.map_err(|err| {
         // A stop asked mid-copy is not a half-written root to describe: the
         // `stopped` class travels on, and the front end says "Stopped".
         if error_class(&err) == Some(ErrorClass::PartialUpdate)
@@ -638,6 +661,11 @@ pub(crate) fn copy_locked(
     if let Some(reason) = &recreated_because {
         notes.push(format!("root {to}'s filesystem was created anew: {reason}"));
     }
+    if matches!(fresh, Fresh::Changed) {
+        let line = changed_meanwhile(to);
+        crate::stop::emit(&format!("recab: {line}"));
+        notes.push(line);
+    }
     if run.events {
         crate::stop::step("copy", "done");
     }
@@ -650,7 +678,7 @@ pub(crate) fn copy_locked(
         notes,
         report,
     };
-    Ok((copied, mark))
+    Ok((copied, fresh))
 }
 
 /// What `recab boot-other --json` prints.

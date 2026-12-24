@@ -38,7 +38,7 @@ const RETIRED_DROPINS: &[&str] = &["systemd-sysusers.service", "sshd-keygen@.ser
 /// again; the clock's drift file is a setting now.
 const RETIRED_CLOCK: &str = "# recab immutable clock\nclock_adjfile=\"NO\"\n";
 const RETIRED_CLOCK_MARK: &str = "# recab immutable clock";
-const HWCLOCK: &str = "etc/conf.d/hwclock";
+pub(crate) const HWCLOCK: &str = "etc/conf.d/hwclock";
 
 fn dropin(unit: &str) -> String {
     format!("etc/systemd/system/{unit}.d/90-recab-immutable.conf")
@@ -275,6 +275,15 @@ fn init_of(root: &Path) -> Result<InitSystem> {
         }
     }
     Err(refuse(format!("'{}' has no os-release", root.display())))
+}
+
+/// The content hash [`HWCLOCK`] has in a copy of the root at `root` when the
+/// policy cut recab's old block out of it; `None` when there is none.
+pub(crate) fn clock_without_block(root: &Path) -> Result<Option<String>> {
+    let text = Root::open(root)?.optional_text(Path::new(HWCLOCK))?;
+    Ok(text.filter(|text| text.contains(RETIRED_CLOCK)).map(|text| {
+        crate::inventory::digest(text.replacen(RETIRED_CLOCK, "", 1).as_bytes())
+    }))
 }
 
 /// Apply the policy, retired list included, to the other root at `root`

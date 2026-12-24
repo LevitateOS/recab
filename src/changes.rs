@@ -407,6 +407,59 @@ fn kept_by_tools(path: &str, node: &Node) -> bool {
             && node.link.as_deref() == Some(crate::runtime::NM_RESOLV.as_bytes()))
 }
 
+/// The files of a finished copy, for its base: `now`, read after recab wrote
+/// its own files into the copy that was verified as `verified`. What differs
+/// otherwise somebody else wrote meanwhile. It stays in the base as verified,
+/// so the next check lists it as changed by hand; `true` when there is any.
+/// `clock`: [`crate::runtime::clock_without_block`] of the booted root.
+pub(crate) fn as_copied(
+    verified: Inventory,
+    now: Inventory,
+    clock: Option<&str>,
+) -> (Inventory, bool) {
+    let version = now.version;
+    let mut pairs: BTreeMap<Vec<u8>, (Option<Node>, Option<Node>)> = BTreeMap::new();
+    for node in verified.entries {
+        let path = node.path.clone();
+        pairs.entry(path).or_default().0 = Some(node);
+    }
+    for node in now.entries {
+        let path = node.path.clone();
+        pairs.entry(path).or_default().1 = Some(node);
+    }
+    let recabs = |path: &[u8], node: &Node| {
+        kept_by_tools(&String::from_utf8_lossy(path), node)
+            || (path == crate::runtime::HWCLOCK.as_bytes()
+                && node.kind == "file"
+                && node.mode == 0o644
+                && clock.is_some()
+                && node.content.as_deref() == clock)
+    };
+    // Folders that came or went with a file of recab's.
+    let mut with_recabs: HashSet<Vec<u8>> = HashSet::new();
+    for (path, pair) in &pairs {
+        if let (Some(node), None) | (None, Some(node)) = pair {
+            if recabs(path, node) {
+                with_recabs.extend(above(path).map(<[u8]>::to_vec));
+            }
+        }
+    }
+    let mut changed = false;
+    let mut entries = Vec::new();
+    for (path, (was, is)) in pairs {
+        let copied = match (&was, &is) {
+            (Some(was), Some(is)) => same(was, is) || recabs(&path, was) || recabs(&path, is),
+            (Some(node), None) | (None, Some(node)) => {
+                recabs(&path, node) || (node.kind == "dir" && with_recabs.contains(&path))
+            }
+            (None, None) => true,
+        };
+        changed |= !copied;
+        entries.extend(if copied { is } else { was });
+    }
+    (Inventory { version, entries }, changed)
+}
+
 pub(crate) fn at_or_below(path: &[u8], folder: &[u8]) -> bool {
     path.strip_prefix(folder)
         .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
