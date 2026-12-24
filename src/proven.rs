@@ -427,12 +427,12 @@ fn e2fsck_clean(device: &Path) -> Fsck {
                     None => Fsck::Errors(-1),
                 };
             }
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if crate::stop::is_stopped() || Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Fsck::TimedOut;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => return Fsck::Errors(-1),
         }
     }

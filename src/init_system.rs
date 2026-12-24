@@ -13,7 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::target::Target;
@@ -105,8 +105,8 @@ impl Health {
 
 /// The word `state` takes when the deadline passed.
 const TIMED_OUT: &str = "timed out";
-/// How often an init's progress is looked at while waiting.
-const POLL: Duration = Duration::from_millis(250);
+/// How often OpenRC startup progress is looked at while waiting.
+const POLL: Duration = Duration::from_millis(25);
 
 /// Wait until startup of the system `target` runs finished, at most
 /// `timeout`, and name what failed.
@@ -144,14 +144,30 @@ impl std::fmt::Display for AssessmentTimeout {
 }
 impl std::error::Error for AssessmentTimeout {}
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+static CANCEL_PIPE_RD: AtomicI32 = AtomicI32::new(-1);
+static CANCEL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+
 extern "C" fn cancel_assessment(_: libc::c_int) {
     CANCELLED.store(true, Ordering::Relaxed);
+    let fd = CANCEL_PIPE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = [1u8];
+        unsafe {
+            libc::write(fd, b.as_ptr().cast(), 1);
+        }
+    }
 }
-struct AssessmentSignals(Vec<(libc::c_int, libc::sigaction)>);
+
+struct AssessmentSignals(Vec<(libc::c_int, libc::sigaction)>, [libc::c_int; 2]);
 impl AssessmentSignals {
     fn new() -> Result<Self> {
         CANCELLED.store(false, Ordering::Relaxed);
-        let mut guard = Self(vec![]);
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0 {
+            CANCEL_PIPE_RD.store(pipe_fds[0], Ordering::Relaxed);
+            CANCEL_PIPE_WR.store(pipe_fds[1], Ordering::Relaxed);
+        }
+        let mut guard = Self(vec![], pipe_fds);
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             let mut old = action;
@@ -172,6 +188,15 @@ impl Drop for AssessmentSignals {
         for (signal, old) in &self.0 {
             unsafe {
                 libc::sigaction(*signal, old, std::ptr::null_mut());
+            }
+        }
+        CANCEL_PIPE_RD.store(-1, Ordering::Relaxed);
+        CANCEL_PIPE_WR.store(-1, Ordering::Relaxed);
+        for fd in self.1 {
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
             }
         }
     }
@@ -261,7 +286,30 @@ fn assess(command: &mut Command, deadline: Instant) -> Result<std::process::Outp
                 });
             }
         }
-        std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+        let wait_ms = Duration::from_secs(1)
+            .min(deadline.saturating_duration_since(Instant::now()))
+            .as_millis() as libc::c_int;
+        let cancel_fd = CANCEL_PIPE_RD.load(Ordering::Relaxed);
+        let mut pfds = [
+            libc::pollfd {
+                fd: if closed[0] { -1 } else { stdout.as_raw_fd() },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if closed[1] { -1 } else { stderr.as_raw_fd() },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: cancel_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        unsafe {
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, wait_ms.max(1));
+        }
     }
 }
 
@@ -378,7 +426,22 @@ fn openrc_startup(target: &Target, deadline: Instant) -> Result<Health> {
                 listed(openrc_failed(target, deadline)),
             ));
         }
-        std::thread::sleep(POLL);
+        let wait_ms = POLL
+            .min(deadline.saturating_duration_since(Instant::now()))
+            .as_millis() as libc::c_int;
+        let cancel_fd = CANCEL_PIPE_RD.load(Ordering::Relaxed);
+        if cancel_fd >= 0 {
+            let mut pfd = libc::pollfd {
+                fd: cancel_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe {
+                libc::poll(&mut pfd, 1, wait_ms.max(1));
+            }
+        } else {
+            std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+        }
     }
 }
 

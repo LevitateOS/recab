@@ -14,7 +14,15 @@ pub const INITRD_FILE: &str = "initramfs.img";
 
 /// Every root starts read-only. A mutable install remounts it writable
 /// through fstab; an A/B root stays read-only.
-const ROOT_OPTIONS: &[&str] = &["ro", "rootwait", "panic=10"];
+/// `libahci.ignore_sss=1` skips staggered spin-up wait on SATA, and
+/// `driver_async_probe` runs slow bus probes concurrently with userspace.
+const ROOT_OPTIONS: &[&str] = &[
+    "ro",
+    "rootwait",
+    "panic=10",
+    "libahci.ignore_sss=1",
+    "driver_async_probe=ahci,i8042,atkbd,psmouse,snd_hda_intel",
+];
 
 /// Quiet, after [`ROOT_OPTIONS`]: a full boot log to a 115200-baud serial
 /// console takes seconds of synchronous output. A `loglevel=` in the extra
@@ -397,7 +405,7 @@ pub(crate) fn loader_with_default(text: Option<&str>, entry: &str) -> String {
                 .filter(|line| !key_value(line).is_some_and(|(key, _)| key == "default"))
                 .map(str::to_string),
         ),
-        None => lines.extend(["timeout 5".to_string(), "editor 0".to_string()]),
+        None => lines.extend(["timeout 0".to_string(), "editor 0".to_string()]),
     }
     lines.join("\n") + "\n"
 }

@@ -479,6 +479,12 @@ Make efivarfs writable, then run 'recab keep'"
         let dir = self.path(&dir_name);
         fs::create_dir_all(&dir).with_context(|| format!("creating '{}'", dir.display()))?;
         let keymap = recinit::microcode::configured_keymap(&self.target.root);
+        let encrypted = match crate::other::device(uuid).and_then(|d| crate::luks::is_luks(&d)) {
+            Ok(false) => std::fs::read_to_string(self.target.cmdline_path())
+                .ok()
+                .is_some_and(|c| c.contains("/dev/mapper/")),
+            _ => true,
+        };
         for (source, name) in [(initrd, INITRD_FILE), (Some(kernel), KERNEL_FILE)] {
             let Some(source) = source else { continue };
             let dest = dir.join(name);
@@ -490,6 +496,7 @@ Make efivarfs writable, then run 'recab keep'"
                         source,
                         &tailored,
                         Some(&keymap),
+                        encrypted,
                     ) {
                         Ok(true) => {
                             fs::rename(&tailored, &dest).with_context(|| {

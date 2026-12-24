@@ -777,7 +777,7 @@ pub(crate) fn pick_other(running: &Running) -> Result<Picked> {
     let other = running.other();
     let menu = |why: String| -> Result<Picked> {
         Ok(Picked::ChooseInMenu(format!(
-            "the firmware variables cannot be changed here ({why}). To start root {other} once: restart, and choose '{}' in the boot menu (it shows for 5 seconds; press any key to stop the timer). If root {other} finishes starting, it becomes the default.",
+            "the firmware variables cannot be changed here ({why}). To start root {other} once: restart, and choose '{}' in the boot menu (hold Space while the computer starts to open the boot menu). If root {other} finishes starting, it becomes the default.",
             running.esp.title(other)?
         )))
     };
@@ -981,7 +981,8 @@ pub fn started(timeout: Duration) -> Result<Started> {
                     // reporting the failure: status must not keep saying
                     // `starting`, and the checks run once per boot.
                     let _ = write_started_state(&finished(verdict, &health));
-                    check_other_once(&running);
+                    crate::stop::arm_signals();
+    check_other_once(&running);
                     return Err(err);
                 }
                 result.made_default = true;
@@ -1041,6 +1042,7 @@ pub fn started(timeout: Duration) -> Result<Started> {
             "recab: warning: the trial option of the boot entries could not be put in order ({err:#})"
         ),
     }
+    crate::stop::arm_signals();
     check_other_once(&running);
     // A combine that finished and was cut off before it removed what it saved.
     let combining = crate::other_record::read(&running)?
@@ -1052,7 +1054,6 @@ pub fn started(timeout: Duration) -> Result<Started> {
     }
     drop(lock);
     if matches!(verdict.verdict.as_str(), "default" | "made_default") {
-        crate::stop::arm_signals();
         crate::copy_when::step_back();
         let settled = running
             .target
