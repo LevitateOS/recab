@@ -188,7 +188,8 @@ moves it aside.
 `recab install-unit --root <tree> --init systemd|openrc` writes the
 `recab-started` service, enabled, into a system; recsetup's A/B boot step runs
 it on the target, before `init`. It runs `recab started` once per boot. A daily
-job beside it (`recab-copy-due`) runs `recab copy --if-due`.
+job beside it (`recab-copy-due`) runs `recab copy --if-due`. Later copies and
+updates write these files into the other root, so a newer recab brings its own.
 
 ## What is where
 

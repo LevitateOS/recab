@@ -630,6 +630,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     }
                 );
             }
+            if !started.restarting && !started.recovery {
+                if let Err(err) = recab::copy_daily() {
+                    eprintln!("recab: warning: a copy that comes due is not made while this computer runs: {err:#}");
+                }
+            }
         }
         Command::Compare { roots } => {
             let comparison = match roots.as_deref() {

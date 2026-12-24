@@ -124,8 +124,9 @@ afterwards.
   nothing on the booted root, its entry or the boot default changed; run
   'recab copy' again: <cause>". A failure before that keeps its class.
 - After the copy, the runtime policy (section 3) is applied to the other
-  root; what cannot be applied is a warning, not a failure. Then the copy
-  is written as the new base (REQ-10), and only then the boot entries.
+  root and recab's own services are written there; what cannot be applied is
+  a warning, not a failure. Then the copy is written as the new base (REQ-10),
+  and only then the boot entries.
 - Only the root filesystem is copied: every mount point of the running
   system (except the settings on `/etc`) and of the other root keeps its
   folder, and nothing below it is copied or removed.
@@ -289,6 +290,10 @@ the boot default; REQ-6 decides what happens after the reboot.
   booted root, its boot entry and the boot default did not change; system
   accounts the release needs may already be added to this computer's
   settings. Running `recab update` or `recab copy` again overwrites it.
+- After step 3 the release's own recab writes the runtime policy and its
+  services into the other root (its `install-unit`), so a release with a newer
+  recab brings that one's files. When it cannot, this recab writes its own and
+  says so.
 - After step 4 `other.json` records that the other root holds the update
   and its serial.
 - The whole run holds the recab lock.
@@ -504,7 +509,7 @@ only it had. The booted root is never written.
 | `recab health` | How startup ended; reads only. |
 | `recab init [--slot-b-erase PARTUUID] [--take-fallback] [--esp-type-any] [--disk-key FILE] [--allow-initramfs-without-unlock]` | Set up an installed system (REQ-4), or the one entry of a mutable install. It refuses an initramfs that is not recinit's installed init for this boot protocol. |
 | `recab verify-installation` | Check an installation before the installer finishes: both roots and their boot entries with A the default, each root's slot marker, and on an encrypted install that both roots hold the same disk key, the key opens `/var` and the other root, and both fstabs name their mappings. |
-| `recab install-unit` | Write the `recab-started` service, the daily job of `recab copy --if-due` (`recab-copy-due`: a systemd timer and service, or a script in `etc/periodic/daily`) and the locked root's runtime policy into a package tree. |
+| `recab install-unit` | Write the `recab-started` service, enabled, the daily job of `recab copy --if-due` (`recab-copy-due`: a systemd timer and service, or a script in `etc/periodic/daily`) and the locked root's runtime policy into a package tree. |
 
 Global flags:
 
@@ -617,6 +622,17 @@ started the change asked it to stop).
   longer writes (the drop-ins for `systemd-sysusers` and `sshd-keygen@`, the
   `# recab immutable clock` block in OpenRC's `conf.d/hwclock`) are removed
   when their text is recab's, and left and named otherwise.
+- recab's own services (`recab-started`, and the daily job `recab-copy-due`)
+  are written by `install-unit` and, into the other root, by every `copy` and
+  `update`. So a root gets a newer recab's files with the first copy or update
+  after that recab arrived. No release carries them, because a mutable install
+  must not have them. A root that has them beside one that does not is no
+  difference: `changes` never lists what recab itself wrote there, `compare`
+  lists it under `own`. A service file somebody changed is listed.
+- The first root an older recab updated starts without the daily job, and it is
+  locked. There `recab started`, run by its service, stays and looks once a day
+  whether a copy is due (`copy-when days`) until the computer stops. In a root
+  that has the job it ends when its work is done.
 
 ## 4. Boot
 

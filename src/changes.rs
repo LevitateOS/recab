@@ -427,6 +427,11 @@ pub(crate) fn as_copied(
         let path = node.path.clone();
         pairs.entry(path).or_default().1 = Some(node);
     }
+    // What recab wrote now, not what was there: a unit file changed meanwhile
+    // is somebody's change.
+    let wrote = |pair: &(Option<Node>, Option<Node>)| {
+        pair.1.as_ref().is_some_and(crate::package::is_recabs)
+    };
     let recabs = |path: &[u8], node: &Node| {
         kept_by_tools(&String::from_utf8_lossy(path), node)
             || (path == crate::runtime::HWCLOCK.as_bytes()
@@ -439,21 +444,23 @@ pub(crate) fn as_copied(
     let mut with_recabs: HashSet<Vec<u8>> = HashSet::new();
     for (path, pair) in &pairs {
         if let (Some(node), None) | (None, Some(node)) = pair {
-            if recabs(path, node) {
+            if recabs(path, node) || wrote(pair) {
                 with_recabs.extend(above(path).map(<[u8]>::to_vec));
             }
         }
     }
     let mut changed = false;
     let mut entries = Vec::new();
-    for (path, (was, is)) in pairs {
-        let copied = match (&was, &is) {
-            (Some(was), Some(is)) => same(was, is) || recabs(&path, was) || recabs(&path, is),
-            (Some(node), None) | (None, Some(node)) => {
-                recabs(&path, node) || (node.kind == "dir" && with_recabs.contains(&path))
-            }
-            (None, None) => true,
-        };
+    for (path, pair) in pairs {
+        let copied = wrote(&pair)
+            || match (&pair.0, &pair.1) {
+                (Some(was), Some(is)) => same(was, is) || recabs(&path, was) || recabs(&path, is),
+                (Some(node), None) | (None, Some(node)) => {
+                    recabs(&path, node) || (node.kind == "dir" && with_recabs.contains(&path))
+                }
+                (None, None) => true,
+            };
+        let (was, is) = pair;
         changed |= !copied;
         entries.extend(if copied { is } else { was });
     }
@@ -507,7 +514,9 @@ fn differing(was: &Was, now: &Side, boundaries: &BTreeSet<Vec<u8>>) -> Vec<FileC
             .0
             .or(pair.1)
             .is_some_and(|node| kept_by_tools(&text, node))
-            || pair.1.is_some_and(|node| kept_by_tools(&text, node))
+            || pair
+                .1
+                .is_some_and(|node| kept_by_tools(&text, node) || crate::package::is_recabs(node))
         {
             full.extend(above(path).map(|folder| (folder.to_vec(), action)));
             continue;
@@ -554,6 +563,10 @@ fn explained(was: &Was, now: &Side, path: &str, node: Option<&Node>) -> bool {
     let changed = |name: &str| {
         HIDDEN.contains(&name) || was.receipt.versions.get(name) != now.receipt.versions.get(name)
     };
+    // Another release came with another recab, and that wrote its services.
+    if changed(RELEASE) && crate::package::is_recabs_path(path.as_bytes()) {
+        return true;
+    }
     if ACCOUNT_FILES.contains(&path) {
         return accounts_explained(was, now, path, &changed);
     }

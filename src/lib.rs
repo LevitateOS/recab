@@ -79,7 +79,7 @@ pub use compare::{
     compare, compare_roots, ComparedSystem, Comparison, Difference, DifferenceKind, FolderSize,
     Same, COMPARISON_SCHEMA_VERSION,
 };
-pub use copy_when::{copy_if_due, copy_when, other_prepare, CopyMode, CopyWhen, Prepared};
+pub use copy_when::{copy_daily, copy_if_due, copy_when, other_prepare, CopyMode, CopyWhen, Prepared};
 pub use distro_profile::InitSystem;
 pub use entry::{entry_name, layout_name, shipped_entry_name, ENTRIES_DIR};
 pub use error::{error_text, stable_exit_code, ErrorClass, ErrorPayload};
@@ -171,8 +171,8 @@ pub fn health(timeout: Duration) -> Result<Health> {
 }
 
 /// Write recab's package contents for `init` into the tree `root` (what
-/// Recipe packages): the enabled `recab-started` service and the read-only
-/// root's runtime policy.
+/// Recipe packages): the enabled `recab-started` service, the daily job and
+/// the read-only root's runtime policy.
 pub fn install_unit(root: &Path, init: InitSystem, bin: &str) -> Result<()> {
     package::write(root, init, bin)
 }

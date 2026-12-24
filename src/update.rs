@@ -817,7 +817,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
             fetched.version
         )),
     }
-    for note in crate::runtime::apply_to_other(point) {
+    for note in crate::runtime::apply_by_its_own(point) {
         report.note(&note);
     }
 

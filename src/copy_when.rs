@@ -259,3 +259,55 @@ pub fn copy_if_due() -> Result<Prepared> {
         relation => Ok(Prepared::nothing(relation, None)),
     }
 }
+
+/// Give way to everything else on this computer from now on.
+pub(crate) fn step_back() {
+    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+    const IOPRIO_IDLE: libc::c_int = 3 << 13;
+    // SAFETY: both set a number of the calling thread; threads it starts
+    // later have it too. Refused, the work is only less polite.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_IDLE);
+    }
+}
+
+/// After [`crate::started`], when the `recab-started` service runs it: do the
+/// daily job's work here for as long as the machine runs, when the booted root
+/// lacks that job. An update by an older recab leaves such a root, which is
+/// locked; the next copy or update of the other root brings the files. Returns
+/// at once otherwise, and when the service is stopped.
+pub fn copy_daily() -> Result<()> {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(86_400);
+    // The service of systemd is a child of process 1; OpenRC's script says
+    // its name. By hand `recab started` ends when it is done.
+    // SAFETY: getppid cannot fail.
+    let service = unsafe { libc::getppid() } == 1
+        || std::env::var_os("RC_SVCNAME").is_some_and(|name| name == "recab-started");
+    let running = Running::read()?;
+    if !service || crate::package::has_daily_job(&running.bare_root()?, running.target.init()?)? {
+        return Ok(());
+    }
+    crate::stop::arm_signals();
+    step_back();
+    let mut last = std::time::SystemTime::now();
+    while !crate::stop::is_stopped() {
+        // Ends early on a signal. Short, because a computer that sleeps does
+        // not count that time, and for a signal right before it.
+        // SAFETY: sleep has no memory arguments.
+        unsafe { libc::sleep(60) };
+        let passed = last.elapsed().map_or(true, |passed| passed >= DAY);
+        if !passed || crate::stop::is_stopped() || setting(&running).mode != CopyMode::Days {
+            continue;
+        }
+        last = std::time::SystemTime::now();
+        match copy_if_due() {
+            Ok(done) => done
+                .note
+                .iter()
+                .for_each(|note| crate::stop::emit(&format!("recab: {note}"))),
+            Err(err) => crate::stop::emit(&format!("recab: warning: {err:#}")),
+        }
+    }
+    Ok(())
+}

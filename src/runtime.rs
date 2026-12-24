@@ -286,21 +286,61 @@ pub(crate) fn clock_without_block(root: &Path) -> Result<Option<String>> {
     }))
 }
 
-/// Apply the policy, retired list included, to the other root at `root`
-/// (`copy` and `update`). Never fails the run: what could not be done, and
-/// retired files left because their text is not recab's, come back as one
-/// line each.
+/// Apply the policy, retired list included, to the other root at `root` and
+/// write recab's own services there (`copy` and `update`). Never fails the
+/// run: what could not be done, and retired files left because their text is
+/// not recab's, come back as one line each.
 pub(crate) fn apply_to_other(root: &Path) -> Vec<String> {
-    let applied = (|| -> Result<Vec<String>> {
+    let policy = (|| -> Result<Vec<String>> {
         let policy = Policy::check(root, init_of(root)?)?;
         let notes = policy.notes.clone();
         policy.apply(root)?;
         Ok(notes)
     })();
-    applied.unwrap_or_else(|err| {
+    let mut notes = policy.unwrap_or_else(|err| {
         vec![format!(
             "warning: the locked root's runtime policy could not be applied to {}: {err:#}. That root keeps the policy files it has; fix the file named and run 'recab copy' again.",
             root.display()
         )]
+    });
+    let services = init_of(root).and_then(|init| crate::package::place(root, init, crate::RECAB_BIN));
+    if let Err(err) = services {
+        notes.push(format!(
+            "warning: recab's services could not be written to {}: {err:#}. Fix the file named and run 'recab copy' again.",
+            root.display()
+        ));
+    }
+    notes
+}
+
+/// The same for the other root at `root` after an update: the recab the release
+/// brought writes its own files, which may be others than this one's. When it
+/// cannot, this one does.
+pub(crate) fn apply_by_its_own(root: &Path) -> Vec<String> {
+    let done = (|| -> Result<Vec<String>> {
+        let program = root.join(crate::RECAB_BIN.trim_start_matches('/'));
+        let output = std::process::Command::new(&program)
+            .args(["install-unit", "--init", init_of(root)?.as_str(), "--root"])
+            .arg(root)
+            .output()
+            .with_context(|| format!("running '{}'", program.display()))?;
+        let said = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            return Err(refuse(format!(
+                "'{} install-unit' failed ({}): {}",
+                program.display(),
+                target_root::status_text(output.status),
+                said.trim()
+            )));
+        }
+        let lines = said.lines().map(|line| line.trim_start_matches("recab: "));
+        Ok(lines.map(str::to_string).collect())
+    })();
+    done.unwrap_or_else(|err| {
+        let mut notes = vec![format!(
+            "warning: the new release's recab could not write its services into the other root, so this one wrote its own: {err:#}"
+        )];
+        notes.extend(apply_to_other(root));
+        notes
     })
 }

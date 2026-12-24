@@ -223,6 +223,18 @@ pub(crate) fn set_beside(
     let mut own = Vec::new();
     let mut differences = Vec::new();
     let mut more = 0;
+    // recab's services, which the last copy may have written only into the
+    // other root, and the folders that hold nothing else.
+    let nodes = || running_inventory.entries.iter().chain(&other_inventory.entries);
+    let mut for_recabs: BTreeSet<&[u8]> = nodes()
+        .filter(|node| crate::package::is_recabs(node))
+        .flat_map(|node| crate::changes::above(&node.path))
+        .collect();
+    let others: BTreeSet<&[u8]> = nodes()
+        .filter(|node| !crate::package::is_recabs(node) && !for_recabs.contains(node.path.as_slice()))
+        .flat_map(|node| crate::changes::above(&node.path))
+        .collect();
+    for_recabs.retain(|folder| !others.contains(folder));
     // Folders that stand for all they hold: what is under them is not listed.
     let mut whole_folders: BTreeSet<&[u8]> = BTreeSet::new();
     // A parent sorts before what it holds, so it is decided first.
@@ -234,6 +246,15 @@ pub(crate) fn set_beside(
                 whole_folders.insert(*path);
             }
             continue;
+        }
+        if let (Some(node), None) | (None, Some(node)) = *pair {
+            if crate::package::is_recabs(node) {
+                own.push(shown(path));
+                continue;
+            }
+            if for_recabs.contains(path) {
+                continue;
+            }
         }
         let difference = match *pair {
             (Some(_), None) => Some((DifferenceKind::OnlyRunning, None)),
