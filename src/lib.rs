@@ -56,6 +56,7 @@ mod sync;
 mod target;
 mod time;
 mod update;
+mod written;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

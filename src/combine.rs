@@ -1043,7 +1043,7 @@ fn finish(
     let folder = dir(running);
     let point = Path::new(OTHER_MOUNT);
     if !saved.copied {
-        let copied = copy_locked(
+        let (copied, _) = copy_locked(
             running,
             &Guarded::passed(),
             CopyRun {

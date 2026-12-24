@@ -23,6 +23,7 @@ use crate::other_record::{Holds, Overwrite, Writing};
 use crate::settings::{SavePoint, Saved, SetAside};
 use crate::sync::{SyncReport, Synchronization};
 use crate::target::{require_root, Target};
+use crate::written::Mark;
 use crate::Slot;
 
 /// The schema of [`Status`].
@@ -128,8 +129,12 @@ pub struct Status {
     /// The changes each root has of its own: programs and releases, and what
     /// the last `recab changes` of this boot found changed by hand.
     pub changes: Vec<Change>,
-    /// Both roots were read since the last write recab knows of, so
-    /// `changes` names every change made by hand.
+    /// `changes` names every change made by hand: both roots were read this
+    /// boot, and nothing at all was written to the other root since (the
+    /// booted one is locked). `false` after any write into it, by hand, by
+    /// Recipe or by any program, one that is still only in memory included,
+    /// and when that cannot be told. Then files changed by hand since the
+    /// last check are not in `changes`; `recab changes` looks.
     pub by_hand_checked: bool,
     /// Why the relation cannot be told or the other root is not whole, with
     /// the way forward.
@@ -332,7 +337,7 @@ pub(crate) fn copy_recorded(
     guarded: &Guarded,
     run: CopyRun,
 ) -> Result<Copied> {
-    let copied = copy_locked(running, guarded, run)?;
+    let (copied, mark) = copy_locked(running, guarded, run)?;
     if run.events {
         crate::stop::step("boot", "running");
     }
@@ -357,7 +362,7 @@ pub(crate) fn copy_recorded(
             ),
         )
     })?;
-    crate::changes::keep_same(running)?;
+    crate::changes::keep_same(running, mark)?;
     if run.events {
         crate::stop::step("boot", "done");
     }
@@ -378,12 +383,13 @@ enum Plan {
 /// has room for the boot files, remove the entries, write (creating the
 /// filesystem anew when what the other root holds stops the copy, at plan
 /// or at write time, once), apply the runtime policy to the other root and
-/// write the base. The entries and the record are the caller's.
+/// write the base. The entries and the record are the caller's. Also returns
+/// the mark of the other root as the base has it.
 pub(crate) fn copy_locked(
     running: &Running,
     guarded: &Guarded,
     run: CopyRun,
-) -> Result<Copied> {
+) -> Result<(Copied, Option<Mark>)> {
     crate::proven::require_proven(running)?;
     let CopyRun { fresh, quiet, .. } = run;
     if run.events {
@@ -548,7 +554,7 @@ pub(crate) fn copy_locked(
     running.esp.remove_entry(to)?;
     // From here root `to` has no boot entry: any failure leaves it
     // half-written and unbootable, with the booted root untouched.
-    let written = (|| -> Result<(SyncReport, Option<String>)> {
+    let written = (|| -> Result<(SyncReport, Option<String>, Option<Mark>)> {
         let recreate = |reason: &str| -> Result<Synchronization> {
             say(
                 quiet,
@@ -597,6 +603,7 @@ pub(crate) fn copy_locked(
             notes.push(note);
         }
         crate::filesystem::flush(&crate::filesystem::Root::open(point)?)?;
+        let mark = Mark::take(point);
         crate::base::write(
             &running.target.state_dir,
             crate::base::Copy {
@@ -611,9 +618,9 @@ pub(crate) fn copy_locked(
                 discarded: why == Overwrite::Discard,
             },
         )?;
-        Ok((report, recreated_because))
+        Ok((report, recreated_because, mark))
     })();
-    let (report, recreated_because) = written.map_err(|err| {
+    let (report, recreated_because, mark) = written.map_err(|err| {
         // A stop asked mid-copy is not a half-written root to describe: the
         // `stopped` class travels on, and the front end says "Stopped".
         if error_class(&err) == Some(ErrorClass::PartialUpdate)
@@ -634,7 +641,7 @@ pub(crate) fn copy_locked(
     if run.events {
         crate::stop::step("copy", "done");
     }
-    Ok(Copied {
+    let copied = Copied {
         from,
         to,
         recreated: recreated_because.is_some(),
@@ -642,7 +649,8 @@ pub(crate) fn copy_locked(
         overwrote_previous: guarded.previous,
         notes,
         report,
-    })
+    };
+    Ok((copied, mark))
 }
 
 /// What `recab boot-other --json` prints.

@@ -113,6 +113,8 @@ recab remembers what both roots were at the last copy, so it knows which root
 made a change since: a program, a release, or a file changed by hand.
 `recab status` says whether the other root is the same, ahead, behind, or
 whether both changed; `recab changes` reads every file and lists all of it.
+After that `recab status` knows the changed files too, until something is
+written to the other root; then it says that they were not looked for since.
 
 - **Nothing is overwritten silently.** `recab copy` and `recab update` refuse
   when that would remove a change only the other root has.

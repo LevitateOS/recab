@@ -4,9 +4,10 @@
 //! hand. What both roots have alike is no difference, and neither are the
 //! files recab and Recipe keep for themselves.
 //!
-//! `recab changes` reads both roots. `recab status` compares the two
-//! receipts with the base and adds the hand changes the last full check of
-//! this boot found ([`CACHE`]).
+//! `recab changes` reads both roots. `recab status` gives that answer again
+//! while nothing was written to the other root since ([`crate::written`]).
+//! Else it compares the two receipts with the base and adds the hand changes
+//! the last full check of this boot found ([`CACHE`]).
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,7 @@ use crate::other::{Mounted, OTHER_MOUNT};
 use crate::other_record::{Overwrite, Record};
 use crate::receipt::{Receipt, Version, Versions, HIDDEN, RELEASE};
 use crate::target::require_root;
+use crate::written::Mark;
 use crate::Slot;
 
 /// The schema of [`Changes`].
@@ -858,6 +860,8 @@ fn check_at(
         Some(base) => crate::base::manifest(state_dir, base)?,
         None => None,
     };
+    // Before reading: what is written meanwhile is not in the answer.
+    let mark = Mark::take(&point);
     let read = |id: &str, slot: Slot, root: &Path| -> Result<Side> {
         step(events, id, "running");
         let before = manifest.as_ref().and_then(|m| m.roots.get(&slot));
@@ -871,7 +875,7 @@ fn check_at(
     step(events, "compare", "running");
     let mut checked = compare(manifest, booted, other, &boundaries)?;
     checked.mounted = mounted;
-    keep(running, base.as_ref(), &checked.answer());
+    keep(running, base.as_ref(), &checked.answer(), mark);
     step(events, "compare", "done");
     Ok(checked)
 }
@@ -986,10 +990,18 @@ pub(crate) fn half_written(record: Option<&Record>) -> Option<Half> {
 pub(crate) struct Quick {
     pub relation: Relation,
     pub changes: Vec<Change>,
-    /// The hand changes are of a full check nothing was written since.
+    /// The changes are of a full check, and nothing was written to the other
+    /// root since.
     pub by_hand_checked: bool,
     pub note: Option<String>,
     pub unfinished: Option<Unfinished>,
+}
+
+impl Quick {
+    /// Root `slot` has a program or release of its own.
+    pub fn programs_of(&self, slot: Slot) -> bool {
+        self.changes.iter().any(|c| c.root == slot && !c.by_hand)
+    }
 }
 
 /// The two receipts against the base, and the hand changes the last full
@@ -997,28 +1009,33 @@ pub(crate) struct Quick {
 pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick> {
     let base = crate::base::read(&running.target.state_dir)?;
     let half = half_written(record);
+    let point = running.other_mount()?;
+    let kept = kept(running, base.as_ref());
+    // The last check knows it all while nothing was written since. It also
+    // knows more than can be read now of a root that is not mounted, but not
+    // whether that root was mounted and written in between.
+    if let Some(Kept { changes, mark, .. }) = kept
+        .as_ref()
+        .filter(|kept| half.is_none() && kept.record == record_digest(running))
+    {
+        let by_hand_checked = match (&point, mark) {
+            (Some(point), Some(mark)) => mark.holds(point),
+            _ => false,
+        };
+        if by_hand_checked || point.is_none() {
+            return Ok(Quick {
+                relation: changes.relation,
+                changes: changes.changes.clone(),
+                by_hand_checked,
+                note: changes.note.clone(),
+                unfinished: None,
+            });
+        }
+    }
     let booted = versions(&running.target.root);
-    let other = running
-        .other_mount()?
+    let other = point
         .and_then(|point| versions(&point))
         .filter(|_| !matches!(half, Some(Half::Copy)));
-    let kept = kept(running, base.as_ref());
-    let by_hand_checked = kept
-        .as_ref()
-        .is_some_and(|kept| kept.record == record_digest(running));
-    // Not mounted now: a check that still holds knows it.
-    if let Some(Kept { changes, .. }) = kept
-        .as_ref()
-        .filter(|_| by_hand_checked && half.is_none() && other.is_none())
-    {
-        return Ok(Quick {
-            relation: changes.relation,
-            changes: changes.changes.clone(),
-            by_hand_checked,
-            note: changes.note.clone(),
-            unfinished: None,
-        });
-    }
     let of = |slot: Slot, own: Option<&Versions>, beside: Option<&Versions>| -> Vec<Change> {
         let Some(own) = own else {
             return Vec::new();
@@ -1047,7 +1064,6 @@ pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick>
     let relation = Relation::of(has(running.booted), has(running.other()));
     // Changed by hand, says the record, and nobody looked what it is.
     let flagged = record.is_some_and(|record| record.changed_by_hand)
-        && !by_hand_checked
         && !changes
             .iter()
             .any(|c| c.by_hand && c.root == running.other());
@@ -1079,7 +1095,7 @@ pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick>
     Ok(Quick {
         relation,
         changes,
-        by_hand_checked,
+        by_hand_checked: false,
         note,
         unfinished,
     })
@@ -1100,6 +1116,9 @@ struct Kept {
     base: Option<String>,
     /// The digest of `other.json` then: every write recab knows of changes it.
     record: String,
+    /// The other root when it was read. Every write into it changes it.
+    #[serde(default)]
+    mark: Option<Mark>,
     changes: Changes,
 }
 
@@ -1108,12 +1127,14 @@ fn record_digest(running: &Running) -> String {
     format!("{:x}", Sha256::digest(record))
 }
 
-/// Keep `changes`, found with both roots read, for `status`.
-pub(crate) fn keep(running: &Running, base: Option<&Base>, changes: &Changes) {
+/// Keep `changes`, found with both roots read, for `status`. `mark` was taken
+/// before the other root was read.
+fn keep(running: &Running, base: Option<&Base>, changes: &Changes, mark: Option<Mark>) {
     let kept = Kept {
         boot_id: crate::proven::boot_id(running),
         base: base.map(|base| base.id.clone()),
         record: record_digest(running),
+        mark,
         changes: changes.clone(),
     };
     if let Err(err) = crate::proven::write_json(Path::new(CACHE), &kept) {
@@ -1130,8 +1151,9 @@ fn kept(running: &Running, base: Option<&Base>) -> Option<Kept> {
     })
 }
 
-/// The other root is a fresh copy: nothing differs.
-pub(crate) fn keep_same(running: &Running) -> Result<()> {
+/// The other root is a fresh copy: nothing differs. `mark` was taken before
+/// the copy was read for the base.
+pub(crate) fn keep_same(running: &Running, mark: Option<Mark>) -> Result<()> {
     let base = crate::base::read(&running.target.state_dir)?;
     let same = Changes {
         schema_version: CHANGES_SCHEMA_VERSION,
@@ -1141,7 +1163,7 @@ pub(crate) fn keep_same(running: &Running) -> Result<()> {
         changes: Vec::new(),
         note: None,
     };
-    keep(running, base.as_ref(), &same);
+    keep(running, base.as_ref(), &same, mark);
     Ok(())
 }
 

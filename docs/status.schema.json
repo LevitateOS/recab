@@ -348,7 +348,7 @@
       "type": "boolean"
     },
     "by_hand_checked": {
-      "description": "Both roots were read since the last write recab knows of, so\n`changes` names every change made by hand.",
+      "description": "`changes` names every change made by hand: both roots were read this\nboot, and nothing at all was written to the other root since (the\nbooted one is locked). `false` after any write into it, by hand, by\nRecipe or by any program, one that is still only in memory included,\nand when that cannot be told. Then files changed by hand since the\nlast check are not in `changes`; `recab changes` looks.",
       "type": "boolean"
     },
     "changes": {

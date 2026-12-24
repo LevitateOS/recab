@@ -1,8 +1,8 @@
 # recab Requirements
 
-**Version:** 1.3.0
+**Version:** 1.3.1
 
-**Last Updated:** 2026-12-22
+**Last Updated:** 2026-12-24
 
 recab manages the two root filesystems of an A/B installation of LevitateOS
 and AcornOS: root A and root B, two ext4 partitions. `/var` is a third,
@@ -396,15 +396,32 @@ belongs to the root that has it.
   when nothing differs, else `unknown`. The next copy writes a base.
 - `recab changes` reads both roots and gives the whole answer. Four or more
   hand changes in one folder are one `files` entry with their number and
-  paths. The answer is kept in `/run/recab/changes.json` until the next
-  write or restart.
+  paths. The answer is kept in `/run/recab/changes.json` until the next check
+  or restart, with a mark of the other root: how many journal transactions its
+  ext4 has committed since it was mounted. The mark is taken before the root is
+  read, so what is written during the check counts as written after it.
 - `copy`, `combine`, `other-prepare` before it copies, and `boot-other` from
-  the default root never use the kept answer. They read both roots again,
-  because a file changed by hand since is not recorded anywhere.
-- `recab status` reads no root in full: it gives the programs and the
-  release from the receipts, plus the files the kept answer names.
-  `by_hand_checked` says whether that answer still holds, and
-  `relation_note` why a relation cannot be told, with the way forward.
+  the default root never use the kept answer. They read both roots again.
+  `other-prepare` and `copy --if-due` do without only when the receipts show
+  a program or release of the other root's own, and then copy nothing;
+  `copy --if-due` also takes a kept answer that still holds.
+- `recab status` reads no root in full. `by_hand_checked: true` promises that
+  `changes` names every file changed by hand: both roots were read in this
+  boot (or the other root was just made a copy) and nothing was written to the
+  other root since. Status syncs that root first, so a file saved a moment ago
+  counts too. The kept answer is then given again.
+- `by_hand_checked` is `false` after any write to the other root, whoever made
+  it: a hand edit, Recipe, a new attribute, or a write that changed nothing in
+  the end. It is `false` too when that cannot be told: no check this boot, the
+  other root is not mounted, was mounted again since, has no journal, or its
+  disk takes longer than 2 seconds to write what is in memory. Then `changes`
+  gives the programs and the release from the receipts, plus the files the
+  last check of this boot named; files changed by hand since are missing, so
+  `same` then speaks of programs only. `recab changes` looks.
+- Reading the other root is no write: recab's mount of it is `noatime`, and
+  every check makes the mount at `/run/recab/other` so. Not seen: a write to
+  the partition itself, past its filesystem.
+- `relation_note` in `recab status` says why a relation cannot be told, with the way forward.
   `unfinished` says what did not finish in the other root: `copy` (or an
   update), `combine`, `recipe`, or null.
 - `recab changes --json` also carries `status`, all that `recab status --json`

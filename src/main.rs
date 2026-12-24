@@ -796,7 +796,7 @@ fn print_status(status: &Status) {
         println!("{note}");
     }
     if !by_hand_checked {
-        println!("Files changed by hand were not looked for since the last start or write ('recab changes' looks)");
+        println!("Files changed by hand since the last check are not listed here ('recab changes' looks for them)");
     }
     println!("{}", copy_when_text(copy_when));
     match (other_holds, other_recorded) {

@@ -80,12 +80,13 @@ pub(crate) fn unlock(device: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Mount `device` (ext4) at `point` read-write, creating `point`.
+/// Mount `device` (ext4) at `point` read-write, creating `point`. Reading it
+/// writes no access times ([`crate::written`]).
 pub(crate) fn mount(device: &Path, point: &Path) -> Result<()> {
     fs::create_dir_all(point).with_context(|| format!("creating '{}'", point.display()))?;
     target_root::run(
         Command::new("mount")
-            .args(["-t", "ext4", "-o", "rw,nosuid,nodev"])
+            .args(["-t", "ext4", "-o", "rw,nosuid,nodev,noatime"])
             .arg(device)
             .arg(point),
     )?;

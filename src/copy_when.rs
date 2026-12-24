@@ -190,7 +190,9 @@ pub fn other_prepare() -> Result<Prepared> {
         };
         Prepared::nothing(relation, note)
     };
-    if mode == CopyMode::Days || matches!(quick.relation, Relation::Ahead | Relation::Both) {
+    // A program or release of its own settles it. A file changed by hand does
+    // not: that may be undone by now.
+    if mode == CopyMode::Days || quick.programs_of(other) {
         let relation = quick.relation;
         return Ok(apart(quick, relation));
     }
@@ -225,7 +227,14 @@ pub fn copy_if_due() -> Result<Prepared> {
     let _lock = running.target.lock()?;
     let record = crate::other_record::read(&running)?;
     let quick = crate::changes::quick(&running, record.as_ref())?;
-    let due = when(&running, record.as_ref(), quick.relation)?.due;
+    // Unless something settles it, both roots are read once the time came:
+    // files changed by hand may be all that differs, or be undone by now.
+    let settled = quick.by_hand_checked || quick.programs_of(running.other());
+    let assumed = match settled {
+        true => quick.relation,
+        false => Relation::Behind,
+    };
+    let due = when(&running, record.as_ref(), assumed)?.due;
     let passed =
         due.is_some_and(|due| crate::time::parse(&due) <= crate::time::parse(&crate::time::now()));
     // One that was cut off is finished: until then nothing starts that root.
