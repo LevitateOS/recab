@@ -953,6 +953,9 @@ pub fn started(timeout: Duration) -> Result<Started> {
                     "recab: root {booted} finished starting, but {} failed, which started on root {other}. Root {booted} stays running until the next start, which goes back to root {other}. To keep root {booted}, run 'recab keep'.",
                     new.join(", ")
                 );
+                if let Err(err) = crate::proven::write_fell_back(&running, default_slot, "next_start", &new) {
+                    eprintln!("recab: warning: the record of this fall back could not be written: {err:#}");
+                }
                 result.held_back = true;
                 result.new_failures = new.clone();
                 verdict = finished(
@@ -998,6 +1001,14 @@ pub fn started(timeout: Duration) -> Result<Started> {
                         health.describe(timeout)
                     );
                     let _ = write_started_state(&finished(StartedState { verdict: "restarting".into(), ..verdict }, &health));
+                    let back_to = match default {
+                        crate::boot::Default::Root(slot) => Some(slot),
+                        _ => None,
+                    };
+                    // On disk before the restart is asked for.
+                    if let Err(err) = crate::proven::write_fell_back(&running, back_to, "restarted", &[]) {
+                        eprintln!("recab: warning: the record of this fall back could not be written: {err:#}");
+                    }
                     crate::init_system::reboot(running.target.init()?)?;
                     result.restarting = true;
                     return Ok(result);
@@ -1098,6 +1109,10 @@ pub fn keep() -> Result<Kept> {
                 "recab: warning: root {other} is the previous system now, but recording that failed: {err:#}"
             );
         }
+    }
+    // A root held back at this start is kept after all.
+    if let Err(err) = crate::proven::forget_fell_back(&running) {
+        eprintln!("recab: warning: the record that root {booted} did not start well could not be removed: {err:#}");
     }
     let before = started_state(&running);
     let ended = before

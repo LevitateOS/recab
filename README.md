@@ -208,6 +208,7 @@ job beside it (`recab-copy-due`) runs `recab copy --if-due`.
 | `/run/recab/other-health.json` | the other root's checks of this boot (status reads it) |
 | `/run/recab/changes.json` | the last full comparison of this boot (status reads it) |
 | `/var/lib/recab/last-good.json` | the failed services of the default root's last good start |
+| `/var/lib/recab/fell-back.json` | the last time a root did not start well and the machine went back to the default |
 | `/usr/lib/recab/immutable` (each root) | root marker, three fields: `<A\|B> PARTUUID=<var> PARTUUID=<other root>` |
 | ESP `loader/entries/<id>-a.conf`, `<id>-b.conf` | the entry of each root, the same apart from the root and the trial option `rd.emergency=reboot` on the non-default root |
 | ESP `EFI/<id>/` | systemd-boot and its previous copy, owned by recboot (`tools/recboot`) |
@@ -233,7 +234,7 @@ job beside it (`recab-copy-due`) runs `recab copy --if-due`.
 | `src/settings.rs` | the settings: status, hidden settings, saving before an update, `settings save`, `settings reset`, `settings restore` |
 | `src/time.rs` | times in files (UTC) and shown to a person (local) |
 | `src/ab.rs` | `status`, `copy`, `boot-other`, `started`, `keep` |
-| `src/proven.rs` | the write rule, `started.json`, `last-good.json`, the other root's checks |
+| `src/proven.rs` | the write rule, `started.json`, `last-good.json`, `fell-back.json`, the other root's checks |
 | `src/slot_b.rs` | `init`'s check that root B is root B of this install |
 | `src/update.rs` | `update` |
 | `src/installation.rs`, `src/init.rs` | the installation record, `init`, `verify-installation` |

@@ -1,5 +1,5 @@
 //! Whether the booted root is proven, and what recab knows about this boot
-//! and the other root, in three small files:
+//! and the other root, in four small files:
 //!
 //! - `/run/recab/started.json`: this boot's startup verdict, written by
 //!   `recab started` (`starting` when it begins, then `default`,
@@ -9,6 +9,10 @@
 //!   of the current default root that finished and became (or was) the
 //!   default. A trial is held back when something fails that did not fail
 //!   there.
+//! - `/var/lib/recab/fell-back.json`: the last time a root did not start well
+//!   and the machine went, or goes at the next start, back to the default.
+//!   Written by `recab started`; `recab keep` removes it when it keeps the
+//!   root it names, in the same start.
 //! - `/run/recab/other-health.json`: the other root's checks, run under the
 //!   lock by `boot-other`, update step 5 and `started` (once per boot), and
 //!   removed when a write into the other root begins. `status` only reads it.
@@ -31,6 +35,7 @@ use crate::Slot;
 const STARTED_FILE: &str = "/run/recab/started.json";
 const HEALTH_FILE: &str = "/run/recab/other-health.json";
 const LAST_GOOD: &str = "last-good.json";
+const FELL_BACK: &str = "fell-back.json";
 /// Seconds `e2fsck -n` may take on the other root before its state counts
 /// as unknown.
 const OTHER_FSCK_SECS: u64 = 30;
@@ -121,6 +126,61 @@ pub(crate) fn write_last_good(running: &Running, init: &str, failed: &[String]) 
             at: crate::time::now(),
         },
     )
+}
+
+/// `/var/lib/recab/fell-back.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FellBack {
+    pub schema_version: u32,
+    /// The root that did not start well.
+    pub root: Slot,
+    /// The root it goes back to; `None` when the default is no root.
+    pub back_to: Option<Slot>,
+    /// `next_start` (it stays running until then) or `restarted`.
+    pub how: String,
+    pub boot_id: String,
+    pub found_at: String,
+    pub failures: Vec<String>,
+}
+
+fn fell_back_path(running: &Running) -> PathBuf {
+    running.target.state_dir.join(FELL_BACK)
+}
+
+/// Record that the booted root did not start well, over any earlier record
+/// (the caller holds the lock).
+pub(crate) fn write_fell_back(
+    running: &Running,
+    back_to: Option<Slot>,
+    how: &str,
+    failures: &[String],
+) -> Result<()> {
+    write_json(
+        &fell_back_path(running),
+        &FellBack {
+            schema_version: 1,
+            root: running.booted,
+            back_to,
+            how: how.to_string(),
+            boot_id: boot_id(running),
+            found_at: crate::time::now(),
+            failures: failures.to_vec(),
+        },
+    )
+}
+
+/// Remove the record when it is of the booted root and of this boot: that
+/// root is kept after all (the caller holds the lock).
+pub(crate) fn forget_fell_back(running: &Running) -> Result<()> {
+    let path = fell_back_path(running);
+    let ours = read_json::<FellBack>(&path)
+        .is_some_and(|f| f.root == running.booted && f.boot_id == boot_id(running));
+    if !ours {
+        return Ok(());
+    }
+    std::fs::remove_file(&path)
+        .and_then(|()| std::fs::File::open(&running.target.state_dir)?.sync_all())
+        .with_context(|| format!("removing '{}'", path.display()))
 }
 
 /// What failed at this start that did not fail at the last good start of

@@ -186,10 +186,19 @@ afterwards.
   start, which goes back to root A. To keep root B, run 'recab keep'." goes to
   the journal. A service that needs hardware this computer does not have can
   hold an update back; run `recab keep` if the rest works.
+- When a root did not start well (it is held back, or `started` restarts the
+  machine, below), `started` writes `/var/lib/recab/fell-back.json` (0644,
+  durable): which root, which one it goes back to, whether at the next start
+  or by restarting now, and what newly failed. It is on disk before the
+  restart is asked for. A failure to write it is a warning and never stops
+  the fall back. It stays, as the last such event, until the next one
+  replaces it, or until `recab keep` keeps the root it names in the same
+  start.
 - `recab keep` makes the booted root the default now, with the same three
   steps, whatever startup said, and ends a held-back start. It writes the
   baseline when startup has finished; while startup runs it marks the boot
   kept and `started` writes the baseline when startup ends, without judging.
+  For a root held back at this start it also removes `fell-back.json`.
 - When startup ends in the init's emergency state or does not finish within
   30 minutes, and the booted root is not the default, `recab started`
   restarts the machine when a root or another system's entry is set to start
@@ -576,6 +585,11 @@ started the change asked it to stop).
   - `/var/lib/recab/last-good.json`: the last good start of the default
     root (`schema_version`, `slot`, `boot_id`, `init`, `failed`, `at`),
     written by `started` and `keep` under the lock.
+  - `/var/lib/recab/fell-back.json` (0644): the last time a root did not
+    start well (`schema_version`, `root`, `back_to`: a root, or null when the
+    default is no root, `how`: `next_start` or `restarted`, `boot_id`,
+    `found_at`, `failures`: the new failures, empty when none). Written by
+    `started`, removed by `keep` (REQ-6), under the lock.
   - `/var/lib/recab/etc/`: the settings (REQ-8): `upper/` and `work/` (the
     overlay's), `set-aside/<boot id>/` (what a boot moved out of the upper,
     listed in `.recab-moved`), `before-<serial>/` (saved by `update`),
