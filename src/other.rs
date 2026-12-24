@@ -22,6 +22,15 @@ const BLKROSET: libc::Ioctl = 0x125d;
 
 /// The one block device with PARTUUID `uuid`.
 pub(crate) fn device(uuid: &str) -> Result<PathBuf> {
+    // Fast path: resolve udev's by-partuuid symlink directly (0 forks).
+    for candidate in [uuid.to_ascii_lowercase(), uuid.to_string()] {
+        let link = PathBuf::from("/dev/disk/by-partuuid").join(candidate);
+        if let Ok(resolved) = fs::canonicalize(&link) {
+            if fs::metadata(&resolved).is_ok_and(|m| m.file_type().is_block_device()) {
+                return Ok(resolved);
+            }
+        }
+    }
     let output = Command::new("blkid")
         .args(["-c", "/dev/null", "-o", "device", "-t"])
         .arg(format!("PARTUUID={uuid}"))

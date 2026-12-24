@@ -58,6 +58,11 @@ impl Esp {
         self.target.esp.join(relative.trim_start_matches('/'))
     }
 
+    pub(crate) fn initrd_path(&self, slot: Slot) -> std::path::PathBuf {
+        self.path(&layout_name(&self.prefix, Some(slot)))
+            .join(INITRD_FILE)
+    }
+
     fn entry_path(&self, slot: Option<Slot>) -> std::path::PathBuf {
         self.path(ENTRIES_DIR).join(entry_file(&self.prefix, slot))
     }
@@ -475,22 +480,56 @@ Make efivarfs writable, then run 'recab keep'"
         options: &str,
         trial: bool,
     ) -> Result<()> {
+        self.write_slot_inner(slot, uuid, kernel, initrd, options, trial, true)
+    }
+
+    pub fn write_slot_pretailored(
+        &self,
+        slot: Option<Slot>,
+        uuid: &str,
+        kernel: &Path,
+        initrd: Option<&Path>,
+        options: &str,
+        trial: bool,
+    ) -> Result<()> {
+        self.write_slot_inner(slot, uuid, kernel, initrd, options, trial, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_slot_inner(
+        &self,
+        slot: Option<Slot>,
+        uuid: &str,
+        kernel: &Path,
+        initrd: Option<&Path>,
+        options: &str,
+        trial: bool,
+        tailor: bool,
+    ) -> Result<()> {
         let dir_name = layout_name(&self.prefix, slot);
         let dir = self.path(&dir_name);
         fs::create_dir_all(&dir).with_context(|| format!("creating '{}'", dir.display()))?;
-        let keymap = recinit::microcode::configured_keymap(&self.target.root);
-        let encrypted = match crate::other::device(uuid).and_then(|d| crate::luks::is_luks(&d)) {
-            Ok(false) => std::fs::read_to_string(self.target.cmdline_path())
-                .ok()
-                .is_some_and(|c| c.contains("/dev/mapper/")),
-            _ => true,
+        let keymap = if tailor {
+            recinit::microcode::configured_keymap(&self.target.root)
+        } else {
+            String::new()
+        };
+        let encrypted = if tailor {
+            match crate::other::device(uuid).and_then(|d| crate::luks::is_luks(&d)) {
+                Ok(false) => std::fs::read_to_string(self.target.cmdline_path())
+                    .ok()
+                    .is_some_and(|c| c.contains("/dev/mapper/")),
+                _ => true,
+            }
+        } else {
+            false
         };
         for (source, name) in [(initrd, INITRD_FILE), (Some(kernel), KERNEL_FILE)] {
             let Some(source) = source else { continue };
             let dest = dir.join(name);
             // A layout that already loads this very file keeps it as it is.
             if !same_file(source, &dest) {
-                if name == INITRD_FILE {
+                if name == INITRD_FILE && tailor {
                     let tailored = dir.join(format!(".{INITRD_FILE}.tailored"));
                     match recinit::microcode::tailor_initramfs_for_host(
                         source,

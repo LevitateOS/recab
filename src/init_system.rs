@@ -105,8 +105,6 @@ impl Health {
 
 /// The word `state` takes when the deadline passed.
 const TIMED_OUT: &str = "timed out";
-/// How often OpenRC startup progress is looked at while waiting.
-const POLL: Duration = Duration::from_millis(25);
 
 /// Wait until startup of the system `target` runs finished, at most
 /// `timeout`, and name what failed.
@@ -385,6 +383,42 @@ fn systemd_failed_units(systemctl: &str, deadline: Instant) -> Result<Vec<String
 fn openrc_startup(target: &Target, deadline: Instant) -> Result<Health> {
     let init = InitSystem::Openrc;
     let dir = &target.openrc_dir;
+    let inotify_fd = unsafe {
+        let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+        if fd >= 0 {
+            if let Ok(c_dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) {
+                let _ = libc::inotify_add_watch(
+                    fd,
+                    c_dir.as_ptr(),
+                    libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE,
+                );
+            }
+            if let Ok(c_start) =
+                std::ffi::CString::new(dir.join("starting").as_os_str().as_encoded_bytes())
+            {
+                let _ = libc::inotify_add_watch(
+                    fd,
+                    c_start.as_ptr(),
+                    libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_CREATE,
+                );
+            }
+            Some(fd)
+        } else {
+            None
+        }
+    };
+    struct InotifyGuard(Option<libc::c_int>);
+    impl Drop for InotifyGuard {
+        fn drop(&mut self) {
+            if let Some(fd) = self.0 {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+    let _inotify = InotifyGuard(inotify_fd);
+    let mut backoff = Duration::from_millis(50);
     loop {
         within(deadline)?;
         let level = target_root::read_optional(&dir.join("softlevel"))?.unwrap_or_default();
@@ -426,22 +460,41 @@ fn openrc_startup(target: &Target, deadline: Instant) -> Result<Health> {
                 listed(openrc_failed(target, deadline)),
             ));
         }
-        let wait_ms = POLL
+        let step = if inotify_fd.is_some() {
+            Duration::from_millis(200)
+        } else {
+            backoff
+        };
+        let wait_ms = step
             .min(deadline.saturating_duration_since(Instant::now()))
             .as_millis() as libc::c_int;
         let cancel_fd = CANCEL_PIPE_RD.load(Ordering::Relaxed);
-        if cancel_fd >= 0 {
-            let mut pfd = libc::pollfd {
+        let mut pfds = [
+            libc::pollfd {
                 fd: cancel_fd,
                 events: libc::POLLIN,
                 revents: 0,
-            };
+            },
+            libc::pollfd {
+                fd: inotify_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        if cancel_fd >= 0 || inotify_fd.is_some() {
             unsafe {
-                libc::poll(&mut pfd, 1, wait_ms.max(1));
+                libc::poll(pfds.as_mut_ptr(), 2, wait_ms.max(1));
+            }
+            if let Some(fd) = inotify_fd {
+                if pfds[1].revents & libc::POLLIN != 0 {
+                    let mut drain = [0u8; 512];
+                    while unsafe { libc::read(fd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+                }
             }
         } else {
-            std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+            std::thread::sleep(step.min(deadline.saturating_duration_since(Instant::now())));
         }
+        backoff = (backoff * 2).min(Duration::from_millis(200));
     }
 }
 

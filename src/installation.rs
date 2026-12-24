@@ -244,21 +244,31 @@ pub(crate) fn run(
     // root and reads the three-field slot marker; any other initramfs would
     // boot the roots unlocked or fail on the marker. An encrypted install
     // also needs its unlock step, or the other root would never boot.
-    recinit::installed::check_immutable_initramfs(initrd).map_err(|err| {
+    // Single inspection pass validates both A/B boot protocol and (when encrypted) LUKS unlock.
+    let archive = recinit::installed::inspect_installed(initrd).map_err(|err| {
         refuse(format!(
             "'{}' is not recinit's installed initramfs with boot protocol {}: {err}; build it with the matching recinit",
             initrd.display(),
             recinit::installed::IMMUTABLE_INIT_MARKER.trim_start_matches("# ")
         ))
     })?;
-    if encrypted && !request.allow_initramfs_without_unlock {
-        recinit::installed::check_luks_unlock_initramfs(initrd).map_err(|err| {
-            refuse(format!(
-                "'{}' cannot unlock an encrypted root ({err}); the system would not boot. Build the initramfs with a recinit that carries '{}'",
-                initrd.display(),
-                recinit::installed::LUKS_INIT_MARKER.trim_start_matches("# ")
-            ))
-        })?;
+    if encrypted && !request.allow_initramfs_without_unlock && !recinit::installed::has_luks_unlock(&archive) {
+        let mut missing = Vec::new();
+        if !archive.init_text.lines().any(|l| l == recinit::installed::LUKS_INIT_MARKER) {
+            missing.push(format!(
+                "the unlock step ({} in /init)",
+                recinit::installed::LUKS_INIT_MARKER
+            ));
+        }
+        if !archive.files.contains_key(recinit::installed::LUKS_CRYPTSETUP) {
+            missing.push(format!("{} and its libraries", recinit::installed::LUKS_CRYPTSETUP));
+        }
+        return Err(refuse(format!(
+            "'{}' cannot unlock an encrypted root (missing {}); the system would not boot. Build the initramfs with a recinit that carries '{}'",
+            initrd.display(),
+            missing.join(" and "),
+            recinit::installed::LUKS_INIT_MARKER.trim_start_matches("# ")
+        )));
     }
     let device_b = fs::canonicalize(b)?;
     if !fs::metadata(&device_b)?.file_type().is_block_device() {
@@ -370,17 +380,30 @@ nothing was erased. Check the partition (e2fsck), or pass {} {} to create its fi
     drop(destination);
 
     let result = (|| -> Result<()> {
-        // A is the default, so B's entries carry the trial option.
-        for slot in Slot::ALL {
-            esp.write_slot(
-                Some(slot),
-                &roots[slot as usize],
-                &request.kernel,
-                Some(initrd),
-                &request.options,
-                slot == Slot::B,
-            )?;
-        }
+        // Tailor once while writing Slot A, then reuse Slot A's tailored ESP
+        // initramfs verbatim for Slot B (no duplicate decompress/ZSTD pass).
+        esp.write_slot(
+            Some(Slot::A),
+            &roots[Slot::A as usize],
+            &request.kernel,
+            Some(initrd),
+            &request.options,
+            false,
+        )?;
+        let slot_a_initrd = esp.initrd_path(Slot::A);
+        let slot_b_initrd = if slot_a_initrd.is_file() {
+            slot_a_initrd.as_path()
+        } else {
+            initrd
+        };
+        esp.write_slot_pretailored(
+            Some(Slot::B),
+            &roots[Slot::B as usize],
+            &request.kernel,
+            Some(slot_b_initrd),
+            &request.options,
+            true,
+        )?;
         let default = esp.id(Slot::A);
         esp.write_loader_default(&default)?;
         init::install_loader(&target, request, &loader, &esp_partition)?;

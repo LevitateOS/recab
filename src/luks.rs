@@ -28,6 +28,13 @@ pub fn mapper_device(uuid: &str) -> PathBuf {
 
 /// Whether `partition` holds a LUKS container.
 pub fn is_luks(partition: &Path) -> Result<bool> {
+    use std::io::Read;
+    if let Ok(mut file) = std::fs::File::open(partition) {
+        let mut magic = [0u8; 6];
+        if file.read_exact(&mut magic).is_ok() {
+            return Ok(&magic == b"LUKS\xba\xbe");
+        }
+    }
     let kind = target_root::blkid_tag(partition, "TYPE")
         .with_context(|| format!("reading the filesystem type of '{}'", partition.display()))?;
     Ok(kind.is_some_and(|kind| kind == "crypto_LUKS"))

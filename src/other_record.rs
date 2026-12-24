@@ -218,6 +218,15 @@ pub(crate) fn record(
 /// file must read back as written, and the other root at `root` (when the
 /// record has a fingerprint) must still have it.
 pub(crate) fn write(running: &Running, record: &Record, root: Option<&Path>) -> Result<()> {
+    write_with_mark(running, record, root, None)
+}
+
+fn write_with_mark(
+    running: &Running,
+    record: &Record,
+    root: Option<&Path>,
+    mark: Option<&crate::written::Mark>,
+) -> Result<()> {
     let file = path(running);
     let mut text = serde_json::to_vec_pretty(record)?;
     text.push(b'\n');
@@ -235,7 +244,11 @@ pub(crate) fn write(running: &Running, record: &Record, root: Option<&Path>) -> 
         )));
     }
     if let (Some(recorded), Some(root)) = (&record.fingerprint, root) {
-        if &fingerprint(root)? != recorded {
+        let unchanged = match mark {
+            Some(m) => m.holds(root),
+            None => &fingerprint(root)? == recorded,
+        };
+        if !unchanged {
             return Err(refuse(format!(
                 "root {} changed while it was being recorded in '{}'; stop what writes into {} and run the command again",
                 record.slot,
@@ -274,6 +287,7 @@ pub(crate) fn begin_overwrite(running: &Running, why: Overwrite) -> Result<Overw
 pub(crate) fn record_written(running: &Running, holds: Holds, serial: Option<u64>) -> Result<String> {
     let point = Path::new(crate::other::OTHER_MOUNT);
     let before = read(running)?;
+    let mark = crate::written::Mark::take(point);
     let print = fingerprint(point)?;
     let after = record(
         running,
@@ -283,32 +297,36 @@ pub(crate) fn record_written(running: &Running, holds: Holds, serial: Option<u64
         Some(print.clone()),
         false,
     );
-    write(running, &after, Some(point))?;
+    write_with_mark(running, &after, Some(point), mark.as_ref())?;
     Ok(print)
 }
 
 /// Record that the booted root became the default, so the other one holds the
 /// system that ran before (the caller holds the lock). First what the last
 /// record says about the base is settled, because it is gone then.
-pub(crate) fn record_previous(running: &Running) -> Result<()> {
+/// Returns the computed fingerprint so callers can reuse it without re-walking.
+pub(crate) fn record_previous(running: &Running) -> Result<Option<String>> {
     crate::base::give_up_outdated(running)?;
     let copied = match crate::base::read(running)? {
         Some(_) => None,
         None => copied_after(running)?,
     };
     let point = running.other_mount()?;
+    let mark = point.as_deref().and_then(crate::written::Mark::take);
     let seen = point.as_deref().map(look).transpose()?;
+    let fp = seen.as_ref().map(|seen| seen.fingerprint.clone());
     let before = read(running)?;
     let mut after = record(
         running,
         before.as_ref(),
         Some(Holds::Previous),
         None,
-        seen.as_ref().map(|seen| seen.fingerprint.clone()),
+        fp.clone(),
         false,
     );
     after.as_copied = matches!((copied, seen), (Some(copied), Some(seen)) if seen.newest < copied);
-    write(running, &after, point.as_deref())
+    write_with_mark(running, &after, point.as_deref(), mark.as_ref())?;
+    Ok(fp)
 }
 
 /// A moment (seconds, nanoseconds) before which the other root was copied into
@@ -393,6 +411,37 @@ fn look(root: &Path) -> Result<Seen> {
     })
 }
 
+fn read_dir_names_fd(dir: &std::fs::File) -> Result<Vec<std::ffi::OsString>> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStringExt;
+    let dup_fd = unsafe { libc::dup(dir.as_raw_fd()) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    unsafe { libc::lseek(dup_fd, 0, libc::SEEK_SET) };
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(err.into());
+    }
+    let mut names = Vec::new();
+    loop {
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        names.push(std::ffi::OsString::from_vec(name.to_vec()));
+    }
+    unsafe { libc::closedir(dirp) };
+    names.sort();
+    Ok(names)
+}
+
 fn walk(
     dir: &std::fs::File,
     prefix: &[u8],
@@ -400,10 +449,8 @@ fn walk(
     hash: &mut Sha256,
     newest: &mut (i64, i64),
 ) -> Result<()> {
-    let mut names = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
-        .map(|entry| entry.map(|e| e.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    names.sort();
+    crate::stop::check()?;
+    let names = read_dir_names_fd(dir)?;
     for name in names {
         let c_name = CString::new(name.as_bytes())?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -607,6 +654,7 @@ pub fn other_written() -> Result<OtherRecorded> {
             crate::other::OTHER_MOUNT
         ))
     })?;
+    let mark = crate::written::Mark::take(&point);
     let mut after = record(
         &running,
         before.as_ref(),
@@ -617,6 +665,6 @@ pub fn other_written() -> Result<OtherRecorded> {
     );
     // Recipe also writes for a release or a combine that is not finished.
     after.overwriting = before.as_ref().and_then(|r| r.overwriting);
-    write(&running, &after, Some(&point))?;
+    write_with_mark(&running, &after, Some(&point), mark.as_ref())?;
     Ok(recorded(&running, Some(&after), None))
 }
