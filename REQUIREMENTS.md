@@ -408,7 +408,8 @@ belongs to the root that has it.
   file is not changed by hand when a program that changed explains it: it is
   as that program's receipt says, or it went with that program; a line in an
   account file is explained by the account a program brought. Never listed:
-  the root's own fstab and marker, the runtime policy, the receipt and
+  the lines recab writes itself in the root's `/etc/fstab` (a line someone
+  adds is listed), the root's marker, the runtime policy, the receipt and
   Recipe's own files, `ld.so.cache`, modification times alone, and mount
   points. Programs' files in `/usr/lib/recipe/profile` are listed as any other.
 - Without a base (an installation made before recab wrote one) the relation is `same`
