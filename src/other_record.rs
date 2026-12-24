@@ -244,11 +244,9 @@ fn write_with_mark(
         )));
     }
     if let (Some(recorded), Some(root)) = (&record.fingerprint, root) {
-        let unchanged = match mark {
-            Some(m) => m.holds(root),
-            None => &fingerprint(root)? == recorded,
-        };
-        if !unchanged {
+        // A mark also moves without a change (ext4's own upkeep, a slow
+        // disk); only reading the root again proves one.
+        if !mark.is_some_and(|m| m.holds(root)) && &fingerprint(root)? != recorded {
             return Err(refuse(format!(
                 "root {} changed while it was being recorded in '{}'; stop what writes into {} and run the command again",
                 record.slot,
@@ -411,37 +409,6 @@ fn look(root: &Path) -> Result<Seen> {
     })
 }
 
-fn read_dir_names_fd(dir: &std::fs::File) -> Result<Vec<std::ffi::OsString>> {
-    use std::ffi::CStr;
-    use std::os::unix::ffi::OsStringExt;
-    let dup_fd = unsafe { libc::dup(dir.as_raw_fd()) };
-    if dup_fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    unsafe { libc::lseek(dup_fd, 0, libc::SEEK_SET) };
-    let dirp = unsafe { libc::fdopendir(dup_fd) };
-    if dirp.is_null() {
-        let err = std::io::Error::last_os_error();
-        unsafe { libc::close(dup_fd) };
-        return Err(err.into());
-    }
-    let mut names = Vec::new();
-    loop {
-        let entry = unsafe { libc::readdir(dirp) };
-        if entry.is_null() {
-            break;
-        }
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if name == b"." || name == b".." {
-            continue;
-        }
-        names.push(std::ffi::OsString::from_vec(name.to_vec()));
-    }
-    unsafe { libc::closedir(dirp) };
-    names.sort();
-    Ok(names)
-}
-
 fn walk(
     dir: &std::fs::File,
     prefix: &[u8],
@@ -449,8 +416,10 @@ fn walk(
     hash: &mut Sha256,
     newest: &mut (i64, i64),
 ) -> Result<()> {
-    crate::stop::check()?;
-    let names = read_dir_names_fd(dir)?;
+    let mut names = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    names.sort();
     for name in names {
         let c_name = CString::new(name.as_bytes())?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };

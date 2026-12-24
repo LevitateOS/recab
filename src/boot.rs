@@ -514,16 +514,6 @@ Make efivarfs writable, then run 'recab keep'"
         } else {
             String::new()
         };
-        let encrypted = if tailor {
-            match crate::other::device(uuid).and_then(|d| crate::luks::is_luks(&d)) {
-                Ok(false) => std::fs::read_to_string(self.target.cmdline_path())
-                    .ok()
-                    .is_some_and(|c| c.contains("/dev/mapper/")),
-                _ => true,
-            }
-        } else {
-            false
-        };
         for (source, name) in [(initrd, INITRD_FILE), (Some(kernel), KERNEL_FILE)] {
             let Some(source) = source else { continue };
             let dest = dir.join(name);
@@ -535,10 +525,9 @@ Make efivarfs writable, then run 'recab keep'"
                         source,
                         &tailored,
                         Some(&keymap),
-                        encrypted,
                     ) {
                         Ok(true) => {
-                            fs::rename(&tailored, &dest).with_context(|| {
+                            target_root::rename_durable(&tailored, &dest).with_context(|| {
                                 format!("installing tailored {}", dest.display())
                             })?;
                             continue;

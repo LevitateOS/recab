@@ -284,7 +284,9 @@ fn assess(command: &mut Command, deadline: Instant) -> Result<std::process::Outp
                 });
             }
         }
-        let wait_ms = Duration::from_secs(1)
+        // With both pipes closed nothing wakes the poll when the helper ends.
+        let step = if closed == [true, true] { 10 } else { 1000 };
+        let wait_ms = Duration::from_millis(step)
             .min(deadline.saturating_duration_since(Instant::now()))
             .as_millis() as libc::c_int;
         let cancel_fd = CANCEL_PIPE_RD.load(Ordering::Relaxed);

@@ -777,7 +777,7 @@ pub(crate) fn pick_other(running: &Running) -> Result<Picked> {
     let other = running.other();
     let menu = |why: String| -> Result<Picked> {
         Ok(Picked::ChooseInMenu(format!(
-            "the firmware variables cannot be changed here ({why}). To start root {other} once: restart, and choose '{}' in the boot menu (hold Space while the computer starts to open the boot menu). If root {other} finishes starting, it becomes the default.",
+            "the firmware variables cannot be changed here ({why}). To start root {other} once: restart, and choose '{}' in the boot menu (it shows for a second; press any key to stop the timer). If root {other} finishes starting, it becomes the default.",
             running.esp.title(other)?
         )))
     };
@@ -917,6 +917,8 @@ pub fn started(timeout: Duration) -> Result<Started> {
     let is_default = matches!(default, crate::boot::Default::Root(slot) if slot == booted);
     let mut verdict = state("inconclusive");
     verdict.kept = kept;
+    // The other root's fingerprint when it was read just now, to read it once.
+    let mut previous = None;
     match health.startup {
         Startup::Running | Startup::Failed if is_default => {
             verdict = finished(
@@ -981,14 +983,13 @@ pub fn started(timeout: Duration) -> Result<Started> {
                     // reporting the failure: status must not keep saying
                     // `starting`, and the checks run once per boot.
                     let _ = write_started_state(&finished(verdict, &health));
-                    crate::stop::arm_signals();
                     crate::copy_when::step_back();
                     check_other_once(&running, None);
                     return Err(err);
                 }
                 result.made_default = true;
-                let prev_fp = match crate::other_record::record_previous(&running) {
-                    Ok(fp) => fp,
+                previous = match crate::other_record::record_previous(&running) {
+                    Ok(fingerprint) => fingerprint,
                     Err(err) => {
                         eprintln!(
                             "recab: warning: root {other} is the previous system now, but recording that failed: {err:#}"
@@ -1000,42 +1001,6 @@ pub fn started(timeout: Duration) -> Result<Started> {
                     eprintln!("recab: warning: the baseline of this start could not be written: {err:#}");
                 }
                 verdict = finished(StartedState { verdict: "made_default".into(), ..verdict }, &health);
-                if let Err(err) = write_started_state(&verdict) {
-                    eprintln!("recab: warning: {err:#}");
-                }
-                match running.esp.reconcile_trial() {
-                    Ok(changed) => result.entries_reconciled |= changed,
-                    Err(err) => eprintln!(
-                        "recab: warning: the trial option of the boot entries could not be put in order ({err:#})"
-                    ),
-                }
-                crate::stop::arm_signals();
-                crate::copy_when::step_back();
-                check_other_once(&running, prev_fp.as_deref());
-                let combining = crate::other_record::read(&running)?
-                    .is_some_and(|record| record.overwriting == Some(Overwrite::Combine));
-                if !combining {
-                    if let Err(err) = crate::combine::forget(&running) {
-                        eprintln!("recab: warning: {err:#}");
-                    }
-                }
-                drop(lock);
-                let settled = running
-                    .target
-                    .lock()
-                    .and_then(|_lock| crate::changes::settle(&running));
-                if let Err(err) = settled {
-                    eprintln!("recab: warning: the two roots were not compared after the update; the next change or 'recab changes' does that: {err:#}");
-                }
-                match crate::copy_when::copy_if_due() {
-                    Ok(done) => {
-                        if let Some(note) = done.note {
-                            eprintln!("recab: {note}");
-                        }
-                    }
-                    Err(err) => eprintln!("recab: warning: the copy that is due was not made: {err:#}"),
-                }
-                return Ok(result);
             }
         }
         Startup::Emergency | Startup::TimedOut if !is_default => {
@@ -1083,11 +1048,11 @@ pub fn started(timeout: Duration) -> Result<Started> {
             "recab: warning: the trial option of the boot entries could not be put in order ({err:#})"
         ),
     }
-    crate::stop::arm_signals();
+    // Off the desktop's way: the check reads the whole other root.
     if matches!(verdict.verdict.as_str(), "default" | "made_default") {
         crate::copy_when::step_back();
     }
-    check_other_once(&running, None);
+    check_other_once(&running, previous.as_deref());
     // A combine that finished and was cut off before it removed what it saved.
     let combining = crate::other_record::read(&running)?
         .is_some_and(|record| record.overwriting == Some(Overwrite::Combine));
@@ -1098,6 +1063,7 @@ pub fn started(timeout: Duration) -> Result<Started> {
     }
     drop(lock);
     if matches!(verdict.verdict.as_str(), "default" | "made_default") {
+        crate::stop::arm_signals();
         let settled = running
             .target
             .lock()

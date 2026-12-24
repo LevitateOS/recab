@@ -22,13 +22,13 @@ const BLKROSET: libc::Ioctl = 0x125d;
 
 /// The one block device with PARTUUID `uuid`.
 pub(crate) fn device(uuid: &str) -> Result<PathBuf> {
-    // Fast path: resolve udev's by-partuuid symlink directly (0 forks).
-    for candidate in [uuid.to_ascii_lowercase(), uuid.to_string()] {
-        let link = PathBuf::from("/dev/disk/by-partuuid").join(candidate);
-        if let Ok(resolved) = fs::canonicalize(&link) {
-            if fs::metadata(&resolved).is_ok_and(|m| m.file_type().is_block_device()) {
-                return Ok(resolved);
-            }
+    // The kernel says it in sysfs without a process; one from before 6.9 does
+    // not, and there blkid reads the partition tables. Not udev's link: two
+    // partitions with one id share that, and a cloned disk has to be refused.
+    let named = kernel_partitions(uuid);
+    if let [one] = named.as_slice() {
+        if fs::metadata(one).is_ok_and(|m| m.file_type().is_block_device()) {
+            return Ok(one.clone());
         }
     }
     let output = Command::new("blkid")
@@ -57,6 +57,23 @@ pub(crate) fn device(uuid: &str) -> Result<PathBuf> {
             "more than one partition has PARTUUID {uuid}; detach the cloned disk"
         ))),
     }
+}
+
+/// The partitions whose PARTUUID, as the kernel read it, is `uuid`.
+fn kernel_partitions(uuid: &str) -> Vec<PathBuf> {
+    let Ok(blocks) = fs::read_dir("/sys/class/block") else {
+        return Vec::new();
+    };
+    blocks
+        .flatten()
+        .filter_map(|block| {
+            let uevent = fs::read_to_string(block.path().join("uevent")).ok()?;
+            let value = |key: &str| uevent.lines().find_map(|line| line.strip_prefix(key));
+            value("PARTUUID=")?
+                .eq_ignore_ascii_case(uuid)
+                .then(|| Path::new("/dev").join(value("DEVNAME=").unwrap_or_default()))
+        })
+        .collect()
 }
 
 /// Where `device` is mounted, and whether that mount is read-only. `device`

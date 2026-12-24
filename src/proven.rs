@@ -427,7 +427,7 @@ fn e2fsck_clean(device: &Path) -> Fsck {
                     None => Fsck::Errors(-1),
                 };
             }
-            Ok(None) if crate::stop::is_stopped() || Instant::now() >= deadline => {
+            Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Fsck::TimedOut;
