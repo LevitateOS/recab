@@ -1,6 +1,6 @@
 # recab Requirements
 
-**Version:** 1.3.1
+**Version:** 1.4.0
 
 **Last Updated:** 2026-12-24
 
@@ -411,6 +411,29 @@ belongs to the root that has it.
   points. Programs' files in `/usr/lib/recipe/profile` are listed as any other.
 - Without a base (an installation made before recab wrote one) the relation is `same`
   when nothing differs, else `unknown`. The next copy writes a base.
+- recab before 0.4.0 wrote no base. After an update it made, the relation is
+  `behind` all the same, once the new root became the boot default:
+  - The proof: the last record (`other.json`) is an older recab's and says that
+    the booted root is an update to the release it holds; and no file or folder
+    of the other root has a change time after the moment that update saved the
+    settings (`etc/before-<serial>/`), which was right before it copied. Until
+    the restart that root was locked, so it still is what was copied. A change
+    from before the update is in both roots.
+  - `started` and `keep` look at this when they record the previous system, in
+    the same `stat` pass that takes the fingerprint, and note it there
+    (`as_copied`). From then on `status` says `behind`.
+  - The base is made from the other root the first time both roots are read:
+    by `started` after its verdict is written, at the lowest priority, or
+    earlier by `copy`, `changes` or `other-prepare`. Only when the fingerprint
+    is still the recorded one after the read. Cut off, the next one does it.
+  - Without that proof the relation stays `unknown`, and nothing is called
+    `behind`: the other root was written before `started` recorded it, no
+    settings were saved, the clock was behind at this start, or the record is
+    another one, as on a computer that already runs the update by default.
+    `recab copy` then refuses, and `--discard-changes` starts the record.
+- An older recab that runs again (its root was started) leaves the base as it
+  is. After a copy or update it makes, the base says nothing any more: it is
+  marked `stale` and only its `discarded_before` counts.
 - `recab changes` reads both roots and gives the whole answer. Four or more
   hand changes in one folder are one `files` entry with their number and
   paths. The answer is kept in `/run/recab/changes.json` until the next check
@@ -575,13 +598,17 @@ started the change asked it to stop).
     --discard-changes`) or `combine` from before the first write until the
     root is whole, absent otherwise; and `writing`: `{"pid": N, "since": "<RFC 3339>",
     "by": "<command>"}` while a Recipe write runs, absent otherwise; set by `other-check`,
-    cleared by `other-written`, `copy`, `update` and `started`). Written by recab only, under its lock, by rename, and
+    cleared by `other-written`, `copy`, `update` and `started`; `recorded`:
+    `written` again, which an older recab does not change; and `as_copied`
+    (REQ-10), absent when false). Written by recab only, under its lock, by rename, and
     read back after writing; fields it does not know are kept. The
     fingerprint is one `stat` pass over the other root's own filesystem:
     each node's path, kind, size, inode number, change time, mode and owner.
   - `/var/lib/recab/base.json` (0644): the last common state (REQ-10):
     `schema_version`, `id`, `time`, `packages` (name to `version` and
-    `digest`), `release` (its serial) and `discarded_before` (Unix seconds).
+    `digest`), `release` (its serial), `discarded_before` (Unix seconds),
+    and, only after an update by an older recab (REQ-10), `program` (which
+    recab the updated root had) and `stale`.
     `base-<id>.json.zst` (0600) is its manifest; only the one `base.json` names
     is kept.
   - `/var/lib/recab/copy-when.json`: the setting of `recab copy-when`.

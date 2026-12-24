@@ -629,6 +629,11 @@ fn account_lock_file(target: &Target) -> Result<Option<fs::File>> {
     }
 }
 
+/// Where [`save_upper`] saves the settings before the update to `serial`.
+pub(crate) fn before_update(target: &Target, serial: u64) -> PathBuf {
+    dir(target).join(format!("{SETTINGS_SAVED_PREFIX}{serial}"))
+}
+
 /// Save a faithful copy of the stored upper as `before-<serial>` (the
 /// account files under the account locks) and keep the [`SAVED_KEPT`]
 /// newest. Returns what to tell the person.

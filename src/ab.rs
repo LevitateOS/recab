@@ -833,8 +833,9 @@ pub struct Started {
 /// - Otherwise (shutting down) change nothing.
 ///
 /// Then, whatever the verdict, the entries are put in order and the other
-/// root's checks run once. After a good start a copy that is due
-/// (`recab copy-when days`) is made.
+/// root's checks run once. After a good start both roots are compared when an
+/// older recab made the update ([`crate::changes::settle`]), and a copy that is
+/// due (`recab copy-when days`) is made.
 ///
 /// A boot from a shipped-settings entry (`recab.settings=temporary` on the
 /// kernel command line) is a recovery boot: it only reports how startup
@@ -928,6 +929,13 @@ pub fn started(timeout: Duration) -> Result<Started> {
             if let Err(err) = crate::proven::write_last_good(&running, &init, &health.failed) {
                 eprintln!("recab: warning: the baseline of this start could not be written: {err:#}");
             }
+            // Cut off right after this root became the default: the record is
+            // still the one the other root left about this one.
+            if crate::other_record::last(&running)?.is_some_and(|last| last.slot == booted) {
+                if let Err(err) = crate::other_record::record_previous(&running) {
+                    eprintln!("recab: warning: recording that root {other} is the previous system failed: {err:#}");
+                }
+            }
         }
         Startup::Running | Startup::Failed => {
             let default_slot = match default {
@@ -977,7 +985,7 @@ pub fn started(timeout: Duration) -> Result<Started> {
                     return Err(err);
                 }
                 result.made_default = true;
-                if let Err(err) = record_previous(&running) {
+                if let Err(err) = crate::other_record::record_previous(&running) {
                     eprintln!(
                         "recab: warning: root {other} is the previous system now, but recording that failed: {err:#}"
                     );
@@ -1045,6 +1053,14 @@ pub fn started(timeout: Duration) -> Result<Started> {
     drop(lock);
     if matches!(verdict.verdict.as_str(), "default" | "made_default") {
         crate::stop::arm_signals();
+        crate::copy_when::step_back();
+        let settled = running
+            .target
+            .lock()
+            .and_then(|_lock| crate::changes::settle(&running));
+        if let Err(err) = settled {
+            eprintln!("recab: warning: the two roots were not compared after the update; the next change or 'recab changes' does that: {err:#}");
+        }
         match crate::copy_when::copy_if_due() {
             Ok(done) => {
                 if let Some(note) = done.note {
@@ -1104,7 +1120,7 @@ pub fn keep() -> Result<Kept> {
     let made_default = running.esp.default_slot()? != Some(booted);
     if made_default {
         running.esp.make_default(booted)?;
-        if let Err(err) = record_previous(&running) {
+        if let Err(err) = crate::other_record::record_previous(&running) {
             eprintln!(
                 "recab: warning: root {other} is the previous system now, but recording that failed: {err:#}"
             );
@@ -1155,24 +1171,4 @@ fn recovery_boot(target: &Target) -> Result<bool> {
     Ok(cmdline
         .split_whitespace()
         .any(|word| word == recinit::installed::SETTINGS_TEMPORARY_OPTION))
-}
-
-/// The booted root became the default: the other root holds the system
-/// that ran before. Recorded with its fingerprint when it is mounted.
-fn record_previous(running: &Running) -> Result<()> {
-    let point = running.other_mount()?;
-    let fingerprint = point
-        .as_deref()
-        .map(crate::other_record::fingerprint)
-        .transpose()?;
-    let before = crate::other_record::read(running)?;
-    let record = crate::other_record::record(
-        running,
-        before.as_ref(),
-        Some(Holds::Previous),
-        None,
-        fingerprint,
-        false,
-    );
-    crate::other_record::write(running, &record, point.as_deref())
 }

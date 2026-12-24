@@ -64,7 +64,7 @@ pub(crate) fn when(
     if relation == Relation::Behind {
         let since = match record.filter(|record| record.holds == Some(Holds::Previous)) {
             Some(record) => Some(record.written.clone()),
-            None => crate::base::read(&running.target.state_dir)?.map(|base| base.time),
+            None => crate::base::read(running)?.map(|base| base.time),
         };
         let since = since.and_then(|time| crate::time::parse(&time));
         when.due = when.days.zip(since).map(|(days, since)| {
@@ -175,6 +175,11 @@ pub fn other_prepare() -> Result<Prepared> {
         // Recipe finishes its own change first.
         Some(Half::Recipe(_)) => return Ok(Prepared::nothing(Relation::Unknown, None)),
         _ => {}
+    }
+    match crate::changes::settle(&running) {
+        Err(err) if error_class(&err) == Some(ErrorClass::Stopped) => return Err(err),
+        Err(err) => crate::stop::emit(&format!("recab: warning: {err:#}")),
+        Ok(()) => {}
     }
     let quick = crate::changes::quick(&running, record.as_ref())?;
     if !default {

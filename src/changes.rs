@@ -322,6 +322,8 @@ pub(crate) struct Checked {
     pub alike: Own,
     /// There is a base to compare with.
     pub based: bool,
+    /// Why there is none.
+    no_base: String,
     /// Where the other root is read, when it is mounted for this alone.
     mounted: Option<Mounted>,
 }
@@ -349,12 +351,23 @@ impl Checked {
             other: self.other.slot,
             relation,
             changes: self.changes(),
-            note: (relation == Relation::Unknown).then(|| NO_BASE.to_string()),
+            note: (relation == Relation::Unknown).then(|| self.no_base.clone()),
         }
     }
 }
 
 const NO_BASE: &str = "recab has no record of the last copy, so it cannot tell which root made which change. Look at both; the next copy starts the record.";
+
+/// Why there is no base, and what gives one.
+fn no_base(running: &Running) -> Result<String> {
+    if running.esp.default_slot()? != Some(running.booted) {
+        return Ok(format!(
+            "recab has no record of the last copy, so it cannot tell yet which root made which change. After an update by an older recab it starts the record when root {} becomes the boot default.",
+            running.booted
+        ));
+    }
+    Ok(NO_BASE.to_string())
+}
 
 // ---- comparing ----
 
@@ -716,6 +729,7 @@ pub(crate) fn compare(
         booted,
         other,
         based,
+        no_base: NO_BASE.to_string(),
         mounted: None,
     })
 }
@@ -921,11 +935,15 @@ fn check_at(
     let source = running.bare_root()?;
     let boundaries = crate::booted::boundaries(Some(&point))?;
     let state_dir = &running.target.state_dir;
-    let base = crate::base::read(state_dir)?;
-    let manifest = match &base {
-        Some(base) => crate::base::manifest(state_dir, base)?,
-        None => None,
+    let stored = || -> Result<(Option<Base>, Option<Manifest>)> {
+        let base = crate::base::read(running)?;
+        let manifest = match &base {
+            Some(base) => crate::base::manifest(state_dir, base)?,
+            None => None,
+        };
+        Ok((base, manifest))
     };
+    let (mut base, mut manifest) = stored()?;
     // Before reading: what is written meanwhile is not in the answer.
     let mark = Mark::take(&point);
     let read = |id: &str, slot: Slot, root: &Path| -> Result<Side> {
@@ -939,11 +957,39 @@ fn check_at(
     let booted = read("running", running.booted, &source)?;
     let other = read("other", running.other(), &point)?;
     step(events, "compare", "running");
+    let record = crate::other_record::read(running)?;
+    // The fingerprint is taken after the root was read: equal, it was read as
+    // it was copied.
+    if base.is_none() && record.as_ref().is_some_and(unsettled) {
+        let now = crate::other_record::fingerprint(&point)?;
+        if record.as_ref().and_then(|r| r.fingerprint.as_ref()) == Some(&now) {
+            crate::base::write_after_update(running, &booted, &other)?;
+            (base, manifest) = stored()?;
+        }
+    }
     let mut checked = compare(manifest, booted, other, &boundaries)?;
+    if !checked.based {
+        checked.no_base = no_base(running)?;
+    }
     checked.mounted = mounted;
     keep(running, base.as_ref(), &checked.answer(), mark);
     step(events, "compare", "done");
     Ok(checked)
+}
+
+/// The base can be made from the other root as it is recorded.
+fn unsettled(record: &Record) -> bool {
+    record.as_copied && !record.changed_by_hand && record.writing.is_none()
+}
+
+/// After an update by a recab that kept no base: make it, once, before the
+/// other root is changed (the caller holds the lock). Reads both roots.
+pub(crate) fn settle(running: &Running) -> Result<()> {
+    let record = crate::other_record::read(running)?;
+    if record.as_ref().is_some_and(unsettled) && crate::base::read(running)?.is_none() {
+        check(running, false)?;
+    }
+    Ok(())
 }
 
 /// `recab changes`: what each root has of its own, hand changes included.
@@ -1073,7 +1119,7 @@ impl Quick {
 /// The two receipts against the base, and the hand changes the last full
 /// check of this boot found. Works without root.
 pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick> {
-    let base = crate::base::read(&running.target.state_dir)?;
+    let base = crate::base::read(running)?;
     let half = half_written(record);
     let point = running.other_mount()?;
     let kept = kept(running, base.as_ref());
@@ -1102,12 +1148,18 @@ pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick>
     let other = point
         .and_then(|point| versions(&point))
         .filter(|_| !matches!(half, Some(Half::Copy)));
+    let was = match (&base, record) {
+        (Some(base), _) => Some(&base.packages),
+        // Still what the booted root was copied from.
+        (None, Some(record)) if unsettled(record) => other.as_ref(),
+        _ => None,
+    };
     let of = |slot: Slot, own: Option<&Versions>, beside: Option<&Versions>| -> Vec<Change> {
         let Some(own) = own else {
             return Vec::new();
         };
-        let was = match (&base, beside) {
-            (Some(base), _) => base.packages.clone(),
+        let was = match (was, beside) {
+            (Some(was), _) => was.clone(),
             (None, Some(beside)) => own
                 .iter()
                 .filter(|(name, version)| beside.get(*name) == Some(version))
@@ -1152,8 +1204,8 @@ pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick>
             ));
             Relation::Unknown
         }
-        None if base.is_none() && relation != Relation::Same => {
-            note = Some(NO_BASE.to_string());
+        None if was.is_none() && relation != Relation::Same => {
+            note = Some(no_base(running)?);
             Relation::Unknown
         }
         None => relation,
@@ -1220,7 +1272,7 @@ fn kept(running: &Running, base: Option<&Base>) -> Option<Kept> {
 /// The other root is a fresh copy: nothing differs. `mark` was taken before
 /// the copy was read for the base.
 pub(crate) fn keep_same(running: &Running, mark: Option<Mark>) -> Result<()> {
-    let base = crate::base::read(&running.target.state_dir)?;
+    let base = crate::base::read(running)?;
     let same = Changes {
         schema_version: CHANGES_SCHEMA_VERSION,
         booted: running.booted,

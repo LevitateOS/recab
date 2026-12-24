@@ -28,6 +28,11 @@
 //!   `combine`): set before the first write, gone with the record of the
 //!   finished root. While it is there the root is half-written.
 //!
+//! - `recorded`: `written` again, by every recab that keeps a base. A recab
+//!   before 0.4.0 changes only `written`, which tells its records apart.
+//! - `as_copied`: the other root is as it was when the booted one was made
+//!   from it by an update of such a recab ([`previous`]).
+//!
 //! recab alone writes the file, under its lock, by rename. Fields it does
 //! not know are kept. After writing it reads the file and the root again: a
 //! difference is an error, never a silent pass.
@@ -136,9 +141,23 @@ pub(crate) struct Record {
     /// The root is half-written: an overwrite began and did not finish.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overwriting: Option<Overwrite>,
+    /// `written`, from a recab that keeps a base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<String>,
+    /// With this fingerprint the root is what the booted one was copied from,
+    /// and no base says so yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_copied: bool,
     /// Fields of later recab versions, kept as they are.
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Record {
+    /// Written by a recab that keeps a base.
+    pub fn of_this_recab(&self) -> bool {
+        self.recorded.as_ref() == Some(&self.written)
+    }
 }
 
 pub(crate) fn path(running: &Running) -> PathBuf {
@@ -149,6 +168,12 @@ pub(crate) fn path(running: &Running) -> PathBuf {
 /// the booted root (written before the roots swapped) says nothing about
 /// the other root and counts as none.
 pub(crate) fn read(running: &Running) -> Result<Option<Record>> {
+    Ok(last(running)?.filter(|record| record.slot == running.other()))
+}
+
+/// The record, also when it is about the booted root: what the root beside it
+/// left while that one ran.
+pub(crate) fn last(running: &Running) -> Result<Option<Record>> {
     let file = path(running);
     let Some(text) = target_root::read_optional(&file)? else {
         return Ok(None);
@@ -159,7 +184,7 @@ pub(crate) fn read(running: &Running) -> Result<Option<Record>> {
             file.display()
         )
     })?;
-    Ok((record.slot == running.other()).then_some(record))
+    Ok(Some(record))
 }
 
 /// A record about the other root, keeping the fields of `before` that
@@ -172,16 +197,19 @@ pub(crate) fn record(
     fingerprint: Option<String>,
     changed_by_hand: bool,
 ) -> Record {
+    let written = crate::time::now();
     Record {
         schema_version: RECORD_SCHEMA_VERSION,
         slot: running.other(),
         holds,
         serial,
-        written: crate::time::now(),
+        recorded: Some(written.clone()),
+        written,
         fingerprint,
         changed_by_hand,
         writing: None,
         overwriting: None,
+        as_copied: false,
         rest: before.map(|b| b.rest.clone()).unwrap_or_default(),
     }
 }
@@ -259,6 +287,65 @@ pub(crate) fn record_written(running: &Running, holds: Holds, serial: Option<u64
     Ok(print)
 }
 
+/// Record that the booted root became the default, so the other one holds the
+/// system that ran before (the caller holds the lock). First what the last
+/// record says about the base is settled, because it is gone then.
+pub(crate) fn record_previous(running: &Running) -> Result<()> {
+    crate::base::give_up_outdated(running)?;
+    let copied = match crate::base::read(running)? {
+        Some(_) => None,
+        None => copied_after(running)?,
+    };
+    let point = running.other_mount()?;
+    let seen = point.as_deref().map(look).transpose()?;
+    let before = read(running)?;
+    let mut after = record(
+        running,
+        before.as_ref(),
+        Some(Holds::Previous),
+        None,
+        seen.as_ref().map(|seen| seen.fingerprint.clone()),
+        false,
+    );
+    after.as_copied = matches!((copied, seen), (Some(copied), Some(seen)) if seen.newest < copied);
+    write(running, &after, point.as_deref())
+}
+
+/// A moment (seconds, nanoseconds) before which the other root was copied into
+/// the booted one and since which it can only have been changed while the
+/// booted root ran: known after an update by a recab without a base, from the
+/// settings it saved right before the copy. A file of the other root changed
+/// before that moment is in the copy; a later change has a later change time.
+/// `None` when the record does not say that the booted root is that update,
+/// or this start's clock is behind.
+fn copied_after(running: &Running) -> Result<Option<(i64, i64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let Some((last, serial)) = last(running)?.and_then(|last| {
+        let serial = last.serial?;
+        (last.slot == running.booted && last.holds == Some(Holds::Update) && !last.of_this_recab())
+            .then_some((last, serial))
+    }) else {
+        return Ok(None);
+    };
+    let root = &running.target.root;
+    if last.overwriting.is_some() || crate::base::release(root)? != Some(serial) {
+        return Ok(None);
+    }
+    let changed = |path: &Path| {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some((meta.ctime(), meta.ctime_nsec()))
+    };
+    let saved = changed(&crate::settings::before_update(&running.target, serial));
+    let applied = changed(&root.join(crate::base::RELEASE_FILE));
+    let (Some(saved), Some(applied)) = (saved, applied) else {
+        return Ok(None);
+    };
+    let moment = saved.min(applied);
+    Ok(crate::proven::started_at()
+        .is_some_and(|started| started > moment)
+        .then_some(moment))
+}
+
 /// Record that process `pid` begins writing into the other root (the
 /// caller holds the lock): the record `before` with `writing` set, or, with
 /// no record, one that holds nothing recorded. The time the root was last
@@ -282,15 +369,37 @@ pub(crate) fn set_writing(
 /// visited in byte order; mount points inside the root (another device)
 /// are left out with all below them.
 pub(crate) fn fingerprint(root: &Path) -> Result<String> {
-    let top = std::fs::File::open(root).with_context(|| format!("opening '{}'", root.display()))?;
-    let device = std::os::unix::fs::MetadataExt::dev(&top.metadata()?);
-    let mut hash = Sha256::new();
-    walk(&top, b"", device, &mut hash)
-        .with_context(|| format!("reading every node of '{}'", root.display()))?;
-    Ok(format!("sha256:{:x}", hash.finalize()))
+    Ok(look(root)?.fingerprint)
 }
 
-fn walk(dir: &std::fs::File, prefix: &[u8], device: u64, hash: &mut Sha256) -> Result<()> {
+/// One `stat` pass over a root.
+struct Seen {
+    fingerprint: String,
+    /// The latest change time of any node, the root's own folder included.
+    newest: (i64, i64),
+}
+
+fn look(root: &Path) -> Result<Seen> {
+    use std::os::unix::fs::MetadataExt;
+    let top = std::fs::File::open(root).with_context(|| format!("opening '{}'", root.display()))?;
+    let meta = top.metadata()?;
+    let mut hash = Sha256::new();
+    let mut newest = (meta.ctime(), meta.ctime_nsec());
+    walk(&top, b"", meta.dev(), &mut hash, &mut newest)
+        .with_context(|| format!("reading every node of '{}'", root.display()))?;
+    Ok(Seen {
+        fingerprint: format!("sha256:{:x}", hash.finalize()),
+        newest,
+    })
+}
+
+fn walk(
+    dir: &std::fs::File,
+    prefix: &[u8],
+    device: u64,
+    hash: &mut Sha256,
+    newest: &mut (i64, i64),
+) -> Result<()> {
     let mut names = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
         .map(|entry| entry.map(|e| e.file_name()))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -317,6 +426,7 @@ fn walk(dir: &std::fs::File, prefix: &[u8], device: u64, hash: &mut Sha256) -> R
         if st.st_dev != device {
             continue;
         }
+        *newest = (*newest).max((st.st_ctime, st.st_ctime_nsec));
         let mut path = prefix.to_vec();
         if !path.is_empty() {
             path.push(b'/');
@@ -359,7 +469,7 @@ fn walk(dir: &std::fs::File, prefix: &[u8], device: u64, hash: &mut Sha256) -> R
                 return Err(std::io::Error::last_os_error().into());
             }
             let child = unsafe { std::fs::File::from_raw_fd(fd) };
-            walk(&child, &path, device, hash)?;
+            walk(&child, &path, device, hash, newest)?;
         }
     }
     Ok(())

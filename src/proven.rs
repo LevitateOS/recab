@@ -89,6 +89,14 @@ pub(crate) fn started_state(running: &Running) -> Option<StartedState> {
     read_json::<StartedState>(Path::new(STARTED_FILE)).filter(|s| s.boot_id == boot_id(running))
 }
 
+/// When [`STARTED_FILE`] was written (seconds, nanoseconds, by the clock as it
+/// was then).
+pub(crate) fn started_at() -> Option<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(STARTED_FILE).ok()?;
+    Some((meta.mtime(), meta.mtime_nsec()))
+}
+
 pub(crate) fn write_started_state(state: &StartedState) -> Result<()> {
     write_json(Path::new(STARTED_FILE), state)
 }
