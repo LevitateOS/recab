@@ -149,15 +149,15 @@ mod text {
 
     pub mod pairs {
         use super::*;
+        type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+
         pub fn serialize<S: Serializer>(
             pairs: &[(Vec<u8>, Vec<u8>)],
             s: S,
         ) -> Result<S::Ok, S::Error> {
             s.collect_seq(pairs.iter().map(|(name, value)| (encode(name), encode(value))))
         }
-        pub fn deserialize<'de, D: Deserializer<'de>>(
-            d: D,
-        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, D::Error> {
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Pairs, D::Error> {
             Vec::<(String, String)>::deserialize(d)?
                 .into_iter()
                 .map(|(name, value)| Ok((decode(name)?, decode(value)?)))
