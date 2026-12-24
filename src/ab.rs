@@ -288,8 +288,8 @@ pub fn copy(options: CopyOptions, quiet: bool, events: bool) -> Result<Copied> {
     crate::proven::require_proven(&running)?;
     if events {
         crate::stop::plan(&[
-            ("check", "Look at both systems"),
-            ("copy", "Copy the running system"),
+            ("check", "Look at both roots"),
+            ("copy", "Copy the booted root"),
             ("boot", "Make the copy ready to start"),
         ]);
         crate::stop::step("check", "running");

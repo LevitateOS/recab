@@ -885,8 +885,8 @@ pub fn changes(events: bool) -> Result<ChangesAnswer> {
     let _lock = running.target.lock()?;
     if events {
         crate::stop::plan(&[
-            ("running", "Read the running system"),
-            ("other", "Read the other system"),
+            ("running", "Read the booted root"),
+            ("other", "Read the other root"),
             ("compare", "Compare them with the last copy"),
         ]);
     }

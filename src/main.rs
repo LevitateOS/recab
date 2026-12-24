@@ -202,7 +202,7 @@ enum Command {
         timeout: u64,
     },
 
-    /// Read the running system and the other root and say how alike they
+    /// Read the booted root and the other root and say how alike they
     /// are; changes neither.
     Compare {
         /// Compare two system trees mounted at these paths instead of this
@@ -1005,11 +1005,11 @@ fn copy_when_text(when: &recab::CopyWhen) -> String {
 fn print_comparison(comparison: &recab::Comparison) {
     let differing = comparison.differences.len() as u64 + comparison.more;
     println!(
-        "Running system: {} files, {} bytes",
+        "Booted root: {} files, {} bytes",
         comparison.running.files, comparison.running.bytes
     );
     println!(
-        "Other system:   {} files, {} bytes",
+        "Other root:  {} files, {} bytes",
         comparison.other.files, comparison.other.bytes
     );
     println!(
@@ -1037,8 +1037,8 @@ fn print_comparison(comparison: &recab::Comparison) {
     println!("Differences: {differing}");
     for difference in &comparison.differences {
         let change = match difference.change {
-            recab::DifferenceKind::OnlyRunning => "only in the running system",
-            recab::DifferenceKind::OnlyOther => "only in the other system",
+            recab::DifferenceKind::OnlyRunning => "only in the booted root",
+            recab::DifferenceKind::OnlyOther => "only in the other root",
             recab::DifferenceKind::Content => "content differs",
             recab::DifferenceKind::Metadata => "same content",
         };

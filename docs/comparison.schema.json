@@ -76,12 +76,12 @@
       "oneOf": [
         {
           "const": "only-running",
-          "description": "Only the running system has it. A folder stands for all it holds.",
+          "description": "Only the booted root has it. A folder stands for all it holds.",
           "type": "string"
         },
         {
           "const": "only-other",
-          "description": "Only the other system has it. A folder stands for all it holds.",
+          "description": "Only the other root has it. A folder stands for all it holds.",
           "type": "string"
         },
         {

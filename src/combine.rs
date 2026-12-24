@@ -784,9 +784,9 @@ pub fn combine(take: &[(Slot, String)], events: bool) -> Result<Combined> {
     crate::proven::require_proven(&running)?;
     if events {
         crate::stop::plan(&[
-            ("check", "Look at both systems"),
-            ("save", "Save the changes of the other system"),
-            ("copy", "Copy the running system"),
+            ("check", "Look at both roots"),
+            ("save", "Save the changes of the other root"),
+            ("copy", "Copy the booted root"),
             ("files", "Put changed files back"),
             ("programs", "Put programs back"),
             ("boot", "Make it ready to start"),

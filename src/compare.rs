@@ -56,9 +56,9 @@ pub struct FolderSize {
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum DifferenceKind {
-    /// Only the running system has it. A folder stands for all it holds.
+    /// Only the booted root has it. A folder stands for all it holds.
     OnlyRunning,
-    /// Only the other system has it. A folder stands for all it holds.
+    /// Only the other root has it. A folder stands for all it holds.
     OnlyOther,
     /// Both have it and what it holds differs.
     Content,
@@ -241,7 +241,7 @@ pub(crate) fn set_beside(
             (Some(here), Some(there)) if here.kind != there.kind => Some((
                 DifferenceKind::Content,
                 Some(format!(
-                    "{} in the running system, {} in the other",
+                    "{} in the booted root, {} in the other",
                     what(&here.kind),
                     what(&there.kind)
                 )),
@@ -324,7 +324,7 @@ pub(crate) fn set_beside(
     }
 }
 
-/// Read the running system and the other root and set them side by side.
+/// Read the booted root and the other root and set them side by side.
 /// With `events`, each step is reported on stderr as it starts and ends.
 pub fn compare(events: bool) -> Result<Comparison> {
     require_root("compare")?;
@@ -345,8 +345,8 @@ pub fn compare(events: bool) -> Result<Comparison> {
     let other = side(running.other())?;
     if events {
         crate::stop::plan(&[
-            ("running", "Read the running system"),
-            ("other", "Read the other system"),
+            ("running", "Read the booted root"),
+            ("other", "Read the other root"),
             ("compare", "Compare them"),
         ]);
     }
@@ -391,7 +391,7 @@ pub fn compare(events: bool) -> Result<Comparison> {
 }
 
 /// The same for two system trees that are mounted already, for an installer
-/// or a check: `running` is taken as the running system. Takes no lock and
+/// or a check: `running` is taken as the booted root. Takes no lock and
 /// mounts nothing.
 pub fn compare_roots(running: &Path, other: &Path) -> Result<Comparison> {
     let side = || ComparedSystem {
