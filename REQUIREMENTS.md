@@ -301,7 +301,7 @@ the boot default; REQ-6 decides what happens after the reboot.
   `recipe`, `RECUPDATE_CACHE_DIR`, the folder recupdate fetches into,
   `RECAB_LOCK_FD`, a lock passed down (section 3), and `RC_SVCNAME`, by which
   `recab started` knows that OpenRC's `recab-started` service runs it (not an
-  argument of the script: a root updated from 1.3 still has the old script).
+  argument of the script: a root updated from 1.2 still has the old script).
   It runs both programs by the paths it found, names those paths in the step 1
   and step 3 lines, and passes them its environment unchanged. No variable
   names a program for recab.

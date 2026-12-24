@@ -124,7 +124,7 @@ written to the other root; then it says that they were not looked for since.
 - **The other root is brought up to date by itself**: before Recipe's next
   change, or some days after a good start (`recab copy-when`). Only when it
   is behind; its own changes always stop that.
-- **After an update from LevitateOS 1.3** the older root counts as behind, so
+- **After an update from LevitateOS 1.2** the older root counts as behind, so
   the next change copies by itself. Unless something was written to it before
   the new system had started well: then recab cannot tell, `recab copy`
   refuses, and `recab copy --discard-changes` starts the record.
