@@ -6,8 +6,8 @@ use anyhow::Result;
 use tool_contract::Contract;
 
 use crate::{
-    BootOther, ChangesAnswer, CombinePlan, Combined, Comparison, Copied, CopyWhen, ErrorPayload,
-    Event, Health, Kept, OtherRecorded, Prepared, SettingsRequests, SettingsSaved, Started, Status,
+    BootOther, ChangesAnswer, Comparison, Copied, CopyPlan, ErrorPayload, Event, Health, Kept,
+    OtherRecorded, SettingsRequests, SettingsSaved, Started, Status,
     UpdateLine, VerifiedInstallation,
 };
 
@@ -17,10 +17,7 @@ pub fn export() -> Result<Contract> {
     c.schema::<Status>(docs, "status")?
         .schema::<ChangesAnswer>(docs, "changes")?
         .schema::<Copied>(docs, "copy")?
-        .schema::<CopyWhen>(docs, "copy-when")?
-        .schema::<CombinePlan>(docs, "combine-plan")?
-        .schema::<Combined>(docs, "combine")?
-        .schema::<Prepared>(docs, "other-prepare")?
+        .schema::<CopyPlan>(docs, "copy-plan")?
         .schema::<Started>(docs, "started")?
         .schema::<Comparison>(docs, "comparison")?
         .schema::<Health>(docs, "health")?

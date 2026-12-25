@@ -4,7 +4,7 @@
 //! - `/run/recab/started.json`: this boot's startup verdict, written by
 //!   `recab started` (`starting` when it begins, then `default`,
 //!   `made_default`, `held_back`, `restarting` or `inconclusive`) and by
-//!   `recab keep` (`kept`). Read by `status` and by the write rule.
+//!   `recab keep` (`kept`). Read by `status`.
 //! - `/var/lib/recab/last-good.json`: the failed services of the last start
 //!   of the current default root that finished and became (or was) the
 //!   default. A trial is held back when something fails that did not fail
@@ -16,11 +16,6 @@
 //! - `/run/recab/other-health.json`: the other root's checks, run under the
 //!   lock by `boot-other`, update step 5 and `started` (once per boot), and
 //!   removed when a write into the other root begins. `status` only reads it.
-//!
-//! The write rule ([`require_proven`]): while the booted root is not the
-//! boot default and the other root can be started, nothing writes the other
-//! root: it is the root that starts if the booted one fails. `recab keep`
-//! ends the trial.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -29,7 +24,6 @@ use std::time::{Duration, Instant};
 
 use crate::ab::Running;
 use crate::changes::{half_written, Half};
-use crate::error::refuse;
 use crate::Slot;
 
 const STARTED_FILE: &str = "/run/recab/started.json";
@@ -225,7 +219,7 @@ pub struct OtherHealth {
     pub healthy: bool,
     /// Why it should not be started, as facts with the way forward.
     pub problems: Vec<String>,
-    /// Facts that do not stop it (a hand change, a clean unmounted root).
+    /// Facts that do not stop it (a clean unmounted root).
     pub notes: Vec<String>,
 }
 
@@ -241,15 +235,8 @@ pub(crate) fn forget_health() {
 
 /// Run the other root's checks (the caller holds the lock) and cache them.
 /// Cheapest first: mounted (else `e2fsck -n`, bounded), its slot marker,
-/// its init, no unfinished Recipe write. A hand change is a note.
+/// its init, no unfinished Recipe write.
 pub(crate) fn check_other(running: &Running) -> Result<OtherHealth> {
-    check_other_with_fingerprint(running, None)
-}
-
-pub(crate) fn check_other_with_fingerprint(
-    running: &Running,
-    verified_fingerprint: Option<&str>,
-) -> Result<OtherHealth> {
     let other = running.other();
     let mut problems = Vec::new();
     let mut notes = Vec::new();
@@ -260,7 +247,7 @@ pub(crate) fn check_other_with_fingerprint(
     let fsdev = match crate::luks::open_other(&device, &format!("root {other}")) {
         Ok(fsdev) => fsdev,
         Err(err) => {
-            problems.push(format!("{err:#}. 'recab copy --discard-changes' creates it anew."));
+            problems.push(format!("{err:#}. 'recab copy --fresh' creates it anew."));
             let health = OtherHealth {
                 schema_version: 1,
                 boot_id: boot_id(running),
@@ -288,7 +275,7 @@ pub(crate) fn check_other_with_fingerprint(
                     }
                     Err(err) => {
                         problems.push(format!(
-                            "root {other}'s filesystem does not mount ({err:#}). 'recab copy --discard-changes' creates it anew."
+                            "root {other}'s filesystem does not mount ({err:#}). 'recab copy --fresh' creates it anew."
                         ));
                         None
                     }
@@ -296,13 +283,13 @@ pub(crate) fn check_other_with_fingerprint(
             }
             Fsck::TimedOut => {
                 problems.push(format!(
-                    "e2fsck -n did not finish within {OTHER_FSCK_SECS} s, so the state of root {other}'s filesystem is unknown. 'recab copy --discard-changes' creates it anew."
+                    "e2fsck -n did not finish within {OTHER_FSCK_SECS} s, so the state of root {other}'s filesystem is unknown. 'recab copy --fresh' creates it anew."
                 ));
                 None
             }
             Fsck::Errors(code) => {
                 problems.push(format!(
-                    "root {other}'s filesystem has errors (e2fsck -n exit {code}), so this boot did not mount it. 'recab copy --discard-changes' creates it anew."
+                    "root {other}'s filesystem has errors (e2fsck -n exit {code}), so this boot did not mount it. 'recab copy --fresh' creates it anew."
                 ));
                 None
             }
@@ -343,39 +330,21 @@ pub(crate) fn check_other_with_fingerprint(
             });
         if !executable {
             problems.push(format!(
-                "its init does not resolve: /{init} in root {other} is not an executable file, so root {other} cannot start. 'recab copy' makes it a copy of the booted root."
+                "its init does not resolve: /{init} in root {other} is not an executable file, so root {other} cannot start. 'recab copy --fresh' makes it exactly the booted root."
             ));
         }
     }
     let record = crate::other_record::read(running)?;
-    if let Some(half @ (Half::Copy | Half::Combine)) = half_written(record.as_ref()) {
+    if let Some(half @ (Half::Copy | Half::Merge)) = half_written(record.as_ref()) {
         problems.push(half.text(other));
     }
     if let Some(writing) = record.as_ref().and_then(|r| r.writing.as_ref()) {
         let what = writing.by.as_deref().map(|b| format!("'{b}', ")).unwrap_or_default();
         problems.push(format!(
-            "a system change into root {other} ({what}process {}, started {}) did not finish. Run the same command again to finish it, or 'recab copy --discard-changes'.",
+            "a system change into root {other} ({what}process {}, started {}) did not finish. Run the same command again to finish it, or 'recab copy --fresh'.",
             writing.pid,
             crate::time::local_clock(&writing.since)
         ));
-    }
-    if let (Some(rec), Some(point)) = (record.as_ref(), point.as_ref()) {
-        if rec.writing.is_none() {
-            if let Some(recorded) = &rec.fingerprint {
-                let matches = match verified_fingerprint {
-                    Some(fp) => fp == recorded,
-                    None => &crate::other_record::fingerprint(point)? == recorded,
-                };
-                if !matches {
-                    notes.push(format!(
-                        "root {other} was changed after recab or Recipe last wrote it ('recab compare' lists the differences)"
-                    ));
-                }
-            }
-        }
-        if rec.changed_by_hand {
-            notes.push(format!("root {other} was changed by hand"));
-        }
     }
     drop(temporary);
     let health = OtherHealth {
@@ -436,33 +405,4 @@ fn e2fsck_clean(device: &Path) -> Fsck {
             Err(_) => return Fsck::Errors(-1),
         }
     }
-}
-
-/// The write rule: refuse (exit 21) while the booted root is not the boot
-/// default and the other root can be started. `recab keep` overrides.
-pub(crate) fn require_proven(running: &Running) -> Result<()> {
-    let (booted, other) = (running.booted, running.other());
-    if running.esp.default_slot()? == Some(booted) || running.esp.missing_boot_file(other)?.is_some() {
-        return Ok(());
-    }
-    let state = started_state(running);
-    let text = match state.as_ref().map(|s| s.verdict.as_str()) {
-        Some("starting") => format!(
-            "Root {booted} started at this boot and has not finished starting yet, so it is not the boot default. \
-Root {other} is the boot default: the root that starts if {booted} fails. Writing root {other} now would overwrite it. \
-Wait until startup finishes ('recab health' waits for it), or run 'recab keep' to make root {booted} the default now."
-        ),
-        Some("held_back") => format!(
-            "Root {booted} finished starting, but these services failed that started on root {other}: {}. \
-Root {booted} was not made the boot default, so the next start goes back to root {other}. \
-Writing root {other} now would overwrite it. To keep root {booted} anyway, run 'recab keep', then run the command again.",
-            state.map(|s| s.new_failures.join(", ")).unwrap_or_default()
-        ),
-        _ => format!(
-            "Root {booted} is not the boot default, and root {other} can be started: it is the root that starts if {booted} fails \
-(the default names another entry, or making {booted} the default did not happen). Writing root {other} now would overwrite it. \
-Run 'recab keep' to make root {booted} the default, then run the command again."
-        ),
-    };
-    Err(refuse(text))
 }

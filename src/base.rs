@@ -33,8 +33,7 @@ pub(crate) const RELEASE_FILE: &str = "usr/lib/levitate/release.json";
 /// The files accounts are in; a program that brings an account changes them.
 pub(crate) const ACCOUNT_FILES: &[&str] = &["etc/passwd", "etc/group", "etc/shadow", "etc/gshadow"];
 
-/// `/var/lib/recab/base.json`, readable by everyone. Recipe reads
-/// `discarded_before`.
+/// `/var/lib/recab/base.json`, readable by everyone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Base {
     pub schema_version: u32,
@@ -44,18 +43,10 @@ pub(crate) struct Base {
     pub packages: Versions,
     /// The serial of the release both roots held.
     pub release: Option<u64>,
-    /// Changes made in a root before this moment (seconds since 1970) and
-    /// gone from it were dropped on purpose (`recab copy --discard-changes`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discarded_before: Option<u64>,
     /// Made after an update by a recab that wrote no base: which recab the
     /// updated root had then ([`program`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
-    /// An older recab made a copy since: this says nothing about the roots
-    /// any more, and is kept for `discarded_before`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub stale: bool,
 }
 
 /// What both roots held, file by file.
@@ -102,7 +93,7 @@ fn manifest_name(id: &str) -> String {
 /// The base; `None` when there is none this recab can read, or an older recab
 /// made a copy since (the next copy writes one).
 pub(crate) fn read(running: &Running) -> Result<Option<Base>> {
-    let Some(base) = stored(&running.target.state_dir)?.filter(|base| !base.stale) else {
+    let Some(base) = stored(&running.target.state_dir)? else {
         return Ok(None);
     };
     let last = crate::other_record::last(running)?;
@@ -136,20 +127,11 @@ fn program(running: &Running) -> Option<String> {
 /// so is written over (the caller holds the lock).
 pub(crate) fn give_up_outdated(running: &Running) -> Result<()> {
     let state_dir = &running.target.state_dir;
-    match stored(state_dir)? {
-        Some(base) if !base.stale && read(running)?.is_none() => {
-            save(state_dir, &Base { stale: true, ..base })
-        }
-        _ => Ok(()),
+    if stored(state_dir)?.is_some() && read(running)?.is_none() {
+        let path = state_dir.join(BASE);
+        std::fs::remove_file(&path).with_context(|| format!("removing '{}'", path.display()))?;
     }
-}
-
-fn save(state_dir: &Path, base: &Base) -> Result<()> {
-    let mut text = serde_json::to_vec_pretty(base)?;
-    text.push(b'\n');
-    let path = state_dir.join(BASE);
-    target_root::write_durable(&path, &text, Some(0o644))
-        .with_context(|| format!("writing '{}'", path.display()))
+    Ok(())
 }
 
 fn stored(state_dir: &Path) -> Result<Option<Base>> {
@@ -180,8 +162,6 @@ pub(crate) struct Copy<'a> {
     pub from: Slot,
     pub from_files: Inventory,
     pub to_files: Inventory,
-    /// The copy dropped changes on purpose.
-    pub discarded: bool,
 }
 
 /// Write the base of the copy an update by an older recab made: the other
@@ -214,7 +194,6 @@ pub(crate) fn write_after_update(
         from: other.slot,
         from_files: other.files.clone(),
         to_files,
-        discarded: false,
     };
     write_with(&running.target.state_dir, copy, program(running))
 }
@@ -225,13 +204,8 @@ pub(crate) fn write(state_dir: &Path, copy: Copy) -> Result<()> {
 }
 
 fn write_with(state_dir: &Path, copy: Copy, program: Option<String>) -> Result<()> {
-    let before = stored(state_dir)?;
     let receipt = crate::receipt::text(copy.source)?;
     let time = std::time::SystemTime::now();
-    let seconds = time
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or_default();
     let base = Base {
         schema_version: SCHEMA_VERSION,
         id: format!(
@@ -242,13 +216,7 @@ fn write_with(state_dir: &Path, copy: Copy, program: Option<String>) -> Result<(
         time: crate::time::rfc3339(time),
         packages: crate::receipt::versions(receipt.as_deref())?,
         release: release(copy.source)?,
-        discarded_before: if copy.discarded {
-            Some(seconds)
-        } else {
-            before.and_then(|base| base.discarded_before)
-        },
         program,
-        stale: false,
     };
     let manifest = Manifest {
         id: base.id.clone(),
@@ -259,13 +227,17 @@ fn write_with(state_dir: &Path, copy: Copy, program: Option<String>) -> Result<(
             (copy.from.other(), copy.to_files),
         ]),
     };
-    let path = state_dir.join(manifest_name(&base.id));
+    let manifest_path = state_dir.join(manifest_name(&base.id));
     let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
     serde_json::to_writer(&mut encoder, &manifest)?;
-    target_root::write_durable(&path, &encoder.finish()?, Some(0o600))
+    target_root::write_durable(&manifest_path, &encoder.finish()?, Some(0o600))
+        .with_context(|| format!("writing '{}'", manifest_path.display()))?;
+    let mut text = serde_json::to_vec_pretty(&base)?;
+    text.push(b'\n');
+    let path = state_dir.join(BASE);
+    target_root::write_durable(&path, &text, Some(0o644))
         .with_context(|| format!("writing '{}'", path.display()))?;
-    save(state_dir, &base)?;
-    for old in old_manifests(state_dir, &path)? {
+    for old in old_manifests(state_dir, &manifest_path)? {
         let _ = std::fs::remove_file(old);
     }
     Ok(())

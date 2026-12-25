@@ -98,47 +98,6 @@
         }
       ]
     },
-    "CopyMode": {
-      "oneOf": [
-        {
-          "const": "before-change",
-          "description": "Right before the next change of a program goes into the other root.",
-          "type": "string"
-        },
-        {
-          "const": "days",
-          "description": "`days` days after the other root fell behind.",
-          "type": "string"
-        }
-      ]
-    },
-    "CopyWhen": {
-      "description": "`recab copy-when --json`, and `copy_when` in `recab status`.",
-      "properties": {
-        "days": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "due": {
-          "description": "When the next copy is due (RFC 3339): with `days`, while the other\nroot is behind.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "mode": {
-          "$ref": "#/$defs/CopyMode"
-        }
-      },
-      "required": [
-        "mode"
-      ],
-      "type": "object"
-    },
     "Holds": {
       "description": "What the other root holds.",
       "oneOf": [
@@ -286,11 +245,6 @@
           "type": "string"
         },
         {
-          "const": "combine",
-          "description": "`recab combine`; the next one finishes it.",
-          "type": "string"
-        },
-        {
           "const": "recipe",
           "description": "A system change by Recipe.",
           "type": "string"
@@ -344,7 +298,7 @@
       "description": "The booted root: locked (read-only)."
     },
     "booted_is_default": {
-      "description": "The booted root is the boot default. While it is not and the other\nroot can be started, nothing writes the other root ('recab keep').",
+      "description": "The booted root is the boot default ('recab keep' makes it that).",
       "type": "boolean"
     },
     "by_hand_checked": {
@@ -357,10 +311,6 @@
         "$ref": "#/$defs/Change"
       },
       "type": "array"
-    },
-    "copy_when": {
-      "$ref": "#/$defs/CopyWhen",
-      "description": "When the other root is made a copy again without being asked."
     },
     "encryption": {
       "description": "Disk encryption: `luks2` when the booted root is a LUKS container,\nelse `none`.",
@@ -551,7 +501,6 @@
     "relation",
     "changes",
     "by_hand_checked",
-    "copy_when",
     "other_changed",
     "booted_is_default",
     "startup",

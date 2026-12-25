@@ -1,7 +1,7 @@
 //! What recab reads of Recipe's receipt (`usr/lib/recipe/system.json`), the
 //! list of the packages a root holds with every file they own. Recipe owns the
 //! format (its `src/system.rs`). recab only reads it, but for [`without`], which
-//! `combine` uses on the copy it is making.
+//! `copy` uses on the copy it is making.
 
 use anyhow::{Context, Result};
 use serde::de::{self, IgnoredAny, SeqAccess, Visitor};

@@ -159,8 +159,6 @@ impl Change {
 pub enum Unfinished {
     /// A copy or an update.
     Copy,
-    /// `recab combine`; the next one finishes it.
-    Combine,
     /// A system change by Recipe.
     Recipe,
 }
@@ -916,7 +914,7 @@ pub(crate) fn check(running: &Running, events: bool) -> Result<Checked> {
 
 /// Where the other root can be read: where it is mounted, else mounted
 /// read-only for this run.
-fn other_root(running: &Running) -> Result<(PathBuf, Option<Mounted>)> {
+pub(crate) fn other_root(running: &Running) -> Result<(PathBuf, Option<Mounted>)> {
     if let Some(point) = running.other_mount()? {
         return Ok((point, None));
     }
@@ -927,7 +925,7 @@ fn other_root(running: &Running) -> Result<(PathBuf, Option<Mounted>)> {
     Ok((point, Some(mounted)))
 }
 
-fn check_at(
+pub(crate) fn check_at(
     running: &Running,
     (point, mounted): (PathBuf, Option<Mounted>),
     events: bool,
@@ -1016,7 +1014,7 @@ pub fn changes(events: bool) -> Result<ChangesAnswer> {
             Err(err) => {
                 crate::stop::check()?;
                 no_mount = Some(format!(
-                    "Root {other} could not be mounted, so what it holds is not known ({err:#}). If nothing in it matters, 'recab copy --discard-changes' overwrites it.",
+                    "Root {other} could not be mounted, so what it holds is not known ({err:#}). If nothing in it matters, 'recab copy --fresh' overwrites it.",
                     other = running.other()
                 ));
                 None
@@ -1053,8 +1051,8 @@ pub fn changes(events: bool) -> Result<ChangesAnswer> {
 pub(crate) enum Half {
     /// A copy or update into it did not finish: nothing in it is anyone's.
     Copy,
-    /// `recab combine` did not finish.
-    Combine,
+    /// So did one that had saved what the root had of its own.
+    Merge,
     /// A Recipe change into it did not finish.
     Recipe(crate::other_record::Writing),
 }
@@ -1062,8 +1060,7 @@ pub(crate) enum Half {
 impl Half {
     fn unfinished(&self) -> Unfinished {
         match self {
-            Half::Copy => Unfinished::Copy,
-            Half::Combine => Unfinished::Combine,
+            Half::Copy | Half::Merge => Unfinished::Copy,
             Half::Recipe(_) => Unfinished::Recipe,
         }
     }
@@ -1072,8 +1069,8 @@ impl Half {
     pub fn text(&self, other: Slot) -> String {
         match self {
             Half::Copy => format!("A copy into root {other} did not finish. Run 'recab copy' again."),
-            Half::Combine => format!(
-                "'recab combine' did not finish: root {other} does not have all of its changes back yet, and recab keeps them. Run 'recab combine' again to finish it."
+            Half::Merge => format!(
+                "The last copy did not finish: root {other} does not have all of its changes back yet, and recab keeps them. Run 'recab copy' again to finish it."
             ),
             Half::Recipe(writing) => format!(
                 "A system change into root {other} did not finish{}. Run the same command again to finish it.",
@@ -1092,8 +1089,8 @@ impl Half {
 pub(crate) fn half_written(record: Option<&Record>) -> Option<Half> {
     let record = record?;
     match record.overwriting {
-        Some(Overwrite::Combine) => Some(Half::Combine),
-        Some(_) => Some(Half::Copy),
+        Some(Overwrite::Merge) => Some(Half::Merge),
+        Some(Overwrite::Copy) => Some(Half::Copy),
         None => record.writing.clone().map(Half::Recipe),
     }
 }
@@ -1107,13 +1104,6 @@ pub(crate) struct Quick {
     pub by_hand_checked: bool,
     pub note: Option<String>,
     pub unfinished: Option<Unfinished>,
-}
-
-impl Quick {
-    /// Root `slot` has a program or release of its own.
-    pub fn programs_of(&self, slot: Slot) -> bool {
-        self.changes.iter().any(|c| c.root == slot && !c.by_hand)
-    }
 }
 
 /// The two receipts against the base, and the hand changes the last full

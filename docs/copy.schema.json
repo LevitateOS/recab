@@ -67,21 +67,34 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "What `recab copy` did.",
+  "description": "`recab copy --json`.",
   "properties": {
     "from": {
       "$ref": "#/$defs/Slot"
     },
-    "notes": {
-      "description": "Facts about the run: the previous system, the runtime policy.",
+    "given_up": {
+      "description": "What the other root had of its own and gave up for the booted root's.",
       "items": {
         "type": "string"
       },
       "type": "array"
     },
-    "overwrote_previous": {
-      "description": "The other root held the previous system, which is gone now.",
-      "type": "boolean"
+    "into": {
+      "$ref": "#/$defs/Slot"
+    },
+    "notes": {
+      "description": "Facts about the run.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "put_back": {
+      "description": "What the other root had of its own and has again, by its ID.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "recreated": {
       "description": "The other root's filesystem was created anew first.",
@@ -97,15 +110,19 @@
     "report": {
       "$ref": "#/$defs/SyncReport"
     },
-    "to": {
-      "$ref": "#/$defs/Slot"
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
     }
   },
   "required": [
+    "schema_version",
     "from",
-    "to",
+    "into",
     "recreated",
-    "overwrote_previous",
+    "put_back",
+    "given_up",
     "notes",
     "report"
   ],

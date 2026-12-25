@@ -72,8 +72,7 @@ extern "C" fn interrupt(_signal: libc::c_int) {
 }
 
 /// SIGINT and SIGTERM set the latch instead of ending the process at once:
-/// for a command another program runs and stops by a signal (`other-prepare`,
-/// which Recipe runs; `copy --if-due`, which a service runs).
+/// for a command a service runs and stops by a signal (`started`).
 pub fn arm_signals() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };

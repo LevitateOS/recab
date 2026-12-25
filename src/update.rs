@@ -5,23 +5,21 @@
 //! newer one, or the booted root's own while that is only partly installed
 //! there (the update that brought it left packages of the release before). With
 //! neither, nothing is touched (`--reinstall` goes on). When the other root already holds it, unchanged since recab
-//! wrote it, with both entries, only step 5 runs. Otherwise the write rule
-//! applies (the booted root must be the boot default, or the other root
-//! unbootable; 'recab keep' overrides), and the other root
-//! must hold no change that nothing would write again (`--discard-changes`
-//! overrides), and
+//! wrote it, with both entries, only step 5 runs. Otherwise both roots are
+//! compared, and a clash without an answer ends the run ([`crate::copy`]), and
 //! this computer's settings are saved as `before-<serial>` before step 2.
 //!
 //! 1. `recupdate fetch --json` downloads and verifies the release into
 //!    `/var/cache/recupdate/<serial>/`; it must be the serial `check` named.
 //!    recab checks `boot.tar.zst` against
 //!    its `release.json` and unpacks the kernel and initramfs.
-//! 2. `copy`: the other root becomes a copy of the booted root. Its boot entry
-//!    is then removed again, so the other root cannot be started until step 4
-//!    has written it.
+//! 2. The copy of `recab copy`: the other root becomes a copy of the booted
+//!    root and gets the programs it had of its own back. It has no boot entry
+//!    until step 4.
 //! 3. `recipe --system apply-release <folder>` writes the release into the
 //!    other root (Recipe finds it through `recab status --json`; it gets the
-//!    recab lock as descriptor 9). Then recab lists the settings that hide
+//!    recab lock as descriptor 9). The files changed by hand in the other root
+//!    are put back after it: it refuses to replace such a file. Then recab lists the settings that hide
 //!    what the release ships and applies the runtime policy to that root.
 //! 4. The other root's kernel, initramfs and entry are written; the booted
 //!    root's entry and files are not touched.
@@ -36,7 +34,8 @@
 //!
 //! Nothing before step 5 touches the booted root, its entry or the boot
 //! default. A failure leaves the other root without a boot entry; the next
-//! `recab update` or `recab copy` overwrites it.
+//! `recab update` or `recab copy` begins again with the copy, and what the
+//! other root had of its own stays saved until then.
 //!
 //! `recupdate` and `recipe` are found on `PATH` before any program starts,
 //! run by the paths found, and get recab's environment unchanged. No variable
@@ -52,10 +51,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::ab::{copy_locked, pick_other, CopyRun, Picked, Running};
+use crate::ab::{pick_other, CopyRun, Picked, Running};
+use crate::copy::CopyOptions;
 use crate::entry::{INITRD_FILE, KERNEL_FILE};
 use crate::error::{classified, error_class, or_class, refuse, ErrorClass};
-use crate::guard::Guarded;
 use crate::other::OTHER_MOUNT;
 use crate::other_record::Holds;
 use crate::settings::HiddenSetting;
@@ -70,15 +69,12 @@ const RECUPDATE_CACHE: &str = "/var/cache/recupdate";
 const BOOT_FILES_DIR: &str = "/run/recab/boot-files";
 
 /// The flags of `recab update`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct UpdateOptions {
     /// Apply the newest release also when the booted root has it already.
     pub reinstall: bool,
-    /// Overwrite the other root although it has changes of its own.
-    pub discard_changes: bool,
-    /// Create the other root's filesystem anew in any case (also over a
-    /// filesystem that is not this installation's ext4).
-    pub fresh: bool,
+    /// The copy it begins with.
+    pub copy: CopyOptions,
     /// Accept a release initramfs without the unlock step on an encrypted
     /// install (a person who will replace the initramfs before the first
     /// boot of the other root).
@@ -633,7 +629,7 @@ fn other_left(to: Slot, err: anyhow::Error) -> anyhow::Error {
             "{err:#}; the booted root, its boot entry and the boot default did not change; \
 system accounts the release needs may already be added to this computer's settings. \
 Root {to} is half-written and has no boot entry, so it cannot be started; \
-'recab update' again, or 'recab copy', overwrites it"
+run 'recab update' again, or 'recab copy' to go on without the release"
         ),
     )
 }
@@ -709,18 +705,14 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
                     "Root {to} already holds release {} (serial {}) and was not changed since; it is picked for the next boot.",
                     wanted.version, wanted.serial
                 ));
-                let picked = start_once(report, &running, &wanted.version, None)?;
+                let picked = start_once(report, &running, &wanted.version)?;
                 return Ok(updated(wanted.version, wanted.serial, Some(picked)));
             }
         }
     }
 
-    // The write rule: the other root is not written while it is the root
-    // that starts if the booted one fails.
-    crate::proven::require_proven(&running)?;
-
-    // Rule 3: a change that nothing writes again is not overwritten.
-    crate::guard::update(&running, options.discard_changes)?;
+    // Clashes end the run before the download.
+    crate::copy::prepare(&running, &options.copy)?;
 
     if !checked.unfinished.is_empty() {
         report.note(&format!(
@@ -781,16 +773,17 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
 
     report.step(2, "Making the other root a copy of the booted root");
     crate::stop::check()?;
-    copy_locked(
-        &running,
-        // The previous system goes by design: the booted root becomes it.
-        &Guarded::passed(),
-        CopyRun {
-            fresh: options.fresh,
-            quiet: report.json,
-            ..CopyRun::default()
-        },
-    )?;
+    // Looked at again: the download may have taken long.
+    let prepared = crate::copy::prepare(&running, &options.copy)?;
+    let how = CopyRun {
+        fresh: options.copy.fresh,
+        quiet: report.json,
+        ..CopyRun::default()
+    };
+    let (_, _, mut merge) = crate::copy::fill(&running, &lock, prepared, how)?;
+    if let Some(merge) = &mut merge {
+        merge.begin_again()?;
+    }
 
     report.step(
         3,
@@ -809,6 +802,9 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     }
     lock.pass_to(&mut command);
     run(report, command, |_| {}).map_err(|err| other_left(to, err))?;
+    if let Some(merge) = &merge {
+        merge.place_all()?;
+    }
     let point = Path::new(OTHER_MOUNT);
     match crate::settings::hidden(&running.target, &point.join("etc")) {
         Ok(entries) => report.hidden_settings(&fetched.version, &entries),
@@ -830,7 +826,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         .and_then(|()| running.esp.require_bootable(to))
         .map_err(|err| other_left(to, err))?;
     drop(boot);
-    let fingerprint = crate::other_record::record_written(
+    crate::other_record::record_written(
         &running,
         Holds::Update,
         Some(fetched.serial),
@@ -846,7 +842,9 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         )
     })?;
 
-    let picked = start_once(report, &running, &fetched.version, Some(&fingerprint))?;
+    crate::copy::forget(&running)?;
+
+    let picked = start_once(report, &running, &fetched.version)?;
     Ok(updated(fetched.version, fetched.serial, Some(picked)))
 }
 
@@ -857,7 +855,6 @@ fn start_once(
     report: Reporter,
     running: &Running,
     version: &str,
-    verified_fingerprint: Option<&str>,
 ) -> Result<Picked> {
     let to = running.other();
     report.step(5, "Checking the other root and starting it at the next boot, once");
@@ -869,7 +866,7 @@ fn start_once(
             ),
         )
     };
-    let health = crate::proven::check_other_with_fingerprint(running, verified_fingerprint)
+    let health = crate::proven::check_other(running)
         .map_err(|err| partial(format!("its checks failed ({err:#})")))?;
     for note in &health.notes {
         report.note(note);

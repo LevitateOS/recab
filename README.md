@@ -34,35 +34,30 @@ commands refuse and name `recupdate apply` instead.
 
 Root A is running and is the default.
 
-1. `recab copy` makes root B a copy of root A, so the change starts from the system
-   you are running now. It is not needed when B already is that copy, as it is right
-   after installation.
+1. `recab copy` copies root A to root B, so the change starts from the system
+   you are running now. Changes B already has of its own stay in it. You can do this
+   at any time, or not at all.
 2. The agent, or you, changes root B. Root A keeps running, untouched.
 3. `recab boot-other` and a restart start root B, once.
 4. If B does not finish starting, the computer goes back to A. If B finishes and
    nothing newly fails, B becomes the default. B is now locked and A is unlocked.
 5. Root A still holds the previous system. As long as it does, it is the way back:
    `recab boot-other` and a restart.
-6. You decide when to give that up: `recab copy` makes A a copy of B. Do it at once,
-   after B has proved itself for a while, or just before the next change. After it
-   the previous system is gone, and both roots hold the current one. `recab update`
-   makes the same copy before it installs a release.
+6. You decide when to give that up: `recab copy` brings A up to date with B.
+   `recab update` makes the same copy before it installs a release.
 
-So the other root is not a permanent spare: it is the previous system until you
-copy, a copy of the running one after that, and the next system once it is changed.
+If the change broke B, you are back in A: `recab copy --fresh` throws the change
+away and makes B exactly A again.
 
 ## Using it
 
 ```sh
 recab status          # which root is booted, the other one, what boots next
 recab changes         # what each root has that the other lacks, hand changes included
-recab copy            # make the other root a copy of the booted root
-recab copy --fresh    # the same, on a new filesystem
-recab copy --discard-changes   # the same, and drop what only the other root has
-recab combine --dry-run        # what combining both roots' changes would do
-recab combine         # a copy of the booted root, with the other root's own changes put back
-recab copy-when days 3         # copy by itself, 3 days after the other root fell behind
-recab copy-when before-change  # copy by itself, right before the next change (the default)
+recab copy            # copy the booted root to the other, which keeps its own changes
+recab copy --dry-run  # only say what that would do
+recab copy --take A package:kitty   # both changed it: keep root A's
+recab copy --fresh    # clean copy: whatever the other root had of its own is gone
 recab boot-other      # start the other root at the next boot, once
 recab boot-other --cancel
 recab boot-other --unchecked   # pick it although its checks found a problem
@@ -87,14 +82,11 @@ does not, the machine starts the previous root again on its own: a trial
 entry carries `rd.emergency=reboot`, so even a failure in the initramfs
 restarts. If it finishes with a service failing that worked on the previous
 root, it stays running but is not made the default; `recab status` says
-"held back" and names the services, and `recab keep` keeps it. Until the
-booted root is the default, `recab copy`, `recab update` and Recipe's system
-changes refuse: the other root is the one that starts if this one fails.
+"held back" and names the services, and `recab keep` keeps it.
 `recab boot-other` first checks the other root (filesystem, slot marker,
 init, unfinished writes) and refuses on a problem. To start over from the
-running system, run `recab copy`: it overwrites the other root, and creates
-its filesystem anew when the old one cannot be mounted or read or what it
-holds stops the copy. While a copy
+running system, run `recab copy --fresh`: it works whatever is in the other
+root. While a copy
 runs, the other root has no boot entry; if the copy stops, `recab status`
 says the other root cannot be started and `recab copy` finishes it. Mount
 points inside a root are left alone. If the other root ends in the emergency
@@ -116,22 +108,17 @@ whether both changed; `recab changes` reads every file and lists all of it.
 After that `recab status` knows the changed files too, until something is
 written to the other root; then it says that they were not looked for since.
 
-- **Nothing is overwritten silently.** `recab copy` and `recab update` refuse
-  when that would remove a change only the other root has.
-- **No surprise after a restart.** `recab boot-other` refuses when the other
-  root lacks something the booted one has, and lists it. The way back after
-  a bad start is never blocked.
-- **The other root is brought up to date by itself**: before Recipe's next
-  change, or some days after a good start (`recab copy-when`). Only when it
-  is behind; its own changes always stop that.
-- **After an update from LevitateOS 1.2** the older root counts as behind, so
-  the next change copies by itself. Unless something was written to it before
-  the new system had started well: then recab cannot tell, `recab copy`
-  refuses, and `recab copy --discard-changes` starts the record.
-- **Both changed? `recab combine`.** The other root becomes a copy of the
-  booted one and gets its own changes back. Where both changed the same
-  thing, you say which one stays: `--take A package:kitty`. If it is cut off,
-  run it again. The booted root is never touched.
+- **The other root is open.** Change it by hand or with Recipe whenever you
+  like. Nothing asks and nothing refuses.
+- **A copy keeps both.** `recab copy` brings over what the booted root has and
+  puts back what only the other root has. Where both changed the same thing
+  differently nothing is written until you say which one stays:
+  `--take A package:kitty`. If it is cut off, run it again.
+- **One warning.** `recab boot-other` says when the other root lacks something
+  the booted one has, and lists it; `--older` starts it all the same.
+- **When recab cannot tell** what the other root has of its own (no copy was
+  made since recab keeps track, or its list of programs is damaged), it asks one
+  question: `--take A root` overwrites root B.
 
 ## Updates
 
@@ -147,7 +134,7 @@ the booted root already runs it. A release the booted root holds only in part
 not "already": the same command finishes it in the other root. When the other root already holds it from an
 update and was not changed since, it only picks it. Otherwise it fetches the
 release, saves the settings (`/var/lib/recab/etc/before-<serial>`), makes the
-other root a copy of the booted root, applies the release to it with Recipe
+same copy as `recab copy`, applies the release to it with Recipe
 (passing it the recab lock), lists the settings that hide what the release
 ships, writes its boot files, checks the other root and picks it for the next
 boot, once. When the firmware variables cannot be changed, it says how to pick
@@ -191,19 +178,17 @@ moves it aside.
 
 `recab install-unit --root <tree> --init systemd|openrc` writes the
 `recab-started` service, enabled, into a system; recsetup's A/B boot step runs
-it on the target, before `init`. It runs `recab started` once per boot. A daily
-job beside it (`recab-copy-due`) runs `recab copy --if-due`. Later copies and
-updates write these files into the other root, so a newer recab brings its own.
+it on the target, before `init`. It runs `recab started` once per boot. Later
+copies and updates write it into the other root, so a newer recab brings its own.
 
 ## What is where
 
 | | |
 |---|---|
 | `/var/lib/recab/installation.json` | the partitions of root A and root B |
-| `/var/lib/recab/other.json` | what the other root holds (copy, update, previous), its fingerprint, `writing` while a Recipe write runs, and `overwriting` while a copy or combine is unfinished |
+| `/var/lib/recab/other.json` | what the other root holds (copy, update, previous), its fingerprint, `writing` while a Recipe write runs, and `overwriting` while a copy is unfinished |
 | `/var/lib/recab/base.json`, `base-<id>.json.zst` | what both roots were at the last copy; the second is for root only |
-| `/var/lib/recab/copy-when.json` | when recab copies by itself |
-| `/var/lib/recab/combine/` | what an unfinished `combine` saved of the other root |
+| `/var/lib/recab/combine/` | what an unfinished copy saved of the other root |
 | `/var/lib/recab/etc/` | the settings: `upper/`, `work/`, `set-aside/`, `before-<serial>/`, `saved-<UTC time>/`, `requests` |
 | `/run/recab/booted` | the booted root as it ships (read-only bind, nothing mounted in it) |
 | `/run/recab/settings` | how this boot's settings are: `shared`, `temporary` or `locked` |
@@ -233,13 +218,11 @@ updates write these files into the other root, so a newer recab brings its own.
 | `src/other_record.rs` | `other.json`, the fingerprint, `other-check`, `other-written` |
 | `src/base.rs`, `src/receipt.rs` | the last common state of both roots, Recipe's receipt |
 | `src/changes.rs` | which root changed what: `changes`, and what `status` says of it |
-| `src/guard.rs` | the refusals of `copy`, `update` and `boot-other` |
-| `src/combine.rs` | `combine` |
-| `src/copy_when.rs` | `copy-when`, `other-prepare`, `copy --if-due` |
+| `src/copy.rs` | `copy`: what is kept, the clashes, putting it back |
 | `src/settings.rs` | the settings: status, hidden settings, saving before an update, `settings save`, `settings reset`, `settings restore` |
 | `src/time.rs` | times in files (UTC) and shown to a person (local) |
-| `src/ab.rs` | `status`, `copy`, `boot-other`, `started`, `keep` |
-| `src/proven.rs` | the write rule, `started.json`, `last-good.json`, `fell-back.json`, the other root's checks |
+| `src/ab.rs` | `status`, the plain copy, `boot-other`, `started`, `keep` |
+| `src/proven.rs` | `started.json`, `last-good.json`, `fell-back.json`, the other root's checks |
 | `src/slot_b.rs` | `init`'s check that root B is root B of this install |
 | `src/update.rs` | `update` |
 | `src/installation.rs`, `src/init.rs` | the installation record, `init`, `verify-installation` |
@@ -250,7 +233,7 @@ updates write these files into the other root, so a newer recab brings its own.
 | `src/init_system.rs` | how startup ended (systemd, OpenRC) |
 | `src/compare.rs` | `compare` |
 | `src/stop.rs` | the safe stop and the progress lines of long runs |
-| `src/package.rs`, `src/services/` | `install-unit`, the `recab-started` service and the daily job |
+| `src/package.rs`, `src/services/` | `install-unit`, the `recab-started` service |
 
 The installed initramfs that locks and unlocks the roots at boot is recinit's
 `templates/init_installed.template`.

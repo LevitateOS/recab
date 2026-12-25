@@ -7,6 +7,8 @@
 
 use serde::Serialize;
 
+use crate::copy::CopyPlan;
+
 /// The exit status of an error without a class.
 const EXIT_CODE_GENERIC: u8 = 1;
 
@@ -68,6 +70,8 @@ struct ClassifiedError {
     /// Set on a copy's refusal that a new filesystem on the other root can
     /// remove; `None` for every other error.
     destination: Option<DestinationCause>,
+    /// The copy that clashes stopped.
+    plan: Option<Box<CopyPlan>>,
 }
 
 /// Why a copy refused because of what the other root holds, so that
@@ -95,6 +99,7 @@ pub(crate) fn classified(class: ErrorClass, message: impl Into<String>) -> anyho
         class,
         message: message.into(),
         destination: None,
+        plan: None,
     })
 }
 
@@ -108,7 +113,25 @@ pub(crate) fn refuse_destination(
         class: ErrorClass::StateOrDetection,
         message: message.into(),
         destination: Some(cause),
+        plan: None,
     })
+}
+
+/// A copy's refusal because of clashes (exit 21): `plan` names them.
+pub(crate) fn refuse_clashes(message: String, plan: CopyPlan) -> anyhow::Error {
+    anyhow::Error::new(ClassifiedError {
+        class: ErrorClass::StateOrDetection,
+        message,
+        destination: None,
+        plan: Some(Box::new(plan)),
+    })
+}
+
+/// The copy that clashes stopped, when `err` is that.
+pub fn stopped_plan(err: &anyhow::Error) -> Option<CopyPlan> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<ClassifiedError>())
+        .and_then(|classified| classified.plan.as_deref().cloned())
 }
 
 /// The cause of a copy's refusal when the other root's contents caused it.
@@ -173,6 +196,10 @@ pub struct ErrorPayload {
     /// The exit status.
     pub code: u8,
     pub message: String,
+    /// With clashes in the way of a copy: what `recab copy --dry-run --json`
+    /// prints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<CopyPlan>,
 }
 
 impl ErrorPayload {
@@ -182,6 +209,7 @@ impl ErrorPayload {
             class: error_class(err),
             code: stable_exit_code(err),
             message: format!("{err:#}"),
+            plan: stopped_plan(err),
         }
     }
 

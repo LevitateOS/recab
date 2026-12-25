@@ -74,7 +74,7 @@
       ]
     },
     "note": {
-      "description": "The line `other-check` prints when the root was changed by hand, or\nwhen a Recipe write into it was interrupted.",
+      "description": "The line `other-check` prints when a Recipe write into the root was\ninterrupted.",
       "type": [
         "string",
         "null"

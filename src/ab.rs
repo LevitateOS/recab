@@ -17,8 +17,7 @@ use crate::installation::Installation;
 use crate::inventory::Inventory;
 use crate::other::OTHER_MOUNT;
 use crate::changes::{Change, Relation, Unfinished};
-use crate::copy_when::CopyWhen;
-use crate::guard::Guarded;
+use crate::copy::Copied;
 use crate::other_record::{Holds, Overwrite, Writing};
 use crate::settings::{SavePoint, Saved, SetAside};
 use crate::sync::{SyncReport, Synchronization};
@@ -26,6 +25,8 @@ use crate::target::{require_root, Target};
 use crate::written::Mark;
 use crate::Slot;
 
+/// Changes `boot-other` names.
+const NAMED: usize = 12;
 /// The schema of [`Status`].
 pub const STATUS_SCHEMA_VERSION: u32 = 13;
 
@@ -142,8 +143,6 @@ pub struct Status {
     /// What did not finish in the other root; `relation_note` says how to go
     /// on. Status takes no lock, so it may also still be running.
     pub unfinished: Option<Unfinished>,
-    /// When the other root is made a copy again without being asked.
-    pub copy_when: CopyWhen,
     /// What the other root holds, as recorded.
     pub other_holds: Option<Holds>,
     /// The release the other root holds, when it holds an update.
@@ -157,8 +156,7 @@ pub struct Status {
     /// as finished: still running, or interrupted (status takes no lock, so
     /// it cannot tell which; a writer under the lock can).
     pub other_writing: Option<Writing>,
-    /// The booted root is the boot default. While it is not and the other
-    /// root can be started, nothing writes the other root ('recab keep').
+    /// The booted root is the boot default ('recab keep' makes it that).
     pub booted_is_default: bool,
     /// This boot's startup verdict, from `/run/recab/started.json`:
     /// `starting`, `default`, `made_default`, `held_back`, `restarting`,
@@ -189,7 +187,6 @@ pub(crate) fn status_of(running: &Running) -> Result<Status> {
     let state = crate::proven::started_state(running);
     let health = crate::proven::cached_health(running);
     let quick = crate::changes::quick(running, record.as_ref())?;
-    let copy_when = crate::copy_when::when(running, record.as_ref(), quick.relation)?;
     let boot_default = running.esp.default_slot()?;
     let encryption = match crate::other::device(running.record.uuid(running.booted))
         .ok()
@@ -220,7 +217,6 @@ pub(crate) fn status_of(running: &Running) -> Result<Status> {
         by_hand_checked: quick.by_hand_checked,
         relation_note: quick.note,
         unfinished: quick.unfinished,
-        copy_when,
         other_holds: record.as_ref().and_then(|r| r.holds),
         other_serial: record.as_ref().and_then(|r| r.serial),
         other_recorded: record.as_ref().map(|r| r.written.clone()),
@@ -241,80 +237,8 @@ pub(crate) fn status_of(running: &Running) -> Result<Status> {
     })
 }
 
-/// What `recab copy` did.
-#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Serialize)]
-pub struct Copied {
-    pub from: Slot,
-    pub to: Slot,
-    /// The other root's filesystem was created anew first.
-    pub recreated: bool,
-    /// Why it was created anew.
-    pub recreated_because: Option<String>,
-    /// The other root held the previous system, which is gone now.
-    pub overwrote_previous: bool,
-    /// Facts about the run: the previous system, the runtime policy.
-    pub notes: Vec<String>,
-    pub report: SyncReport,
-}
-
-/// The flags of `recab copy`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CopyOptions {
-    /// Overwrite the other root although it has changes of its own.
-    pub discard_changes: bool,
-    /// Create the other root's filesystem anew in any case.
-    pub fresh: bool,
-}
-
 fn say(quiet: bool, text: &str) {
     crate::stop::say(quiet, text);
-}
-
-/// Make the other root a copy of the booted root, and its boot files the
-/// booted root's. Works when the other root is stale, damaged or cannot be
-/// mounted or read: then its filesystem is created anew and filled. A
-/// filesystem that is not this installation's ext4 is never reformatted
-/// without `--fresh`.
-///
-/// First the guard: a root with changes the booted one lacks, or that cannot
-/// be compared, is not overwritten without `--discard-changes`. Then everything is
-/// read and checked before anything is written. Then the other root's boot
-/// entries are removed, the copy is made, and the entries are written
-/// back as the last step: a copy that did not finish cannot be started. An
-/// error about the booted root, or a copy that does not fit even a new
-/// filesystem, leaves the other root as it was. The finished copy is the new
-/// base ([`crate::base`]), and at the end the record says the other root
-/// holds a copy. `events`: tell the steps on stderr.
-pub fn copy(options: CopyOptions, quiet: bool, events: bool) -> Result<Copied> {
-    require_root("copy")?;
-    let running = Running::read()?;
-    let _lock = running.target.lock()?;
-    crate::proven::require_proven(&running)?;
-    if events {
-        crate::stop::plan(&[
-            ("check", "Look at both roots"),
-            ("copy", "Copy the booted root"),
-            ("boot", "Make the copy ready to start"),
-        ]);
-        crate::stop::step("check", "running");
-    }
-    let guarded = crate::guard::copy(&running, options.discard_changes)?;
-    let run = CopyRun {
-        fresh: options.fresh,
-        quiet,
-        events,
-        discard: options.discard_changes,
-        combine: false,
-    };
-    if events {
-        crate::stop::step("check", "done");
-    }
-    let (copied, _) = copy_recorded(&running, &guarded, run)?;
-    if events {
-        crate::stop::done();
-    }
-    Ok(copied)
 }
 
 /// How [`copy_locked`] runs.
@@ -323,12 +247,10 @@ pub(crate) struct CopyRun {
     /// Create the other root's filesystem anew in any case.
     pub fresh: bool,
     pub quiet: bool,
-    /// Tell the step `copy` on stderr (and [`copy_recorded`] `boot`).
+    /// Tell the step `copy` on stderr.
     pub events: bool,
-    /// The other root's own changes are dropped on purpose.
-    pub discard: bool,
-    /// For `combine`, which has saved them.
-    pub combine: bool,
+    /// What the other root has of its own is saved, and put back after this.
+    pub merge: bool,
 }
 
 /// The other root right after a copy.
@@ -338,47 +260,6 @@ pub(crate) enum Fresh {
     /// Somebody changed files in it meanwhile. The base has them as they were
     /// copied, so a check lists them.
     Changed,
-}
-
-/// [`copy_locked`], then the boot entries and the record.
-pub(crate) fn copy_recorded(
-    running: &Running,
-    guarded: &Guarded,
-    run: CopyRun,
-) -> Result<(Copied, Fresh)> {
-    let (copied, fresh) = copy_locked(running, guarded, run)?;
-    if run.events {
-        crate::stop::step("boot", "running");
-    }
-    let (from, to) = (copied.from, copied.to);
-    say(run.quiet, &format!("writing root {to}'s boot files on the ESP"));
-    running
-        .esp
-        .copy_slot(from, to, running.record.uuid(to))
-        .and_then(|()| running.esp.require_bootable(to))
-        .map_err(|err| {
-            classified(
-                ErrorClass::PartialUpdate,
-                format!("root {to} holds the copy, but its boot entries could not be written; run 'recab copy' again: {err:#}"),
-            )
-        })?;
-    crate::other_record::record_written(running, Holds::Copy, None).map_err(|err| {
-        classified(
-            ErrorClass::PartialUpdate,
-            format!(
-                "root {} holds the copy and its boot entries, but recording it failed: {err:#}",
-                copied.to
-            ),
-        )
-    })?;
-    // Changed: nothing is kept, so status does not say it was checked.
-    if let Fresh::Same(mark) = &fresh {
-        crate::changes::keep_same(running, mark.clone())?;
-    }
-    if run.events {
-        crate::stop::step("boot", "done");
-    }
-    Ok((copied, fresh))
 }
 
 pub(crate) fn changed_meanwhile(to: Slot) -> String {
@@ -394,7 +275,10 @@ enum Plan {
     Recreate(String),
 }
 
-/// [`copy`] after the guard, with the recab lock held by the caller: read
+/// Make the other root a copy of the booted root, and its boot files the
+/// booted root's. Works when the other root is stale, damaged or cannot be
+/// mounted or read: then its filesystem is created anew and filled. The
+/// caller holds the recab lock. First everything is read and checked: read
 /// and plan, refuse a foreign filesystem without `--fresh`, check the ESP
 /// has room for the boot files, remove the entries, write (creating the
 /// filesystem anew when what the other root holds stops the copy, at plan
@@ -403,23 +287,14 @@ enum Plan {
 /// whether somebody else wrote into the other root meanwhile.
 pub(crate) fn copy_locked(
     running: &Running,
-    guarded: &Guarded,
     run: CopyRun,
 ) -> Result<(Copied, Fresh)> {
-    crate::proven::require_proven(running)?;
     let CopyRun { fresh, quiet, .. } = run;
     if run.events {
         crate::stop::step("copy", "running");
     }
     let (from, to) = (running.booted, running.other());
     let mut notes = Vec::new();
-    if guarded.previous {
-        let line = format!(
-            "root {to} holds the previous system; after this there is no previous system to start"
-        );
-        crate::stop::emit(&format!("recab: {line}"));
-        notes.push(line);
-    }
     let to_uuid = running.record.uuid(to).to_string();
     let from_uuid = running.record.uuid(from).to_string();
     let device = crate::other::device(&to_uuid)?;
@@ -559,14 +434,11 @@ pub(crate) fn copy_locked(
     };
 
     crate::proven::forget_health();
-    let why = crate::other_record::begin_overwrite(
-        running,
-        match run {
-            CopyRun { combine: true, .. } => Overwrite::Combine,
-            CopyRun { discard: true, .. } => Overwrite::Discard,
-            _ => Overwrite::Copy,
-        },
-    )?;
+    let how = match run.merge {
+        true => Overwrite::Merge,
+        false => Overwrite::Copy,
+    };
+    crate::other_record::begin_overwrite(running, how)?;
     running.esp.remove_entry(to)?;
     // From here root `to` has no boot entry: any failure leaves it
     // half-written and unbootable, with the booted root untouched.
@@ -634,7 +506,6 @@ pub(crate) fn copy_locked(
                 from,
                 from_files: booted_files,
                 to_files,
-                discarded: why == Overwrite::Discard,
             },
         )?;
         let fresh = match changed {
@@ -670,13 +541,11 @@ pub(crate) fn copy_locked(
         crate::stop::step("copy", "done");
     }
     let copied = Copied {
-        from,
-        to,
         recreated: recreated_because.is_some(),
         recreated_because,
-        overwrote_previous: guarded.previous,
         notes,
         report,
+        ..Copied::new(from)
     };
     Ok((copied, fresh))
 }
@@ -696,7 +565,7 @@ pub struct BootOther {
 /// Pick the other root for the next boot only (`cancel`: clear the pick).
 /// Unless `unchecked`, the other root's checks run first and any problem
 /// refuses. Unless `older`, a root that lacks changes of the booted one is
-/// refused too ([`crate::guard::boot_other`]). A machine whose firmware variables cannot be changed gets the
+/// refused too, with the list of them. A machine whose firmware variables cannot be changed gets the
 /// boot-menu way as a BackendUnavailable error.
 pub fn boot_other(cancel: bool, unchecked: bool, older: bool) -> Result<BootOther> {
     require_root("boot-other")?;
@@ -729,7 +598,7 @@ pub fn boot_other(cancel: bool, unchecked: bool, older: bool) -> Result<BootOthe
     }
     if !older {
         require_entry(&running)?;
-        notes.extend(crate::guard::boot_other(&running)?);
+        require_not_older(&running)?;
     }
     match pick_other(&running)? {
         Picked::Next(slot) => Ok(BootOther {
@@ -748,6 +617,29 @@ pub(crate) enum Picked {
     /// The firmware variables cannot be changed: the person picks it in
     /// the boot menu, as the text says.
     ChooseInMenu(String),
+}
+
+/// Refuse when the other root lacks changes of the booted one. Always a full
+/// check: nobody tells recab of a file changed by hand.
+fn require_not_older(running: &Running) -> Result<()> {
+    let (booted, other) = (running.booted, running.other());
+    let checked = crate::changes::check(running, false).map_err(|err| {
+        if error_class(&err) == Some(ErrorClass::Stopped) {
+            return err;
+        }
+        refuse(format!(
+            "Root {other} could not be compared with root {booted} ({err:#}). 'recab boot-other --older' starts it all the same."
+        ))
+    })?;
+    let mut missing = checked.changes();
+    missing.retain(|change| change.root == booted);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(refuse(format!(
+        "Root {other} is older: it does not have these changes of root {booted}:{}\n'recab copy' brings them over and keeps what only root {other} has, and 'recab boot-other --older' starts it as it is.",
+        crate::changes::list(&missing, NAMED)
+    )))
 }
 
 /// Refuse when the other root has no complete boot entry.
@@ -834,8 +726,7 @@ pub struct Started {
 ///
 /// Then, whatever the verdict, the entries are put in order and the other
 /// root's checks run once. After a good start both roots are compared when an
-/// older recab made the update ([`crate::changes::settle`]), and a copy that is
-/// due (`recab copy-when days`) is made.
+/// older recab made the update ([`crate::changes::settle`]).
 ///
 /// A boot from a shipped-settings entry (`recab.settings=temporary` on the
 /// kernel command line) is a recovery boot: it only reports how startup
@@ -917,8 +808,6 @@ pub fn started(timeout: Duration) -> Result<Started> {
     let is_default = matches!(default, crate::boot::Default::Root(slot) if slot == booted);
     let mut verdict = state("inconclusive");
     verdict.kept = kept;
-    // The other root's fingerprint when it was read just now, to read it once.
-    let mut previous = None;
     match health.startup {
         Startup::Running | Startup::Failed if is_default => {
             verdict = finished(
@@ -983,20 +872,16 @@ pub fn started(timeout: Duration) -> Result<Started> {
                     // reporting the failure: status must not keep saying
                     // `starting`, and the checks run once per boot.
                     let _ = write_started_state(&finished(verdict, &health));
-                    crate::copy_when::step_back();
-                    check_other_once(&running, None);
+                    step_back();
+                    check_other_once(&running);
                     return Err(err);
                 }
                 result.made_default = true;
-                previous = match crate::other_record::record_previous(&running) {
-                    Ok(fingerprint) => fingerprint,
-                    Err(err) => {
-                        eprintln!(
-                            "recab: warning: root {other} is the previous system now, but recording that failed: {err:#}"
-                        );
-                        None
-                    }
-                };
+                if let Err(err) = crate::other_record::record_previous(&running) {
+                    eprintln!(
+                        "recab: warning: root {other} is the previous system now, but recording that failed: {err:#}"
+                    );
+                }
                 if let Err(err) = crate::proven::write_last_good(&running, &init, &health.failed) {
                     eprintln!("recab: warning: the baseline of this start could not be written: {err:#}");
                 }
@@ -1048,16 +933,16 @@ pub fn started(timeout: Duration) -> Result<Started> {
             "recab: warning: the trial option of the boot entries could not be put in order ({err:#})"
         ),
     }
-    // Off the desktop's way: the check reads the whole other root.
+    // Off the desktop's way.
     if matches!(verdict.verdict.as_str(), "default" | "made_default") {
-        crate::copy_when::step_back();
+        step_back();
     }
-    check_other_once(&running, previous.as_deref());
-    // A combine that finished and was cut off before it removed what it saved.
-    let combining = crate::other_record::read(&running)?
-        .is_some_and(|record| record.overwriting == Some(Overwrite::Combine));
-    if !combining {
-        if let Err(err) = crate::combine::forget(&running) {
+    check_other_once(&running);
+    // A copy that finished and was cut off before it removed what it saved.
+    let merging = crate::other_record::read(&running)?
+        .is_some_and(|record| record.overwriting == Some(Overwrite::Merge));
+    if !merging {
+        if let Err(err) = crate::copy::forget(&running) {
             eprintln!("recab: warning: {err:#}");
         }
     }
@@ -1071,21 +956,25 @@ pub fn started(timeout: Duration) -> Result<Started> {
         if let Err(err) = settled {
             eprintln!("recab: warning: the two roots were not compared after the update; the next change or 'recab changes' does that: {err:#}");
         }
-        match crate::copy_when::copy_if_due() {
-            Ok(done) => {
-                if let Some(note) = done.note {
-                    eprintln!("recab: {note}");
-                }
-            }
-            Err(err) => eprintln!("recab: warning: the copy that is due was not made: {err:#}"),
-        }
     }
     Ok(result)
 }
 
+/// Give way to everything else on this computer from now on.
+fn step_back() {
+    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+    const IOPRIO_IDLE: libc::c_int = 3 << 13;
+    // SAFETY: both set a number of the calling thread; threads it starts
+    // later have it too. Refused, the work is only less polite.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_IDLE);
+    }
+}
+
 /// `started`'s once-per-boot check of the other root (cached for `status`);
 /// problems and failures are printed, never fatal.
-fn check_other_once(running: &Running, verified_fingerprint: Option<&str>) {
+fn check_other_once(running: &Running) {
     let other = running.other();
     match running.esp.entry(Some(other)) {
         Ok(Some(_)) => {}
@@ -1095,7 +984,7 @@ fn check_other_once(running: &Running, verified_fingerprint: Option<&str>) {
             return;
         }
     }
-    match crate::proven::check_other_with_fingerprint(running, verified_fingerprint) {
+    match crate::proven::check_other(running) {
         Ok(h) => {
             for problem in &h.problems {
                 eprintln!("recab: root {other}: {problem}");

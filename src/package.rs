@@ -1,10 +1,9 @@
 //! What recab's package carries besides the binary, written by `recab
 //! install-unit --init <init>` into the tree Recipe packages: the
-//! `recab-started` service for the image's init system, enabled, a daily job
-//! and the read-only root's runtime policy. The service runs `recab started`
+//! `recab-started` service for the image's init system, enabled, and the
+//! read-only root's runtime policy. The service runs `recab started`
 //! once per boot, which makes the booted root the boot default once startup
-//! finished. The daily job (a systemd timer, a script for OpenRC's crond) runs
-//! `recab copy --if-due`.
+//! finished.
 //!
 //! No release carries these files: a system without A/B must not have them.
 //! The installer writes them, and after that every copy and update writes them
@@ -27,20 +26,13 @@ pub const RECAB_BIN: &str = "/usr/bin/recab";
 
 const STARTED_SERVICE: &str = include_str!("services/recab-started.service");
 const STARTED_OPENRC: &str = include_str!("services/recab-started.openrc");
-const COPY_DUE_SERVICE: &str = include_str!("services/recab-copy-due.service");
-const COPY_DUE_TIMER: &str = include_str!("services/recab-copy-due.timer");
-const COPY_DUE_PERIODIC: &str = include_str!("services/recab-copy-due.periodic");
 
-/// What the services say they are.
+/// What the service says it is.
 const STARTED: &str = "Make the booted root the boot default once startup finished";
-const COPY_DUE: &str = "Make the other root a copy of the booted root when that is due";
 /// systemd starts the service with `sysinit.target`, OpenRC in its `boot`
 /// runlevel: both early, alongside the rest of startup.
 const SYSTEMD_WANTED_BY: &str = "sysinit.target";
 const OPENRC_RUNLEVEL: &str = "boot";
-/// What starts the daily job.
-const TIMER_LINK: &str = "etc/systemd/system/timers.target.wants/recab-copy-due.timer";
-const PERIODIC: &str = "etc/periodic/daily/recab-copy-due";
 
 /// A file of the package.
 struct Packaged {
@@ -48,13 +40,12 @@ struct Packaged {
     path: &'static str,
     template: &'static str,
     mode: u32,
-    description: &'static str,
     /// The link that enables it, relative to the root.
-    link: Option<String>,
+    link: String,
 }
 
-fn files(init: InitSystem) -> Vec<Packaged> {
-    let started = Packaged {
+fn started(init: InitSystem) -> Packaged {
+    Packaged {
         path: match init {
             InitSystem::Systemd => "usr/lib/systemd/system/recab-started.service",
             InitSystem::Openrc => "etc/init.d/recab-started",
@@ -67,42 +58,7 @@ fn files(init: InitSystem) -> Vec<Packaged> {
             InitSystem::Systemd => 0o644,
             InitSystem::Openrc => 0o755,
         },
-        description: STARTED,
-        link: Some(started_service_link(init)),
-    };
-    let copy_due = |path, template, mode, link| Packaged {
-        path,
-        template,
-        mode,
-        description: COPY_DUE,
-        link,
-    };
-    match init {
-        InitSystem::Systemd => vec![
-            started,
-            copy_due(
-                "usr/lib/systemd/system/recab-copy-due.service",
-                COPY_DUE_SERVICE,
-                0o644,
-                None,
-            ),
-            copy_due(
-                "usr/lib/systemd/system/recab-copy-due.timer",
-                COPY_DUE_TIMER,
-                0o644,
-                Some(TIMER_LINK.into()),
-            ),
-        ],
-        // crond runs what is in this folder; there is nothing to enable.
-        InitSystem::Openrc => vec![
-            started,
-            copy_due(
-                PERIODIC,
-                COPY_DUE_PERIODIC,
-                0o755,
-                None,
-            ),
-        ],
+        link: started_service_link(init),
     }
 }
 
@@ -141,29 +97,25 @@ fn render(template: &str, values: &[(&str, &str)]) -> Result<String> {
     Ok(text)
 }
 
-/// Every file for `init` with its text, for the binary at `bin`.
-fn rendered(init: InitSystem, bin: &str) -> Result<Vec<(Packaged, String)>> {
+/// The service for `init` with its text, for the binary at `bin`.
+fn rendered(init: InitSystem, bin: &str) -> Result<(Packaged, String)> {
     let name = Path::new(bin)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("recab");
-    files(init)
-        .into_iter()
-        .map(|file| {
-            let values = [
-                ("RECAB", bin),
-                ("NAME", name),
-                ("DESCRIPTION", file.description),
-                ("WANTED_BY", SYSTEMD_WANTED_BY),
-            ];
-            let text = render(file.template, &values)?;
-            Ok((file, text))
-        })
-        .collect()
+    let file = started(init);
+    let values = [
+        ("RECAB", bin),
+        ("NAME", name),
+        ("DESCRIPTION", STARTED),
+        ("WANTED_BY", SYSTEMD_WANTED_BY),
+    ];
+    let text = render(file.template, &values)?;
+    Ok((file, text))
 }
 
-/// Write the services for `init` (running the binary at `bin`), their
-/// enabling links and the runtime policy into the package tree `root`.
+/// Write the service for `init` (running the binary at `bin`), its
+/// enabling link and the runtime policy into the package tree `root`.
 pub(crate) fn write(root: &Path, init: InitSystem, bin: &str) -> Result<()> {
     place(root, init, bin)?;
     let policy = crate::runtime::Policy::check(root, init)?;
@@ -173,39 +125,36 @@ pub(crate) fn write(root: &Path, init: InitSystem, bin: &str) -> Result<()> {
     policy.apply(root)
 }
 
-/// The services and their enabling links alone. What is there already as it
+/// The service and its enabling link alone. What is there already as it
 /// should be is left untouched.
 pub(crate) fn place(root: &Path, init: InitSystem, bin: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let opened = Root::open(root)?;
-    for (file, text) in rendered(init, bin)? {
-        let entry = opened.entry(Path::new(file.path), true)?;
-        let there = match entry.file_type()? {
-            Some(libc::S_IFREG) => {
-                opened.optional_text(Path::new(file.path))?.as_deref() == Some(&text)
-                    && entry
-                        .metadata()?
-                        .is_some_and(|meta| meta.permissions().mode() & 0o7777 == file.mode)
-            }
-            _ => false,
-        };
-        if !there {
-            clear(&entry)?;
-            entry
-                .write(text.as_bytes(), file.mode)
-                .with_context(|| format!("writing '/{}'", file.path))?;
+    let (file, text) = rendered(init, bin)?;
+    let entry = opened.entry(Path::new(file.path), true)?;
+    let there = match entry.file_type()? {
+        Some(libc::S_IFREG) => {
+            opened.optional_text(Path::new(file.path))?.as_deref() == Some(&text)
+                && entry
+                    .metadata()?
+                    .is_some_and(|meta| meta.permissions().mode() & 0o7777 == file.mode)
         }
-        if let Some(link) = &file.link {
-            let entry = opened.entry(Path::new(link), true)?;
-            let target = Path::new("/").join(file.path);
-            let there = entry.file_type()? == Some(libc::S_IFLNK) && entry.read_link()? == target;
-            if !there {
-                clear(&entry)?;
-                entry
-                    .symlink(&target)
-                    .with_context(|| format!("enabling '{}' by '/{link}'", file.path))?;
-            }
-        }
+        _ => false,
+    };
+    if !there {
+        clear(&entry)?;
+        entry
+            .write(text.as_bytes(), file.mode)
+            .with_context(|| format!("writing '/{}'", file.path))?;
+    }
+    let entry = opened.entry(Path::new(&file.link), true)?;
+    let target = Path::new("/").join(file.path);
+    let there = entry.file_type()? == Some(libc::S_IFLNK) && entry.read_link()? == target;
+    if !there {
+        clear(&entry)?;
+        entry
+            .symlink(&target)
+            .with_context(|| format!("enabling '{}' by '/{}'", file.path, file.link))?;
     }
     Ok(())
 }
@@ -224,14 +173,11 @@ fn recabs() -> &'static HashMap<Vec<u8>, Written> {
     RECABS.get_or_init(|| {
         let mut all = HashMap::new();
         for init in [InitSystem::Systemd, InitSystem::Openrc] {
-            for (file, text) in rendered(init, RECAB_BIN).expect("the templates have no other names") {
-                if let Some(link) = &file.link {
-                    let target = format!("/{}", file.path).into_bytes();
-                    all.insert(link.clone().into_bytes(), Written::Link(target));
-                }
-                let digest = crate::inventory::digest(text.as_bytes());
-                all.insert(file.path.into(), Written::File(digest, file.mode));
-            }
+            let (file, text) = rendered(init, RECAB_BIN).expect("the template has no other names");
+            let target = format!("/{}", file.path).into_bytes();
+            all.insert(file.link.into_bytes(), Written::Link(target));
+            let digest = crate::inventory::digest(text.as_bytes());
+            all.insert(file.path.into(), Written::File(digest, file.mode));
         }
         all
     })
@@ -257,14 +203,4 @@ pub(crate) fn is_recabs(node: &Node) -> bool {
         Some(Written::Link(target)) => node.link.as_ref() == Some(target),
         None => false,
     }
-}
-
-/// The system at `root` ships the job that runs `recab copy --if-due` once a
-/// day. Asked of the bare root: one that a setting switches off is there.
-pub(crate) fn has_daily_job(root: &Path, init: InitSystem) -> Result<bool> {
-    let job = match init {
-        InitSystem::Systemd => TIMER_LINK,
-        InitSystem::Openrc => PERIODIC,
-    };
-    Ok(target_root::exists(&root.join(job))?)
 }

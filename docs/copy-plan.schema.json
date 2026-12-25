@@ -44,6 +44,7 @@
           "$ref": "#/$defs/ClashSide"
         },
         "id": {
+          "description": "`package:NAME`, `file:PATH`, or `root`: what the other root has of its\nown cannot be told.",
           "type": "string"
         },
         "picked": {
@@ -95,7 +96,7 @@
       ],
       "type": "object"
     },
-    "CombineItem": {
+    "CopyItem": {
       "description": "One change a root has of its own.",
       "properties": {
         "action": {
@@ -168,7 +169,7 @@
       "type": "object"
     },
     "Fate": {
-      "description": "What happens to a change when the roots are combined.",
+      "description": "What a copy does with a change.",
       "oneOf": [
         {
           "const": "copied",
@@ -202,7 +203,7 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "`recab combine --dry-run --json`.",
+  "description": "`recab copy --dry-run --json`.",
   "properties": {
     "clashes": {
       "items": {
@@ -220,7 +221,7 @@
     },
     "items": {
       "items": {
-        "$ref": "#/$defs/CombineItem"
+        "$ref": "#/$defs/CopyItem"
       },
       "type": "array"
     },
@@ -237,6 +238,6 @@
     "items",
     "clashes"
   ],
-  "title": "CombinePlan",
+  "title": "CopyPlan",
   "type": "object"
 }

@@ -373,7 +373,6 @@ nothing was erased. Check the partition (e2fsck), or pass {} {} to create its fi
             from: Slot::A,
             from_files,
             to_files,
-            discarded: false,
         },
     )?;
     drop(sync);

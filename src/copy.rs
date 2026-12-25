@@ -1,11 +1,11 @@
-//! `recab combine`: the other root becomes a copy of the booted root and gets
-//! back what it had of its own, so it holds both roots' changes.
+//! `recab copy`: the other root becomes a copy of the booted root and keeps
+//! what it had of its own.
 //!
 //! 1. Both roots are compared with the last copy. What both changed
 //!    differently is a clash, which `--take` answers.
 //! 2. What the other root has of its own is saved in [`DIR`] (only root reads
 //!    it): the files, Recipe's receipt, and last `plan.json`, by rename. Then
-//!    `other.json` says `combining`: from there on the plan is what counts.
+//!    `other.json` says `merge`: from there on the plan is what counts.
 //! 3. The booted root is copied over the other one, without a boot entry.
 //! 4. Files of no returning program are put back, `recipe replay` puts the
 //!    programs back, then the files changed by hand in those. Recipe refuses
@@ -13,6 +13,9 @@
 //!    program was picked over such a file, it is cleared away before.
 //! 5. The boot entries are written, the root is recorded and the saved
 //!    folder is removed.
+//!
+//! With nothing of its own, or with `--fresh`, only the copy is made. `recab
+//! update` makes the same copy and applies the release before the last files.
 //!
 //! A run that was cut off is finished by the next one from the saved plan:
 //! every step can be done again, and the plan says which are done.
@@ -28,24 +31,27 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::ab::{copy_locked, CopyRun, Running};
+use crate::ab::{copy_locked, CopyRun, Fresh, Running};
 use crate::changes::{
-    above, at_or_below, half_written, shown, Cause, Change, ChangeKind, Checked, FileChange, Half,
-    Own, PackageChange, Side,
+    above, at_or_below, half_written, shown, Cause, Change, ChangeAction, ChangeKind, Checked,
+    FileChange, Half, Own, PackageChange, Relation, Side,
 };
-use crate::error::{classified, error_class, refuse, ErrorClass};
+use crate::error::{classified, error_class, refuse, refuse_clashes, ErrorClass};
 use crate::filesystem::Root;
-use crate::guard::Guarded;
 use crate::inventory::Node;
 use crate::other::OTHER_MOUNT;
-use crate::other_record::Holds;
+use crate::other_record::{Holds, Overwrite};
 use crate::receipt::{Receipt, Recorded, RECEIPT as SYSTEM_RECEIPT, RELEASE};
-use crate::target::{require_root, LOCK_FD_ENV};
+use crate::sync::SyncReport;
+use crate::target::{require_root, Lock};
 use crate::Slot;
 
-/// The schema of [`CombinePlan`] and [`Combined`].
-pub const COMBINE_SCHEMA_VERSION: u32 = 1;
-/// The saved folder, in recab's folder on the shared `/var`.
+/// The schema of [`CopyPlan`] and [`Copied`].
+pub const COPY_SCHEMA_VERSION: u32 = 1;
+/// The clash that stands for all of the other root.
+const ROOT: &str = "root";
+/// The saved folder, in recab's folder on the shared `/var`. Recipe keeps the
+/// recipes it needs while there is something in it.
 const DIR: &str = "combine";
 const PLAN: &str = "plan.json";
 const RECEIPT: &str = "receipt.json";
@@ -58,7 +64,7 @@ const TEXT_BYTES: u64 = 64 * 1024;
 const TEXT_LINES: usize = 20;
 const TEXT_WIDTH: usize = 200;
 
-/// What happens to a change when the roots are combined.
+/// What a copy does with a change.
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,7 +81,7 @@ pub enum Fate {
 
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize)]
-pub struct CombineItem {
+pub struct CopyItem {
     /// `package:NAME` or `file:PATH`.
     pub id: String,
     pub fate: Fate,
@@ -98,6 +104,8 @@ pub struct ClashSide {
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize)]
 pub struct Clash {
+    /// `package:NAME`, `file:PATH`, or `root`: what the other root has of its
+    /// own cannot be told.
     pub id: String,
     #[serde(rename = "A")]
     pub a: ClashSide,
@@ -107,29 +115,63 @@ pub struct Clash {
     pub picked: Option<Slot>,
 }
 
-/// `recab combine --dry-run --json`.
+/// `recab copy --dry-run --json`.
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize)]
-pub struct CombinePlan {
+pub struct CopyPlan {
     pub schema_version: u32,
     /// The root that gets both roots' changes: the other one.
     pub into: Slot,
     /// The root that is copied: the booted one.
     pub from: Slot,
-    pub items: Vec<CombineItem>,
+    pub items: Vec<CopyItem>,
     pub clashes: Vec<Clash>,
 }
 
-/// `recab combine --json`.
+/// `recab copy --json`.
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize)]
-pub struct Combined {
+pub struct Copied {
     pub schema_version: u32,
-    pub into: Slot,
     pub from: Slot,
-    /// `false`: the other root already had everything, nothing was written.
-    pub changed: bool,
+    pub into: Slot,
+    /// The other root's filesystem was created anew first.
+    pub recreated: bool,
+    /// Why it was created anew.
+    pub recreated_because: Option<String>,
+    /// What the other root had of its own and has again, by its ID.
+    pub put_back: Vec<String>,
+    /// What the other root had of its own and gave up for the booted root's.
+    pub given_up: Vec<String>,
+    /// Facts about the run.
     pub notes: Vec<String>,
+    pub report: SyncReport,
+}
+
+impl Copied {
+    /// Nothing done yet.
+    pub(crate) fn new(from: Slot) -> Self {
+        Copied {
+            schema_version: COPY_SCHEMA_VERSION,
+            from,
+            into: from.other(),
+            recreated: false,
+            recreated_because: None,
+            put_back: Vec::new(),
+            given_up: Vec::new(),
+            notes: Vec::new(),
+            report: SyncReport::default(),
+        }
+    }
+}
+
+/// The flags of `recab copy`.
+#[derive(Debug, Clone, Default)]
+pub struct CopyOptions {
+    /// Answers to clashes: the root whose side stays, and the ID.
+    pub take: Vec<(Slot, String)>,
+    /// Keep nothing of the other root and create its filesystem anew.
+    pub fresh: bool,
 }
 
 /// A file to put back into the other root.
@@ -169,12 +211,13 @@ impl GivenUp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Saved {
     schema_version: u32,
-    /// Tells this run's plan from another's.
-    id: String,
     into: Slot,
     from: Slot,
     /// The answered clashes.
     taken: BTreeMap<String, Slot>,
+    /// What the answer names.
+    put_back: Vec<String>,
+    gone: Vec<String>,
     programs: Programs,
     files: Vec<SavedFile>,
     given_up: Vec<GivenUp>,
@@ -190,13 +233,11 @@ struct Programs {
     schema_version: u32,
     put_back: Vec<String>,
     remove: Vec<String>,
-    /// Changes of the other root that are given up.
-    drop: Vec<String>,
 }
 
 impl Programs {
     fn is_empty(&self) -> bool {
-        self.put_back.is_empty() && self.remove.is_empty() && self.drop.is_empty()
+        self.put_back.is_empty() && self.remove.is_empty()
     }
 }
 
@@ -220,6 +261,13 @@ pub(crate) fn forget(running: &Running) -> Result<()> {
 
 fn package_id(name: &str) -> String {
     format!("package:{name}")
+}
+
+fn change_id(change: &Change) -> String {
+    match change.kind {
+        ChangeKind::Package | ChangeKind::Release => package_id(&change.name),
+        _ => format!("file:{}", change.name),
+    }
 }
 
 fn file_id(path: &[u8]) -> String {
@@ -328,12 +376,7 @@ fn sort(checked: &Checked) -> Sorted<'_> {
         .collect();
     for package in &theirs.packages {
         let in_both = ours.packages.iter().any(|own| own.name == package.name);
-        // Without changes of the booted root there is nothing to combine, and
-        // the other root stays as it is.
-        let given_up = match ours.is_empty() {
-            true => Vec::new(),
-            false => in_the_way(checked, &booted, package),
-        };
+        let given_up = in_the_way(checked, &booted, package);
         if !in_both && given_up.is_empty() {
             sorted.packages.push(package);
         } else {
@@ -441,32 +484,15 @@ impl<'a> Sorted<'a> {
         }
     }
 
-    /// Refuse what cannot be combined.
-    fn require_possible(&self) -> Result<()> {
-        let (booted, other) = (self.checked.booted.slot, self.checked.other.slot);
-        if !self.checked.based {
-            return Err(refuse(format!(
-                "recab has no record of the last copy, so it cannot tell which root made which change. 'recab compare' lists what differs. Make the changes you want to keep from root {other} again in one root, then run 'recab copy --discard-changes'."
-            )));
-        }
-        let release = |own: &Own| own.packages.iter().any(|package| package.name == RELEASE);
-        if release(&self.checked.other_own) {
-            return Err(refuse(format!(
-                "Root {other} holds another release that root {booted} does not have. A release cannot be put back into a copy. Start root {other} ('recab boot-other --older') and run 'recab combine' there, or drop its changes with 'recab copy --discard-changes' and run 'recab update' after that."
-            )));
-        }
-        Ok(())
-    }
-
-    fn plan(&self, taken: &BTreeMap<String, Slot>) -> CombinePlan {
+    fn plan(&self, taken: &BTreeMap<String, Slot>) -> CopyPlan {
         let (from, into) = (self.checked.booted.slot, self.checked.other.slot);
         let mut items = Vec::new();
         let mut add = |fate: Fate, change: Change| {
-            let id = match change.kind {
-                ChangeKind::Package | ChangeKind::Release => package_id(&change.name),
-                _ => format!("file:{}", change.name),
-            };
-            items.push(CombineItem { id, fate, change });
+            items.push(CopyItem {
+                id: change_id(&change),
+                fate,
+                change,
+            });
         };
         let clashing: BTreeSet<&str> = self
             .package_clashes
@@ -529,8 +555,8 @@ impl<'a> Sorted<'a> {
             let (ours, theirs) = self.file_sides(file);
             clash(file_id(&file.path), ours, theirs);
         }
-        CombinePlan {
-            schema_version: COMBINE_SCHEMA_VERSION,
+        CopyPlan {
+            schema_version: COPY_SCHEMA_VERSION,
             into,
             from,
             items,
@@ -581,9 +607,10 @@ impl<'a> Sorted<'a> {
                 .package_clashes
                 .iter()
                 .any(|clash| clash.theirs.name == package.name);
-            let list = if clash && !theirs(&package_id(&package.name)) {
-                &mut programs.drop
-            } else if package.to.is_some() {
+            if clash && !theirs(&package_id(&package.name)) {
+                continue;
+            }
+            let list = if package.to.is_some() {
                 &mut programs.put_back
             } else {
                 &mut programs.remove
@@ -722,25 +749,33 @@ fn answers(take: &[(Slot, String)]) -> Result<BTreeMap<String, Slot>> {
     Ok(taken)
 }
 
-fn require_answers(plan: &CombinePlan, taken: &BTreeMap<String, Slot>) -> Result<()> {
+fn require_answers(plan: &CopyPlan, taken: &BTreeMap<String, Slot>) -> Result<()> {
     if let Some(id) = taken
         .keys()
         .find(|id| plan.clashes.iter().all(|c| &c.id != *id))
     {
         return Err(refuse(format!(
-            "'{id}' is not something both roots changed. 'recab combine --dry-run' lists what is."
+            "'{id}' is not something both roots changed. 'recab copy --dry-run' lists what is."
         )));
     }
     let open: Vec<&Clash> = plan.clashes.iter().filter(|c| c.picked.is_none()).collect();
     if open.is_empty() {
         return Ok(());
     }
-    let words = |side: &ClashSide| -> String {
-        side.version
-            .clone()
-            .or(side.description.clone())
-            .unwrap_or_default()
-    };
+    if open[0].id == ROOT {
+        let (from, into) = (plan.from, plan.into);
+        let side = match into {
+            Slot::A => &open[0].a,
+            Slot::B => &open[0].b,
+        };
+        return Err(refuse_clashes(
+            format!(
+                "What root {into} has of its own cannot be told: {}. 'recab copy --take {from} root' overwrites it.",
+                words(side)
+            ),
+            plan.clone(),
+        ));
+    }
     let lines: String = open
         .iter()
         .map(|c| {
@@ -752,37 +787,249 @@ fn require_answers(plan: &CombinePlan, taken: &BTreeMap<String, Slot>) -> Result
             )
         })
         .collect();
-    Err(refuse(format!(
-        "Both roots changed these, and only one of each can stay:{lines}\nPick a root for each, for example 'recab combine --take A {}'.",
-        open[0].id
-    )))
+    Err(refuse_clashes(
+        format!(
+            "Both roots changed these, and only one of each can stay:{lines}\nNothing was changed. Pick a root for each, for example '--take A {}'.",
+            open[0].id
+        ),
+        plan.clone(),
+    ))
 }
 
-/// `recab combine --dry-run`: what a run would do.
-pub fn combine_plan(take: &[(Slot, String)]) -> Result<CombinePlan> {
-    require_root("combine")?;
+fn words(side: &ClashSide) -> &str {
+    let what = side.version.as_deref().or(side.description.as_deref());
+    what.unwrap_or_default()
+}
+
+/// What the other root has of its own, looked at before anything is written.
+enum Look {
+    /// Nothing that counts: there is only a copy to make.
+    Nothing,
+    /// An unfinished copy saved it.
+    Saved(Saved),
+    /// It cannot be told, for this reason.
+    Unknown(String),
+    Found(Box<Checked>),
+}
+
+/// Look at the other root (the caller holds the lock). Also says that a
+/// release waits in it, which is no change of its own.
+fn look(running: &Running, fresh: bool) -> Result<(Look, Option<String>)> {
+    if fresh {
+        return Ok((Look::Nothing, None));
+    }
+    let record = crate::other_record::read(running)?;
+    match half_written(record.as_ref()) {
+        Some(Half::Copy) => return Ok((Look::Nothing, None)),
+        Some(Half::Merge) => return Ok((Look::Saved(load(running)?), None)),
+        Some(half @ Half::Recipe(_)) => {
+            return Ok((Look::Unknown(half.text(running.other())), None))
+        }
+        None => {}
+    }
+    let other = running.other();
+    let unreadable = |err: anyhow::Error| {
+        if error_class(&err) == Some(ErrorClass::Stopped) {
+            return err;
+        }
+        refuse(format!(
+            "Root {other} could not be read, so it was left as it is ({err:#}). 'recab copy --fresh' overwrites it and keeps nothing of it."
+        ))
+    };
+    let at = crate::changes::other_root(running).map_err(unreadable)?;
+    // Without its receipt every program would count as removed there.
+    let receipt = crate::receipt::text(&at.0).map_err(unreadable)?;
+    let missing = receipt.is_none() && crate::receipt::text(&running.bare_root()?)?.is_some();
+    match Receipt::read(receipt.as_deref()) {
+        Err(err) => return Ok((Look::Unknown(format!("{err:#}")), None)),
+        Ok(_) if missing => {
+            return Ok((
+                Look::Unknown(format!("/{SYSTEM_RECEIPT}, the list of its programs, is gone")),
+                None,
+            ))
+        }
+        Ok(_) => {}
+    }
+    let mut checked = crate::changes::check_at(running, at, false).map_err(unreadable)?;
+    if checked.relation() == Relation::Unknown {
+        let why = "recab has no record of the last copy".to_string();
+        return Ok((Look::Unknown(why), None));
+    }
+    let release = drop_release(&mut checked).then(|| {
+        format!("The release waiting in root {other} was removed; 'recab update' puts it in again.")
+    });
+    Ok((Look::Found(Box::new(checked)), release))
+}
+
+/// Take a release waiting in the other root, and what it did to the programs,
+/// out of what that root has of its own. `false`: there is none.
+fn drop_release(checked: &mut Checked) -> bool {
+    let packages = &mut checked.other_own.packages;
+    if !packages.iter().any(|package| package.name == RELEASE) {
+        return false;
+    }
+    let (booted, other) = (&checked.booted.receipt, &checked.other.receipt);
+    packages.retain(|package| {
+        let of_release = match package.action() {
+            _ if package.name == RELEASE => true,
+            ChangeAction::Updated => package.to.as_ref().is_some_and(|to| to.of_release()),
+            // Its files are the release's own now.
+            ChangeAction::Removed => booted.files(&package.name).any(|(path, file)| {
+                let owners = other.owners(path.as_bytes());
+                !file.is_folder() && owners.iter().any(|(name, _)| name == RELEASE)
+            }),
+            _ => false,
+        };
+        !of_release
+    });
+    true
+}
+
+/// What a copy after `look` does.
+fn plan_of(running: &Running, look: &Look, taken: &BTreeMap<String, Slot>) -> CopyPlan {
+    let (from, into) = (running.booted, running.other());
+    let mut plan = CopyPlan {
+        schema_version: COPY_SCHEMA_VERSION,
+        into,
+        from,
+        items: Vec::new(),
+        clashes: Vec::new(),
+    };
+    match look {
+        Look::Nothing | Look::Saved(_) => {}
+        Look::Unknown(why) => {
+            let known = ClashSide {
+                description: Some("the running system".to_string()),
+                ..ClashSide::default()
+            };
+            let unknown = ClashSide {
+                description: Some(why.trim_end_matches('.').to_string()),
+                ..ClashSide::default()
+            };
+            let (a, b) = match from {
+                Slot::A => (known, unknown),
+                Slot::B => (unknown, known),
+            };
+            plan.clashes.push(Clash {
+                id: ROOT.to_string(),
+                a,
+                b,
+                picked: taken.get(ROOT).copied(),
+            });
+        }
+        Look::Found(checked) => plan = sort(checked).plan(taken),
+    }
+    plan
+}
+
+/// `recab copy --dry-run`: what a run would do. An unfinished copy, which has
+/// its answers, is finished without a question.
+pub fn copy_plan(options: &CopyOptions) -> Result<CopyPlan> {
+    require_root("copy")?;
     let running = Running::read()?;
     let _lock = running.target.lock()?;
-    let record = crate::other_record::read(&running)?;
-    if let Some(half) = half_written(record.as_ref()) {
-        return Err(refuse(half.text(running.other())));
-    }
-    let checked = crate::changes::check(&running, false)?;
-    let sorted = sort(&checked);
-    sorted.require_possible()?;
-    Ok(sorted.plan(&answers(take)?))
+    let (look, _) = look(&running, options.fresh)?;
+    Ok(plan_of(&running, &look, &answers(&options.take)?))
 }
 
 // ---- running ----
 
-/// `recab combine`: see the module documentation.
-pub fn combine(take: &[(Slot, String)], events: bool) -> Result<Combined> {
-    require_root("combine")?;
-    let taken = answers(take)?;
+/// A copy that is decided: nothing was written for it yet.
+pub(crate) struct Prepared {
+    /// What is put back after it.
+    saved: Option<Saved>,
+    /// The two roots `saved` was made from; none when it is on the disk.
+    checked: Option<Box<Checked>>,
+    /// The release that goes, in words.
+    pub release: Option<String>,
+}
+
+impl Prepared {
+    pub fn puts_back(&self) -> bool {
+        self.saved.is_some()
+    }
+}
+
+/// Look at both roots and decide, or fail with the clashes that have no
+/// answer (the caller holds the lock).
+pub(crate) fn prepare(running: &Running, options: &CopyOptions) -> Result<Prepared> {
+    let taken = answers(&options.take)?;
+    let (look, release) = look(running, options.fresh)?;
+    let mut prepared = Prepared {
+        saved: None,
+        checked: None,
+        release,
+    };
+    let checked = match look {
+        Look::Saved(saved) => {
+            prepared.saved = Some(resume(running, saved, &taken)?);
+            return Ok(prepared);
+        }
+        Look::Unknown(_) => {
+            require_answers(&plan_of(running, &look, &taken), &taken)?;
+            if taken.get(ROOT) != Some(&running.booted) {
+                return Err(refuse(format!(
+                    "What root {other} has of its own cannot be told, so only root {booted}'s side can be taken: '--take {booted} root'.",
+                    other = running.other(),
+                    booted = running.booted
+                )));
+            }
+            return Ok(prepared);
+        }
+        Look::Nothing => return Ok(prepared),
+        Look::Found(checked) => checked,
+    };
+    let sorted = sort(&checked);
+    let plan = sorted.plan(&taken);
+    require_answers(&plan, &taken)?;
+    if checked.other_own.is_empty() {
+        return Ok(prepared);
+    }
+    let (programs, files, given_up) = sorted.decide(&taken);
+    if !programs.is_empty() {
+        crate::update::resolve("recipe", "recab copy")?;
+    }
+    let ids = |wanted: &dyn Fn(&CopyItem) -> bool| -> Vec<String> {
+        let items = plan.items.iter().filter(|item| wanted(item));
+        items.map(|item| item.id.clone()).collect()
+    };
+    let theirs = |item: &CopyItem| taken.get(&item.id) == Some(&plan.into);
+    prepared.saved = Some(Saved {
+        schema_version: COPY_SCHEMA_VERSION,
+        into: plan.into,
+        from: plan.from,
+        put_back: ids(&|item| {
+            item.fate == Fate::PutBack || (item.fate == Fate::Clash && theirs(item))
+        }),
+        gone: ids(&|item| item.fate == Fate::Clash && !theirs(item)),
+        taken,
+        programs,
+        files,
+        given_up,
+        copied: false,
+        cleared: false,
+        programs_done: false,
+    });
+    prepared.checked = Some(checked);
+    Ok(prepared)
+}
+
+/// `recab copy`: see the module documentation. `events`: tell the steps on
+/// stderr.
+pub fn copy(options: &CopyOptions, quiet: bool, events: bool) -> Result<Copied> {
+    require_root("copy")?;
     let running = Running::read()?;
     let lock = running.target.lock()?;
-    crate::proven::require_proven(&running)?;
     if events {
+        crate::stop::plan(&[
+            ("check", "Look at both roots"),
+            ("copy", "Copy the booted root"),
+            ("boot", "Make the copy ready to start"),
+        ]);
+    }
+    step(events, "check", "running");
+    let prepared = prepare(&running, options)?;
+    if events && prepared.puts_back() {
         crate::stop::plan(&[
             ("check", "Look at both roots"),
             ("save", "Save the changes of the other root"),
@@ -792,63 +1039,51 @@ pub fn combine(take: &[(Slot, String)], events: bool) -> Result<Combined> {
             ("boot", "Make it ready to start"),
         ]);
     }
-    let record = crate::other_record::read(&running)?;
-    let (saved, mut notes) = match half_written(record.as_ref()) {
-        Some(Half::Combine) => (resume(&running, &taken)?, vec![
-            "The last 'recab combine' did not finish. This run finishes it with the changes it saved."
-                .to_string(),
-        ]),
-        Some(half) => return Err(refuse(half.text(running.other()))),
-        None => {
-            // Left by a run that was cut off after its last step.
-            forget(&running)?;
-            match begin(&running, &taken, events)? {
-            Some(saved) => (saved, Vec::new()),
-            None => {
-                if events {
-                    crate::stop::done();
-                }
-                return Ok(Combined {
-                    schema_version: COMBINE_SCHEMA_VERSION,
-                    into: running.other(),
-                    from: running.booted,
-                    changed: false,
-                    notes: vec![format!(
-                        "Root {} already has every change of root {}, so there is nothing to combine.",
-                        running.other(),
-                        running.booted
-                    )],
-                });
-            }
-        }
-        }
+    step(events, "check", "done");
+    let run = CopyRun {
+        fresh: options.fresh,
+        quiet,
+        events,
+        merge: false,
     };
-    let into = saved.into;
-    finish(&running, lock, saved, events, &mut notes).map_err(|err| {
-        if matches!(
-            error_class(&err),
-            Some(ErrorClass::PartialUpdate | ErrorClass::Stopped)
-        ) {
-            return err;
-        }
+    let (copied, fresh, merge) = fill(&running, &lock, prepared, run)?;
+
+    // Short, and what makes the root usable: no stop from here.
+    step(events, "boot", "running");
+    let (from, into) = (running.booted, running.other());
+    if let Some(merge) = &merge {
+        merge.place_all()?;
+    }
+    running
+        .esp
+        .copy_slot(from, into, running.record.uuid(into))
+        .and_then(|()| running.esp.require_bootable(into))
+        .map_err(|err| {
+            classified(
+                ErrorClass::PartialUpdate,
+                format!("root {into} holds the copy, but its boot entries could not be written; run 'recab copy' again: {err:#}"),
+            )
+        })?;
+    crate::other_record::record_written(&running, Holds::Copy, None).map_err(|err| {
         classified(
             ErrorClass::PartialUpdate,
-            format!(
-                "Root {into} does not have everything yet and cannot be started. Its changes are saved, and root {} is as it was. Run 'recab combine' again to finish: {err:#}",
-                running.booted
-            ),
+            format!("root {into} holds the copy and its boot entries, but recording it failed: {err:#}"),
         )
     })?;
+    // Changed: nothing is kept, so status does not say it was checked.
+    match (merge, fresh) {
+        (Some(_), _) => {
+            forget(&running)?;
+            let _ = crate::changes::check(&running, false);
+        }
+        (None, Fresh::Same(mark)) => crate::changes::keep_same(&running, mark)?,
+        (None, Fresh::Changed) => {}
+    }
+    step(events, "boot", "done");
     if events {
         crate::stop::done();
     }
-    Ok(Combined {
-        schema_version: COMBINE_SCHEMA_VERSION,
-        into,
-        from: running.booted,
-        changed: true,
-        notes,
-    })
+    Ok(copied)
 }
 
 fn step(events: bool, id: &str, status: &str) {
@@ -857,46 +1092,24 @@ fn step(events: bool, id: &str, status: &str) {
     }
 }
 
-/// Compare, decide and save. `None`: the booted root has nothing the other
-/// lacks. The other root is untouched, but recorded as `combining`.
-fn begin(running: &Running, taken: &BTreeMap<String, Slot>, events: bool) -> Result<Option<Saved>> {
-    step(events, "check", "running");
-    let checked = crate::changes::check(running, false)?;
-    let sorted = sort(&checked);
-    sorted.require_possible()?;
-    if checked.booted_own.is_empty() {
-        step(events, "check", "done");
+/// Save what `prepared` puts back. The other root is untouched, but recorded
+/// as being merged.
+fn begin(running: &Running, prepared: Prepared, events: bool) -> Result<Option<Saved>> {
+    let Some(saved) = prepared.saved else {
         return Ok(None);
-    }
-    require_answers(&sorted.plan(taken), taken)?;
-    let (programs, files, given_up) = sorted.decide(taken);
-    if !programs.is_empty() {
-        crate::update::resolve("recipe", "recab combine")?;
-    }
-    step(events, "check", "done");
-
+    };
+    let Some(checked) = prepared.checked else {
+        return Ok(Some(saved));
+    };
     step(events, "save", "running");
     crate::stop::check()?;
-    let saved = Saved {
-        schema_version: COMBINE_SCHEMA_VERSION,
-        id: format!("{}-{}", crate::time::now(), std::process::id()),
-        into: running.other(),
-        from: running.booted,
-        taken: taken.clone(),
-        programs,
-        files,
-        given_up,
-        copied: false,
-        cleared: false,
-        programs_done: false,
-    };
     if let Err(err) = save(&dir(running), &checked.other.root, &saved) {
         // Nothing depends on the folder yet.
         let _ = forget(running);
         return Err(err);
     }
     crate::stop::check()?;
-    crate::other_record::begin_overwrite(running, crate::other_record::Overwrite::Combine)?;
+    crate::other_record::begin_overwrite(running, Overwrite::Merge)?;
     step(events, "save", "done");
     Ok(Some(saved))
 }
@@ -981,11 +1194,11 @@ fn load(running: &Running) -> Result<Saved> {
     let path = dir(running).join(PLAN);
     let read = target_root::read_optional(&path)?
         .and_then(|text| serde_json::from_str::<Saved>(&text).ok())
-        .filter(|saved| saved.schema_version == COMBINE_SCHEMA_VERSION);
+        .filter(|saved| saved.schema_version == COPY_SCHEMA_VERSION);
     read.filter(|saved| saved.into == running.other())
         .ok_or_else(|| {
             refuse(format!(
-                "'recab combine' did not finish, and its plan '{}' cannot be read. What it saved of root {} is still in that folder: copy what you need from it, then run 'recab copy --discard-changes'.",
+                "The last copy did not finish, and its plan '{}' cannot be read. What it saved of root {} is still in that folder: take what you need from it, then run 'recab copy --fresh'.",
                 path.display(),
                 running.other()
             ))
@@ -994,8 +1207,11 @@ fn load(running: &Running) -> Result<Saved> {
 
 /// The saved plan. `taken` may repeat its answers, or give up a program that
 /// cannot be put back by taking the booted root's.
-fn resume(running: &Running, taken: &BTreeMap<String, Slot>) -> Result<Saved> {
-    let mut saved = load(running)?;
+fn resume(
+    running: &Running,
+    mut saved: Saved,
+    taken: &BTreeMap<String, Slot>,
+) -> Result<Saved> {
     for (id, slot) in taken {
         if saved.taken.get(id) == Some(slot) {
             continue;
@@ -1009,10 +1225,11 @@ fn resume(running: &Running, taken: &BTreeMap<String, Slot>) -> Result<Saved> {
         }
         if programs.put_back.len() + programs.remove.len() == held {
             return Err(refuse(format!(
-                "The last 'recab combine' is not finished, and '--take {slot} {id}' does not fit what it saved. Run 'recab combine' to finish it first."
+                "The last copy is not finished, and '--take {slot} {id}' does not fit what it saved. Run it without that to finish it first."
             )));
         }
-        programs.drop.push(name.to_string());
+        saved.put_back.retain(|given| given != id);
+        saved.gone.push(id.clone());
         saved
             .files
             .retain(|file| file.program.as_deref() != Some(name));
@@ -1031,31 +1248,63 @@ fn resume(running: &Running, taken: &BTreeMap<String, Slot>) -> Result<Saved> {
     Ok(saved)
 }
 
-/// Every step the plan has left, with the other root recorded as
-/// `combining`.
-fn finish(
+/// What a copy still has to put back when [`fill`] is done.
+pub(crate) struct Merge {
+    folder: PathBuf,
+    saved: Saved,
+}
+
+impl Merge {
+    /// Put every saved file back, those of returning programs included. The
+    /// last step before the root is made ready to start.
+    pub fn place_all(&self) -> Result<()> {
+        place(&self.folder, Path::new(OTHER_MOUNT), &self.saved.files, |_| true)
+            .map_err(|err| unfinished(&self.saved, err))
+    }
+
+    /// Before a release goes into the root: a run cut off from here on begins
+    /// again with the copy.
+    pub fn begin_again(&mut self) -> Result<()> {
+        self.saved.copied = false;
+        self.saved.cleared = false;
+        self.saved.programs_done = false;
+        store(&self.folder, &self.saved)
+    }
+}
+
+/// Copy the booted root over the other one and put the programs that one had
+/// of its own back. The rest of its files ([`Merge::place_all`]), the boot
+/// entries and the record are the caller's.
+pub(crate) fn fill(
     running: &Running,
-    lock: crate::target::Lock,
-    mut saved: Saved,
-    events: bool,
-    notes: &mut Vec<String>,
-) -> Result<()> {
+    lock: &Lock,
+    prepared: Prepared,
+    run: CopyRun,
+) -> Result<(Copied, Fresh, Option<Merge>)> {
+    let release = prepared.release.clone();
+    let Some(mut saved) = begin(running, prepared, run.events)? else {
+        let (mut copied, fresh) = copy_locked(running, run)?;
+        copied.notes.extend(release);
+        return Ok((copied, fresh, None));
+    };
+    let mut copied = put_back(running, lock, &mut saved, run).map_err(|err| unfinished(&saved, err))?;
+    copied.put_back.clone_from(&saved.put_back);
+    copied.given_up.clone_from(&saved.gone);
+    copied.notes.extend(release);
+    let folder = dir(running);
+    Ok((copied, Fresh::Changed, Some(Merge { folder, saved })))
+}
+
+/// Every step the plan has left, with the other root recorded as being
+/// merged.
+fn put_back(running: &Running, lock: &Lock, saved: &mut Saved, run: CopyRun) -> Result<Copied> {
     let folder = dir(running);
     let point = Path::new(OTHER_MOUNT);
+    let mut copied = Copied::new(saved.from);
     if !saved.copied {
-        let (copied, _) = copy_locked(
-            running,
-            &Guarded::passed(),
-            CopyRun {
-                quiet: true,
-                events,
-                combine: true,
-                ..CopyRun::default()
-            },
-        )?;
-        notes.extend(copied.notes);
+        copied = copy_locked(running, CopyRun { merge: true, ..run })?.0;
         saved.copied = true;
-        store(&folder, &saved)?;
+        store(&folder, saved)?;
     } else if running.other_mount()?.is_none() {
         let device = crate::other::device(running.record.uuid(saved.into))?;
         let device = crate::luks::open_other(&device, &format!("root {}", saved.into))?;
@@ -1063,52 +1312,47 @@ fn finish(
         crate::other::mount(&device, point)?;
     }
     crate::stop::check()?;
-    let mut lock = Some(lock);
-    if !saved.programs_done {
-        step(events, "files", "running");
-        // Once only: Recipe may have written the program's own since.
-        if !saved.cleared {
-            clear(point, &saved.given_up)?;
-            saved.cleared = true;
-            store(&folder, &saved)?;
-        }
-        place(&folder, point, &saved.files, false)?;
-        step(events, "files", "done");
-        step(events, "programs", "running");
-        if !saved.programs.is_empty() {
-            crate::stop::check()?;
-            // Recipe takes the lock itself, as for every change.
-            drop(lock.take());
-            let replayed = replay(&folder, events);
-            lock = Some(running.target.lock()?);
-            replayed.map_err(|err| not_put_back(&saved, err))?;
-            let record = crate::other_record::read(running)?;
-            if !matches!(half_written(record.as_ref()), Some(Half::Combine))
-                || load(running)?.id != saved.id
-            {
-                return Err(refuse(format!(
-                    "another command wrote root {} meanwhile; look at 'recab status' before you go on",
-                    saved.into
-                )));
-            }
-        }
-        saved.programs_done = true;
-        store(&folder, &saved)?;
-        step(events, "programs", "done");
+    if saved.programs_done {
+        return Ok(copied);
     }
-    place(&folder, point, &saved.files, true)?;
+    step(run.events, "files", "running");
+    // Once only: Recipe may have written the program's own since.
+    if !saved.cleared {
+        clear(point, &saved.given_up)?;
+        saved.cleared = true;
+        store(&folder, saved)?;
+    }
+    // Settings before the programs, which keep them. The rest comes after: a
+    // release refuses to replace a file of the last one that was changed.
+    place(&folder, point, &saved.files, |file| {
+        !file.after_programs && file.node.path.starts_with(b"etc/")
+    })?;
+    step(run.events, "files", "done");
+    step(run.events, "programs", "running");
+    if !saved.programs.is_empty() {
+        crate::stop::check()?;
+        replay(lock, &folder, run.events).map_err(|err| not_put_back(saved, err))?;
+    }
+    saved.programs_done = true;
+    store(&folder, saved)?;
+    step(run.events, "programs", "done");
+    Ok(copied)
+}
 
-    // Short, and what makes the root usable: no stop from here.
-    step(events, "boot", "running");
-    let uuid = running.record.uuid(saved.into);
-    running.esp.copy_slot(saved.from, saved.into, uuid)?;
-    running.esp.require_bootable(saved.into)?;
-    crate::other_record::record_written(running, Holds::Copy, None)?;
-    forget(running)?;
-    let _ = crate::changes::check(running, false);
-    step(events, "boot", "done");
-    drop(lock);
-    Ok(())
+fn unfinished(saved: &Saved, err: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        error_class(&err),
+        Some(ErrorClass::PartialUpdate | ErrorClass::Stopped)
+    ) {
+        return err;
+    }
+    classified(
+        ErrorClass::PartialUpdate,
+        format!(
+            "Root {} does not have everything yet and cannot be started. Its changes are saved, and root {} is as it was. Run the command again to finish: {err:#}",
+            saved.into, saved.from
+        ),
+    )
 }
 
 fn not_put_back(saved: &Saved, err: anyhow::Error) -> anyhow::Error {
@@ -1118,7 +1362,7 @@ fn not_put_back(saved: &Saved, err: anyhow::Error) -> anyhow::Error {
     classified(
         ErrorClass::PartialUpdate,
         format!(
-            "Not every program of root {into} could be put back:\n{err:#}\nRoot {into} cannot be started yet; its changes are saved. Run 'recab combine' again to finish, or leave a program out with 'recab combine --take {from} package:NAME'.",
+            "Not every program of root {into} could be put back:\n{err:#}\nRoot {into} cannot be started yet; its changes are saved. Run the command again to finish, or leave a program out with '--take {from} package:NAME'.",
             into = saved.into,
             from = saved.from
         ),
@@ -1127,16 +1371,17 @@ fn not_put_back(saved: &Saved, err: anyhow::Error) -> anyhow::Error {
 
 /// Run `recipe replay` with the saved receipt and plan. Its own events are
 /// about its own steps; what it says in words is passed on.
-fn replay(folder: &Path, events: bool) -> Result<()> {
-    let program = crate::update::resolve("recipe", "recab combine")?;
-    let mut child = Command::new(program)
+fn replay(lock: &Lock, folder: &Path, events: bool) -> Result<()> {
+    let program = crate::update::resolve("recipe", "recab copy")?;
+    let mut command = Command::new(program);
+    lock.pass_to(&mut command);
+    let mut child = command
         .arg("replay")
         .arg("--receipt")
         .arg(folder.join(RECEIPT))
         .arg("--plan")
         .arg(folder.join(RECIPE_PLAN))
         .arg("--machine-events")
-        .env_remove(LOCK_FD_ENV)
         .stdin(Stdio::null())
         // Its last answer says only what the events and its status say.
         .stdout(Stdio::null())
@@ -1200,7 +1445,7 @@ fn clear(point: &Path, given_up: &[GivenUp]) -> Result<()> {
     for file in given_up {
         let path = Path::new(&file.path);
         if let Some(folder) = &file.folder {
-            let mut report = crate::sync::SyncReport::default();
+            let mut report = SyncReport::default();
             crate::sync::metadata(folder, &root.entry(path, false)?, &mut report)?;
             continue;
         }
@@ -1226,11 +1471,15 @@ fn clear(point: &Path, given_up: &[GivenUp]) -> Result<()> {
 }
 
 /// Put the saved files into the root at `point`: removals first, deepest
-/// first, then folders, files and links. `all` includes those of returning
-/// programs. Can be done again.
-fn place(folder: &Path, point: &Path, files: &[SavedFile], all: bool) -> Result<()> {
+/// first, then folders, files and links. Can be done again.
+fn place(
+    folder: &Path,
+    point: &Path,
+    files: &[SavedFile],
+    wanted: impl Fn(&SavedFile) -> bool,
+) -> Result<()> {
     let root = Root::open(point)?;
-    let files = || files.iter().filter(|file| all || !file.after_programs);
+    let files = || files.iter().filter(|file| wanted(file));
     let path = |file: &SavedFile| PathBuf::from(OsStr::from_bytes(&file.node.path));
     for file in files().rev().filter(|file| !file.is_there) {
         let path = path(file);
@@ -1248,7 +1497,7 @@ fn place(folder: &Path, point: &Path, files: &[SavedFile], all: bool) -> Result<
             _ => {}
         }
     }
-    let mut report = crate::sync::SyncReport::default();
+    let mut report = SyncReport::default();
     for file in files().filter(|file| file.is_there) {
         let node = &file.node;
         let path = path(file);
@@ -1299,7 +1548,7 @@ fn place(folder: &Path, point: &Path, files: &[SavedFile], all: bool) -> Result<
     crate::filesystem::flush(&root)
 }
 
-impl CombineItem {
+impl CopyItem {
     /// One line for a person.
     pub fn line(&self) -> String {
         let fate = match self.fate {

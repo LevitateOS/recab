@@ -5,9 +5,9 @@
 //! - The other root is unlocked: its block device writable, mounted
 //!   read-write at [`OTHER_MOUNT`]. Changes are made there.
 //! - Which is which follows only from which root booted.
-//! - `copy` makes the other root a copy of the booted root.
-//! - `changes` says what each root has of its own since the last copy, and
-//!   `combine` brings both together in the other root.
+//! - `copy` makes the other root a copy of the booted root and keeps what the
+//!   other root has of its own.
+//! - `changes` says what each root has of its own since the last copy.
 //! - `update` installs a release into the other root and picks it for the
 //!   next boot.
 //! - The boot loader's default is the root that last finished starting;
@@ -26,16 +26,14 @@ mod base;
 mod boot;
 mod booted;
 mod changes;
-mod combine;
 mod compare;
 #[cfg(feature = "contracts")]
 pub mod contract;
-mod copy_when;
+mod copy;
 mod entry;
 mod error;
 mod filesystem;
 mod fstab;
-mod guard;
 mod immutable;
 mod init;
 mod init_system;
@@ -64,25 +62,23 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use ab::{
-    boot_other, copy, keep, started, status, BootOther, Copied, CopyOptions, Kept, Started, Status,
-    STATUS_SCHEMA_VERSION,
+    boot_other, keep, started, status, BootOther, Kept, Started, Status, STATUS_SCHEMA_VERSION,
 };
 pub use changes::{
     changes, Change, ChangeAction, ChangeKind, Changes, ChangesAnswer, Relation, Unfinished,
     CHANGES_SCHEMA_VERSION,
 };
-pub use combine::{
-    combine, combine_plan, Clash, ClashSide, CombineItem, CombinePlan, Combined, Fate,
-    COMBINE_SCHEMA_VERSION,
-};
 pub use compare::{
     compare, compare_roots, ComparedSystem, Comparison, Difference, DifferenceKind, FolderSize,
     Same, COMPARISON_SCHEMA_VERSION,
 };
-pub use copy_when::{copy_daily, copy_if_due, copy_when, other_prepare, CopyMode, CopyWhen, Prepared};
+pub use copy::{
+    copy, copy_plan, Clash, ClashSide, Copied, CopyItem, CopyOptions, CopyPlan, Fate,
+    COPY_SCHEMA_VERSION,
+};
 pub use distro_profile::InitSystem;
 pub use entry::{entry_name, layout_name, shipped_entry_name, ENTRIES_DIR};
-pub use error::{error_text, stable_exit_code, ErrorClass, ErrorPayload};
+pub use error::{error_text, stable_exit_code, stopped_plan, ErrorClass, ErrorPayload};
 pub use init::{InitLayout, InitRequest};
 pub use init_system::{Health, Startup, STARTUP_TIMEOUT_SECS};
 pub use installation::{installation_file, verify as verify_installation, VerifiedInstallation};
@@ -152,6 +148,10 @@ pub struct Event {
     pub message: String,
     /// The exit status, once the command ended.
     pub code: Option<u8>,
+    /// On `failed`, with clashes in the way of a copy: what `recab copy
+    /// --dry-run --json` prints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<CopyPlan>,
 }
 
 /// Set up a freshly installed system: for A/B, root B becomes a copy of
@@ -171,8 +171,8 @@ pub fn health(timeout: Duration) -> Result<Health> {
 }
 
 /// Write recab's package contents for `init` into the tree `root` (what
-/// Recipe packages): the enabled `recab-started` service, the daily job and
-/// the read-only root's runtime policy.
+/// Recipe packages): the enabled `recab-started` service and the
+/// read-only root's runtime policy.
 pub fn install_unit(root: &Path, init: InitSystem, bin: &str) -> Result<()> {
     package::write(root, init, bin)
 }
