@@ -156,6 +156,32 @@
       ],
       "type": "object"
     },
+    "NotRead": {
+      "description": "The files whose content was taken from the record of the last copy.",
+      "properties": {
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files": {
+          "description": "In both roots together.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "note": {
+          "description": "What that means and how to read them all, for a person or an agent.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "files",
+        "bytes",
+        "note"
+      ],
+      "type": "object"
+    },
     "Same": {
       "properties": {
         "bytes": {
@@ -211,6 +237,17 @@
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
+    },
+    "not_read": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NotRead"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Absent when every file of both roots was read."
     },
     "other": {
       "$ref": "#/$defs/ComparedSystem"

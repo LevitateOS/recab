@@ -178,8 +178,9 @@ enum Command {
     /// read again.
     Compare {
         /// Read every file of both roots from start to end, also those that
-        /// are as the last copy left them. Takes minutes; shows damage on
-        /// the disk that changed no file's times. `--roots` always does.
+        /// are as the last copy left them. Takes minutes; can show
+        /// damage on the disk, which changes no file's times. `--roots`
+        /// always reads every file.
         #[arg(long, conflicts_with = "roots")]
         read_all: bool,
         /// Compare two system trees mounted at these paths instead of this
@@ -937,6 +938,9 @@ fn print_comparison(comparison: &recab::Comparison) {
         "The same in both: {} files, {} bytes",
         comparison.same.files, comparison.same.bytes
     );
+    if let Some(not_read) = &comparison.not_read {
+        println!("{}", not_read.note);
+    }
     if !comparison.hidden_settings.is_empty() {
         println!("Settings that hide what this root ships:");
         for hidden in &comparison.hidden_settings {

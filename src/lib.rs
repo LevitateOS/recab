@@ -70,7 +70,7 @@ pub use changes::{
 };
 pub use compare::{
     compare, compare_roots, ComparedSystem, Comparison, Difference, DifferenceKind, FolderSize,
-    Same, COMPARISON_SCHEMA_VERSION,
+    NotRead, Same, COMPARISON_SCHEMA_VERSION,
 };
 pub use copy::{
     copy, copy_plan, Clash, ClashSide, Copied, CopyItem, CopyOptions, CopyPlan, Fate,

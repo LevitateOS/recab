@@ -48,6 +48,19 @@ pub(crate) struct KnownFileHash {
     pub(crate) content: String,
 }
 
+impl KnownFileHash {
+    /// `node` has the identity this was recorded with, so
+    /// [`Inventory::capture_with_known`] did not read it.
+    pub(crate) fn matches(&self, node: &Node) -> bool {
+        self.ino == node.ino
+            && self.size == node.size
+            && self.mtime == node.modified
+            && self.mtime_ns == node.modified_ns
+            && self.ctime == node.ctime
+            && self.ctime_nsec == node.ctime_nsec
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Extent {
     pub(crate) offset: u64,
@@ -508,14 +521,10 @@ fn scan_dir(
             if path != Path::new("etc/fstab")
                 && path != Path::new(recinit::installed::IMMUTABLE_CONFIG)
             {
-                if let Some(hit) = known.and_then(|k| k.get(path_bytes)).filter(|k| {
-                    k.ino == st.st_ino
-                        && k.size == file_size
-                        && k.mtime == st.st_mtime
-                        && k.mtime_ns == st.st_mtime_nsec
-                        && k.ctime == st.st_ctime
-                        && k.ctime_nsec == st.st_ctime_nsec
-                }) {
+                if let Some(hit) = known
+                    .and_then(|k| k.get(path_bytes))
+                    .filter(|k| k.matches(&node))
+                {
                     node.content = Some(hit.content.clone());
                     // Where a file with holes has its data is not known from
                     // before, and a copy keeps the holes.

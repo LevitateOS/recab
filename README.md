@@ -97,9 +97,9 @@ recovery boot: there `recab started` only reports how startup ended and
 changes nothing (not the boot default, not the boot entries).
 
 `recab compare` shows how the two roots differ. It does not read a file again
-that is as the last copy left it; `recab compare --read-all` reads every file,
-which takes minutes and also shows damage on the disk. `recab health` shows how
-startup ended.
+that is as the last copy left it, and says how many it did not read;
+`recab compare --read-all` reads every file, which takes minutes and can also
+show damage on the disk. `recab health` shows how startup ended.
 
 ## Keeping the two roots together
 
