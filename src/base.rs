@@ -16,12 +16,12 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::ab::Running;
 use crate::filesystem::Root;
-use crate::inventory::Inventory;
+use crate::inventory::{Inventory, KnownFileHash};
 use crate::other_record::{Holds, Record};
 use crate::receipt::Versions;
 use crate::Slot;
@@ -59,6 +59,30 @@ pub(crate) struct Manifest {
     /// Each file of [`ACCOUNT_FILES`]: name to a digest of its line.
     pub accounts: Accounts,
     pub roots: BTreeMap<Slot, Inventory>,
+}
+
+/// A file that changed this many seconds before the base was written, or
+/// less, may have changed again right after with the same times.
+const SETTLED: i64 = 2;
+
+impl Manifest {
+    /// The content hashes of root `slot` for `recab compare`, which reads the
+    /// other files itself. Left out are files changed too shortly before
+    /// `base`, which this belongs to, and hashes the two roots do not share: a
+    /// copy leaves the files alike, so such a one is of a file the other root
+    /// kept as its own, or the manifest is damaged.
+    pub(crate) fn known(&self, base: &Base, slot: Slot) -> Option<HashMap<Vec<u8>, KnownFileHash>> {
+        let settled = crate::time::parse(&base.time)? - SETTLED;
+        let beside = self.roots.get(&slot.other())?.known();
+        let mut known = self.roots.get(&slot)?.known();
+        known.retain(|path, file| {
+            file.ctime < settled
+                && beside
+                    .get(path)
+                    .is_some_and(|there| there.content == file.content)
+        });
+        Some(known)
+    }
 }
 
 pub(crate) type Accounts = BTreeMap<String, BTreeMap<String, String>>;
