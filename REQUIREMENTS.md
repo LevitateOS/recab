@@ -249,9 +249,9 @@ the boot default; REQ-6 decides what happens after the reboot.
      written here, the root is not picked: the `done` line says
      `next_boot: "choose-in-menu"` with the boot-menu way in `menu`
      (otherwise `next_boot: "picked"`).
-- From step 2 until step 4 the other root has no boot entry, so it cannot be
-  started. A failure there ends with class `partial_update` (exit 22): the
-  booted root, its boot entry and the boot default did not change; system
+- From the first write of step 2 until step 4 the other root has no boot entry,
+  so it cannot be started. A failure there ends with class `partial_update`
+  (exit 22): the booted root, its boot entry and the boot default did not change; system
   accounts the release needs may already be added to this computer's
   settings. Running `recab update` or `recab copy` again begins again with the
   copy; what the other root had of its own stays saved until it is done.
@@ -442,7 +442,11 @@ belongs to the root that has it.
 - When there is something to put back, the plan, the other root's receipt and
   the contents of its changed files are saved first in `/var/lib/recab/combine/`
   (0700, files 0600), each checked against its hash, when `/var` has the room.
-  Then `other.json` says `overwriting: merge`: from here the plan counts.
+  `other.json` says `overwriting: merge` only right before the other root's
+  entries are removed (below): from there the plan counts. A run that ends
+  before that leaves the other root and its record as they were; the next copy
+  looks at both roots again and replaces or removes the folder, as does
+  `started`.
 - Then everything is read and checked before the other root is written. A
   problem with the booted root, or a copy that does not fit even a new
   filesystem on the other root's partition, leaves the other root as it was. A
@@ -480,9 +484,10 @@ belongs to the root that has it.
   saved file and removal.
 - Then the boot entries, `other.json` (the other root holds a copy), and last
   the saved folder is removed.
-- A run that was stopped, cut off or failed is finished by the next one from
-  the saved plan, without asking again. A program that cannot be put back is
-  named (exit 22), and `--take <booted root> package:NAME` leaves it out.
+- A run that was stopped, cut off or failed once the other root's entries were
+  being removed is finished by the next one from the saved plan, without asking
+  again. A program that cannot be put back is named (exit 22), and
+  `--take <booted root> package:NAME` leaves it out.
 - On an encrypted install the other root is opened with this root's disk
   key (`usr/lib/recab/disk.key`, `--key-slot 2`) before it is read, and
   never prompts: when the key does not open it, the copy refuses with the
@@ -645,8 +650,9 @@ sets aside or removes what always comes from the root, mounts the settings
 overlay on `/etc` (only after the bind) and writes `/run/recab/settings`,
 then makes the other root's device writable and mounts it read-write at
 `/run/recab/other`. A problem with the settings never stops the boot: `/etc`
-then stays the root's own, read-only (`locked`). Its filesystem check may take at most 60 seconds. Anything
-wrong with the other root never stops the boot.
+then stays the root's own, read-only (`locked`). The other root's filesystem
+check may take at most 60 seconds. Anything wrong with the other root never stops
+the boot.
 
 ## 5. Mutable installs
 

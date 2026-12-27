@@ -4,9 +4,11 @@
 //! 1. Both roots are compared with the last copy. What both changed
 //!    differently is a clash, which `--take` answers.
 //! 2. What the other root has of its own is saved in [`DIR`] (only root reads
-//!    it): the files, Recipe's receipt, and last `plan.json`, by rename. Then
-//!    `other.json` says `merge`: from there on the plan is what counts.
+//!    it): the files, Recipe's receipt, and last `plan.json`, by rename.
 //! 3. The booted root is copied over the other one, without a boot entry.
+//!    Right before the entries go, `other.json` says `merge`: from there on
+//!    the plan is what counts. Until then the next run looks at both roots
+//!    again.
 //! 4. Files of no returning program are put back, `recipe replay` puts the
 //!    programs back, then the files changed by hand in those. Recipe refuses
 //!    to write over a file someone changed by hand; where the other root's
@@ -17,8 +19,9 @@
 //! With nothing of its own, or with `--fresh`, only the copy is made. `recab
 //! update` makes the same copy and applies the release before the last files.
 //!
-//! A run that was cut off is finished by the next one from the saved plan:
-//! every step can be done again, and the plan says which are done.
+//! A run that was cut off once the other root's entries were being removed is
+//! finished by the next one from the saved plan: every step can be done again,
+//! and the plan says which are done.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -40,7 +43,7 @@ use crate::error::{classified, error_class, refuse, refuse_clashes, ErrorClass};
 use crate::filesystem::Root;
 use crate::inventory::Node;
 use crate::other::OTHER_MOUNT;
-use crate::other_record::{Holds, Overwrite};
+use crate::other_record::Holds;
 use crate::receipt::{Receipt, Recorded, RECEIPT as SYSTEM_RECEIPT, RELEASE};
 use crate::sync::SyncReport;
 use crate::target::{require_root, Lock};
@@ -1092,8 +1095,8 @@ fn step(events: bool, id: &str, status: &str) {
     }
 }
 
-/// Save what `prepared` puts back. The other root is untouched, but recorded
-/// as being merged.
+/// Save what `prepared` puts back. The other root and its record stay as they
+/// are.
 fn begin(running: &Running, prepared: Prepared, events: bool) -> Result<Option<Saved>> {
     let Some(saved) = prepared.saved else {
         return Ok(None);
@@ -1109,7 +1112,6 @@ fn begin(running: &Running, prepared: Prepared, events: bool) -> Result<Option<S
         return Err(err);
     }
     crate::stop::check()?;
-    crate::other_record::begin_overwrite(running, Overwrite::Merge)?;
     step(events, "save", "done");
     Ok(Some(saved))
 }
@@ -1287,7 +1289,14 @@ pub(crate) fn fill(
         copied.notes.extend(release);
         return Ok((copied, fresh, None));
     };
-    let mut copied = put_back(running, lock, &mut saved, run).map_err(|err| unfinished(&saved, err))?;
+    let mut copied = put_back(running, lock, &mut saved, run).map_err(|err| {
+        // Without the mark the copy ended before it changed the other root.
+        let record = crate::other_record::read(running).ok().flatten();
+        match half_written(record.as_ref()) {
+            Some(Half::Merge) => unfinished(&saved, err),
+            _ => err,
+        }
+    })?;
     copied.put_back.clone_from(&saved.put_back);
     copied.given_up.clone_from(&saved.gone);
     copied.notes.extend(release);
@@ -1295,7 +1304,7 @@ pub(crate) fn fill(
     Ok((copied, Fresh::Changed, Some(Merge { folder, saved })))
 }
 
-/// Every step the plan has left, with the other root recorded as being
+/// Every step the plan has left. The copy records the other root as being
 /// merged.
 fn put_back(running: &Running, lock: &Lock, saved: &mut Saved, run: CopyRun) -> Result<Copied> {
     let folder = dir(running);
