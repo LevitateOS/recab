@@ -248,15 +248,18 @@
               "type": "null"
             }
           ],
-          "description": "The root the boot loader starts by default: the one that last\nfinished starting. `None` when the default names neither root."
+          "description": "The root the boot loader starts by default: the one that last\nfinished starting. `None` when the default names neither root. With\n`other_bootable` `None` it is the root set as default in the\nfirmware's variable, and `None` when that does not say."
         },
         "booted": {
           "$ref": "#/$defs/Slot",
           "description": "The booted root: locked (read-only)."
         },
         "booted_is_default": {
-          "description": "The booted root is the boot default ('recab keep' makes it that).",
-          "type": "boolean"
+          "description": "The booted root is the boot default ('recab keep' makes it that);\n`None` when the default is not known to this account.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "by_hand_checked": {
           "description": "`changes` names every change made by hand: both roots were read this\nboot, and nothing at all was written to the other root since (the\nbooted one is locked). `false` after any write into it, by hand, by\nRecipe or by any program, one that is still only in memory included,\nand when that cannot be told. Then files changed by hand since the\nlast check are not in `changes`; `recab changes` looks.",
@@ -296,8 +299,11 @@
           "description": "The other root: unlocked (read-write); changes go there."
         },
         "other_bootable": {
-          "description": "The other root has a boot entry whose files are on the ESP, so it\ncan be started. `false` after a copy that did not finish.",
-          "type": "boolean"
+          "description": "The other root has a boot entry whose files are on the ESP, so it\ncan be started. `false` after a copy that did not finish. `None`\nwhen the boot files cannot be read by this account (only root can).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "other_changed": {
           "description": "The record says the other root was changed by hand. Status does not\nread the other root.",
@@ -451,7 +457,6 @@
         "schema_version",
         "booted",
         "other",
-        "other_bootable",
         "settings_saved",
         "settings_save_points",
         "settings_requests",
@@ -459,7 +464,6 @@
         "changes",
         "by_hand_checked",
         "other_changed",
-        "booted_is_default",
         "startup",
         "new_failures",
         "other_problems",

@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Two root filesystems A and B: the booted root locked, the other unlocked"
+description = "Keeps two root filesystems, A and B, so that a change to the system can be undone: the running root is locked, changes go into the other one"
+repository = "https://github.com/LevitateOS/recab"
 
 [dependencies]
 anyhow = "1"

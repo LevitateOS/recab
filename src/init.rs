@@ -198,9 +198,14 @@ pub(crate) fn point_firmware(default_entry: &str) -> Result<()> {
 the installed system boots '{default_entry}' from its own loader.conf"
         );
     } else if host.firmware_unwritable().is_none() {
-        host.point_firmware_at(default_entry).with_context(|| {
-            format!("pointing systemd-boot's firmware variables at '{default_entry}'")
-        })?;
+        match host.point_firmware_at(default_entry) {
+            Err(err) if recboot::is_unavailable(&err) => eprintln!(
+                "recab: warning: the firmware refused the write ({err:#}), so systemd-boot's LoaderEntryDefault and LoaderEntryOneShot left by an earlier install could not be reset to '{default_entry}'"
+            ),
+            done => done.with_context(|| {
+                format!("pointing systemd-boot's firmware variables at '{default_entry}'")
+            })?,
+        }
     } else {
         eprintln!(
             "recab: warning: EFI variables are not available here (no efivarfs), so systemd-boot's \

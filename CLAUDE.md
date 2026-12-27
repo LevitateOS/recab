@@ -1,6 +1,6 @@
 # recab
 
-Purpose: manage the two root filesystems A and B of LevitateOS and AcornOS.
+Purpose: manage the two root filesystems A and B of LevitateOS, EmberOS and AcornOS.
 `REQUIREMENTS.md` is the whole contract; `README.md` says how to use it and
 where the code is.
 

@@ -105,10 +105,13 @@ pub struct Status {
     /// Where the other root is mounted; `None` when it is not mounted.
     pub other_mount: Option<String>,
     /// The other root has a boot entry whose files are on the ESP, so it
-    /// can be started. `false` after a copy that did not finish.
-    pub other_bootable: bool,
+    /// can be started. `false` after a copy that did not finish. `None`
+    /// when the boot files cannot be read by this account (only root can).
+    pub other_bootable: Option<bool>,
     /// The root the boot loader starts by default: the one that last
-    /// finished starting. `None` when the default names neither root.
+    /// finished starting. `None` when the default names neither root. With
+    /// `other_bootable` `None` it is the root set as default in the
+    /// firmware's variable, and `None` when that does not say.
     pub boot_default: Option<Slot>,
     /// The root picked for the next boot only, if any.
     pub next_boot_once: Option<Slot>,
@@ -157,8 +160,9 @@ pub struct Status {
     /// as finished: still running, or interrupted (status takes no lock, so
     /// it cannot tell which; a writer under the lock can).
     pub other_writing: Option<Writing>,
-    /// The booted root is the boot default ('recab keep' makes it that).
-    pub booted_is_default: bool,
+    /// The booted root is the boot default ('recab keep' makes it that);
+    /// `None` when the default is not known to this account.
+    pub booted_is_default: Option<bool>,
     /// This boot's startup verdict, from `/run/recab/started.json`:
     /// `starting`, `default`, `made_default`, `held_back`, `restarting`,
     /// `inconclusive`, or `unknown` when `recab started` left none.
@@ -188,13 +192,18 @@ pub(crate) fn status_of(running: &Running) -> Result<Status> {
     let state = crate::proven::started_state(running);
     let health = crate::proven::cached_health(running);
     let quick = crate::changes::quick(running, record.as_ref())?;
-    let boot_default = running.esp.default_slot()?;
-    let encryption = match crate::other::device(running.record.uuid(running.booted))
-        .ok()
-        .map(|d| crate::luks::is_luks(&d))
-    {
-        Some(Ok(true)) => "luks2",
-        _ => "none",
+    let (boot_default, boot_files_read) = running.esp.default_for_everyone()?;
+    let other_bootable = if boot_files_read {
+        Some(running.esp.missing_boot_file(running.other())?.is_none())
+    } else {
+        None
+    };
+    // An encrypted root is open as its mapping, which everyone can see; the
+    // partition itself only root can read.
+    let encryption = if crate::luks::mapper_device(running.record.uuid(running.booted)).exists() {
+        "luks2"
+    } else {
+        "none"
     }
     .to_string();
     Ok(Status {
@@ -204,7 +213,7 @@ pub(crate) fn status_of(running: &Running) -> Result<Status> {
         other_mount: running
             .other_mount()?
             .map(|point| point.display().to_string()),
-        other_bootable: running.esp.missing_boot_file(running.other())?.is_none(),
+        other_bootable,
         boot_default,
         next_boot_once: running.esp.one_time_pick()?,
         settings: settings.settings,
@@ -223,7 +232,8 @@ pub(crate) fn status_of(running: &Running) -> Result<Status> {
         other_recorded: record.as_ref().map(|r| r.written.clone()),
         other_changed: record.as_ref().is_some_and(|r| r.changed_by_hand),
         other_writing: record.and_then(|r| r.writing),
-        booted_is_default: boot_default == Some(running.booted),
+        booted_is_default: (other_bootable.is_some() || boot_default.is_some())
+            .then(|| boot_default == Some(running.booted)),
         startup: state
             .as_ref()
             .map_or_else(|| "unknown".to_string(), |s| s.verdict.clone()),

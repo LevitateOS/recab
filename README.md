@@ -15,8 +15,8 @@ no change to a root and no restart.
 
 recab manages the two root filesystems of an A/B installation, root A and
 root B. [REQUIREMENTS.md](REQUIREMENTS.md) is the contract. It is in the base
-of every LevitateOS and AcornOS system; on a mutable installation its
-commands refuse and name `recupdate apply` instead.
+of every LevitateOS, EmberOS and AcornOS system. On an installation with one root
+its commands for two roots refuse and name `recupdate apply` instead.
 
 - The booted root is locked: read-only, its block device read-only. Its
   `/etc` is this computer's settings, shared by both roots and kept across
@@ -150,10 +150,6 @@ test), put their folder first on `PATH`:
 sudo env PATH=/tmp/stand-ins:/usr/sbin:/usr/bin recab update
 ```
 
-Status: run once by hand on LevitateOS (1.0 to 1.1, local signed channel,
-2026-11-17). The `update` scenario (`cargo xtask test update <distro> --mode ab`)
-repeats it on both OSes from published releases; it has not run yet.
-
 ## Installing
 
 The installer runs:
@@ -180,6 +176,19 @@ moves it aside.
 `recab-started` service, enabled, into a system; recsetup's A/B boot step runs
 it on the target, before `init`. It runs `recab started` once per boot. Later
 copies and updates write it into the other root, so a newer recab brings its own.
+
+## Building
+
+You do not need to build recab to use it: it is on every installed LevitateOS, EmberOS and AcornOS system. It works only on an installation made by their installer.
+
+recab is part of the [LevitateOS](https://github.com/LevitateOS/LevitateOS) workspace and is built from there. You need Rust 1.93 or newer and a C compiler, on x86_64 Linux.
+
+```sh
+git clone --recurse-submodules https://github.com/LevitateOS/LevitateOS.git
+cd LevitateOS
+cargo build --release -p recab
+./target/release/recab --help
+```
 
 ## What is where
 
@@ -240,6 +249,16 @@ The installed initramfs that locks and unlocks the roots at boot is recinit's
 
 ## Known limits
 
+- When both roots changed the same file, recab does not merge the two
+  versions. It shows both and you choose which one stays.
+- The boot menu does not warn when you pick a root that lacks changes of the
+  other one. `recab boot-other` does.
+- If a file that Recipe installed outside `/etc` was changed by hand in the
+  booted root, `recab update` stops at it and names it.
 - When a boot sets a path aside under a taken name (`<name>.1`, ...),
   `recab status` shows that name as if it were the path: `/etc/a.1` for
   `/etc/a`, and `/etc/upper.1` for settings moved away by a restore.
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer.

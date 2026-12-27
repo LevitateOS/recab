@@ -19,7 +19,7 @@ use crate::entry::{
     loader_with_default, safe_entry_name, safe_title, shipped_entry_name, slot_of_entry,
     slot_title, Entry, ENTRIES_DIR, INITRD_FILE, KERNEL_FILE, LOADER_CONF,
 };
-use crate::error::{classified, refuse, ErrorClass};
+use crate::error::{classified, error_class, refuse, ErrorClass};
 use crate::target::{partuuid, Kind, Target};
 use crate::Slot;
 use recboot::vars::{Efi, LoaderVar};
@@ -367,13 +367,34 @@ Make efivarfs writable, then run 'recab keep'"
             .map_err(|err| crate::error::or_class(err, ErrorClass::BackendUnavailable))
     }
 
+    /// [`Self::default_slot`] for every account, and whether the boot files
+    /// could be read. They are private to root; without them it is the root
+    /// the firmware's LoaderEntryDefault variable names, which everyone may
+    /// read, or `None` when that is unset or names no root here.
+    pub fn default_for_everyone(&self) -> Result<(Option<Slot>, bool)> {
+        match self.default_slot() {
+            Err(err) if error_class(&err) == Some(ErrorClass::Permission) => {
+                let id = self.vars.loader_get(LoaderVar::Default)?;
+                Ok((id.and_then(|id| slot_of_entry(&self.prefix, &id)), false))
+            }
+            default => Ok((default?, true)),
+        }
+    }
+
     /// Point this machine's firmware at entry `id`: the default variable
     /// names it and no one-time pick is left.
     pub fn point_firmware_at(&self, id: &str) -> Result<()> {
         self.vars
             .loader_set(LoaderVar::Default, Some(id))
             .and_then(|()| self.vars.loader_set(LoaderVar::OneShot, None))
-            .map_err(|err| crate::error::or_class(err, ErrorClass::BackendUnavailable))
+            .map_err(|err| {
+                // The caller tells this one apart by its type.
+                if recboot::is_unavailable(&err) {
+                    err
+                } else {
+                    crate::error::or_class(err, ErrorClass::BackendUnavailable)
+                }
+            })
     }
 
     /// Rewrite `slot`'s three entries with or without [`TRIAL_OPTION`],

@@ -4,8 +4,8 @@
 
 **Last Updated:** 2026-12-24
 
-recab manages the two root filesystems of an A/B installation of LevitateOS
-and AcornOS: root A and root B, two ext4 partitions. `/var` is a third,
+recab manages the two root filesystems of an A/B installation of LevitateOS,
+EmberOS and AcornOS: root A and root B, two ext4 partitions. `/var` is a third,
 shared, writable partition. This document is the whole contract. Nothing
 outside it is part of recab.
 
@@ -22,28 +22,24 @@ outside it is part of recab.
 5. recab tracks what was installed through Recipe and what was changed by
    hand.
 
-Each requirement says whose it is. **Owner**: what the owner asked for.
-**Ours**: what we added to make that work, and the owner agreed to keep
-(2026-12-24).
-
 ## 1. The contract
 
-**REQ-1 (owner). The booted root is locked.** At any moment the root that booted is
+**REQ-1. The booted root is locked.** At any moment the root that booted is
 mounted read-only and its block device is set read-only. Its `/etc` is the
 computer's settings (REQ-8): the initramfs mounts them over the root's own
 `/etc`, which stays as the root ships it. Everything else in the root is the
 system and stays locked.
 
-**REQ-2 (owner). The other root is unlocked.** Its block device is writable and it is
+**REQ-2. The other root is unlocked.** Its block device is writable and it is
 mounted read-write at `/run/recab/other`. Changes to the system are made
 there, by anyone with root, at any time. Recipe writes its system changes
 into it.
 
-**REQ-3 (owner). Which root is locked follows only from which root booted.** Boot B
+**REQ-3. Which root is locked follows only from which root booted.** Boot B
 and B is locked, A unlocked; boot A and it reverses. No stored state decides
 this.
 
-**REQ-4 (ours). At installation the other root starts as a copy of the installed
+**REQ-4. At installation the other root starts as a copy of the installed
 system.** `recab init` copies root A to root B, writes the boot entries and
 makes A the boot default. Root A's entries are plain; root B's carry the
 trial option (REQ-6). The finished copy is the first base (REQ-10).
@@ -90,7 +86,7 @@ trial option (REQ-6). The finished copy is the first base (REQ-10).
   (`Boot####`, this OS's loader and its previous copy) and puts them first in
   `BootOrder`, unless this machine runs its own A/B installation.
 
-**REQ-5 (owner). "Copy the booted root to the other" is one action**
+**REQ-5. "Copy the booted root to the other" is one action**
 (`recab copy`), and it merges. The other root becomes a copy of the booted
 one, its boot files on the ESP included, and what it had of its own is put
 back: programs installed, updated or removed there, and files changed by hand.
@@ -117,8 +113,7 @@ back: programs installed, updated or removed there, and files changed by hand.
 - A copy that was cut off is finished by running it again. REQ-11 says how it
   is made.
 
-**REQ-6 (owner: going back when a start fails; ours: holding a root back for
-a newly failed service, and `keep`). The boot default is the root that last
+**REQ-6. The boot default is the root that last
 finished starting.**
 - Starting the other root is a one-time pick: the person picks it in the boot
   menu, or `recab boot-other` sets it for the next boot.
@@ -194,7 +189,7 @@ finished starting.**
 - Not covered: a kernel that hangs without panicking, before the initramfs
   runs, needs a power cycle; only a hardware watchdog would cover that.
 
-**REQ-7 (owner). An update is a copy plus a release, started once** (`recab update`).
+**REQ-7. An update is a copy plus a release, started once** (`recab update`).
 It runs as root, on A/B only. It installs the newest release into the other
 root and picks the other root for the next boot only. Mutable installs use
 `recupdate apply`. Nothing in it touches the booted root, its boot entry or
@@ -216,7 +211,7 @@ the boot default; REQ-6 decides what happens after the reboot.
   re-run for the same serial keeps the first snapshot. The
   copy is flushed to disk before it gets its name. The
   account files are copied under the account locks: glibc's
-  `/etc/.pwd.lock` (shadow-utils, LevitateOS; waited for at most 15
+  `/etc/.pwd.lock` (shadow-utils, LevitateOS and EmberOS; waited for at most 15
   seconds) and busybox's `/etc/group+`, `/etc/gshadow+`, `/etc/passwd+`
   and `/etc/shadow+` (AcornOS), which recab creates with `O_EXCL` in that
   order and removes afterwards. When one of those names stays taken for 3
@@ -274,7 +269,7 @@ the boot default; REQ-6 decides what happens after the reboot.
   and step 3 lines, and passes them its environment unchanged. No variable
   names a program for recab.
 
-**REQ-8 (ours). `/etc` is the computer's settings, shared by both roots.** The
+**REQ-8. `/etc` is the computer's settings, shared by both roots.** The
 installed initramfs mounts an overlay on `/etc` whose upper is
 `/var/lib/recab/etc/upper`, so a setting saved on one root is there on the
 other and survives every copy and update. The root's own `/etc` is what it
@@ -321,8 +316,7 @@ ships; recab reads it at `/run/recab/booted/etc`.
   it never stops the boot. `recab settings reset` drops a path below
   another requested one (that request covers it).
 
-**REQ-9 (owner: the one warning; ours: the check that the other root can
-start). `recab boot-other` looks before it picks the other root.**
+**REQ-9. `recab boot-other` looks before it picks the other root.**
 - The other root's checks, cheapest first: mounted, else `e2fsck -n` on it
   (at most 30 seconds; a timeout has its own text); its slot marker names the
   other slot, this machine's `/var` and the booted root; its `/sbin/init`
@@ -342,7 +336,7 @@ start). `recab boot-other` looks before it picks the other root.**
   `--older` skips only this, and `--unchecked` does not cover it. The automatic
   way back and the boot menu never ask.
 
-**REQ-10 (owner: the list of changes; ours: how it is kept). recab knows
+**REQ-10. recab knows
 which root changed what since they were last the same.** The last finished copy is the base. A difference from the base
 belongs to the root that has it.
 - The base is `/var/lib/recab/base.json` and a manifest beside it (section
@@ -428,7 +422,7 @@ belongs to the root that has it.
   `note` and in `relation_note` of `status`, and exit 0. An error while
   reading a root is still an error.
 
-**REQ-11 (ours). How the copy is made.** The booted root is never written.
+**REQ-11. How the copy is made.** The booted root is never written.
 - The booted root is read as it ships, at `/run/recab/booted` (a
   non-recursive, read-only bind of `/`), never at `/`, so this computer's
   settings are never copied into a root. Before every read recab checks in
@@ -508,7 +502,7 @@ belongs to the root that has it.
 
 | Command | What it does |
 |---|---|
-| `recab status [--json]` | The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick, this boot's startup verdict and the other root's cached checks. `encryption` is `luks2` on an encrypted install, else `none`. |
+| `recab status [--json]` | The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick, this boot's startup verdict and the other root's cached checks. `encryption` is `luks2` on an encrypted install, else `none`. It answers for every account. The boot files are readable by root alone: for another account `other_bootable` is null, `boot_default` is the root the firmware's `LoaderEntryDefault` names (set as default; whether it can start is not checked) or null when that does not say, and `booted_is_default` is null when `boot_default` is unknown. |
 | `recab changes` | REQ-10: what each root has of its own since the last copy, files changed by hand included; reads only. |
 | `recab copy [--dry-run] [--take A\|B ID]... [--fresh]` | REQ-5: copy the booted root to the other one, which keeps its own changes. `--fresh`: a clean copy that keeps none. |
 | `recab update [--take A\|B ID]... [--reinstall] [--fresh] [--allow-initramfs-without-unlock]` | REQ-7. |
@@ -572,6 +566,8 @@ started the change asked it to stop).
   (REQ-6).
 - The boot default lives in the boot loader: loader.conf's `default` and
   systemd-boot's `LoaderEntryDefault` variable, kept naming the same entry.
+  Writing loader.conf adds `editor 0` (the boot menu's option editor off)
+  where it has no `editor` line; an `editor` line is left as it is.
   loader.conf is written first; when the firmware refuses the variable, the
   variable is removed so loader.conf decides. When the variables cannot be
   written here at all and `LoaderEntryDefault` names another entry, it still
@@ -666,7 +662,7 @@ the boot.
 
 ## 5. Mutable installs
 
-A mutable install has one root and no A/B. recab is in the base of both OSes
+A mutable install has one root and no A/B. recab is in the base of all three OSes
 (`/usr/bin/recab`), so a mutable install has the program too, together with
 the Recab app's program; it runs nothing of it: no `recab-started` service
 (which would also do nothing without the root marker), no root marker

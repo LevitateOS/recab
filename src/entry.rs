@@ -387,8 +387,8 @@ pub(crate) fn loader_default(text: &str) -> Option<String> {
 }
 
 /// loader.conf with `entry` as its only `default`. A file recab creates
-/// (`text` is `None`) also gets a menu timeout and the editor disabled; an
-/// existing one keeps the operator's other settings.
+/// (`text` is `None`) also gets a menu timeout; an existing one keeps the
+/// operator's other settings. One without an `editor` line gets `editor 0`.
 pub(crate) fn loader_with_default(text: Option<&str>, entry: &str) -> String {
     let mut lines = vec![format!("default {entry}")];
     match text {
@@ -397,7 +397,10 @@ pub(crate) fn loader_with_default(text: Option<&str>, entry: &str) -> String {
                 .filter(|line| !key_value(line).is_some_and(|(key, _)| key == "default"))
                 .map(str::to_string),
         ),
-        None => lines.extend(["timeout 1".to_string(), "editor 0".to_string()]),
+        None => lines.push("timeout 1".to_string()),
+    }
+    if !lines.iter().any(|line| key_value(line).is_some_and(|(key, _)| key == "editor")) {
+        lines.push("editor 0".to_string());
     }
     lines.join("\n") + "\n"
 }

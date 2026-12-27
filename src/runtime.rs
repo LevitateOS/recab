@@ -21,8 +21,8 @@ pub(crate) const NM_RESOLV: &str = "/run/NetworkManager/resolv.conf";
 const DROPIN: &str = "[Unit]\nConditionKernelCommandLine=!recab.immutable\n";
 const NM_DYNAMIC: &str = "[main]\nrc-manager=symlink\n";
 const NM_STATIC: &str = "[main]\nrc-manager=unmanaged\n";
-/// The `network` group's NetworkManager program, on both OSes (Fedora and
-/// Alpine ship it in usr/sbin; a merged-/usr root may list it in usr/bin).
+/// The `network` group's NetworkManager program, on all three OSes (Fedora,
+/// Rocky and Alpine ship it in usr/sbin; a merged-/usr root may list it in usr/bin).
 const NM_PROGRAMS: &[&str] = &["usr/sbin/NetworkManager", "usr/bin/NetworkManager"];
 const SKIP_UNITS: &[&str] = &[
     "systemd-remount-fs.service",

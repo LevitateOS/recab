@@ -358,7 +358,8 @@ const NO_BASE: &str = "recab has no record of the last copy, so it cannot tell w
 
 /// Why there is no base, and what gives one.
 fn no_base(running: &Running) -> Result<String> {
-    if running.esp.default_slot()? != Some(running.booted) {
+    let (default, known) = running.esp.default_for_everyone()?;
+    if (known || default.is_some()) && default != Some(running.booted) {
         return Ok(format!(
             "recab has no record of the last copy, so it cannot tell yet which root made which change. After an update by an older recab it starts the record when root {} becomes the boot default.",
             running.booted

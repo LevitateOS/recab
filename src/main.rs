@@ -700,7 +700,7 @@ fn print_status(status: &Status) {
         "unknown" => println!("Startup: not reported at this boot"),
         word => println!("Startup: {}", word.replace('_', " ")),
     }
-    if !booted_is_default {
+    if *booted_is_default == Some(false) {
         println!(
             "Root {booted} is not the boot default ('recab keep' makes it that)"
         );
@@ -709,14 +709,18 @@ fn print_status(status: &Status) {
         Some(point) => println!("Other root (unlocked, read-write): {other}, mounted at {point}"),
         None => println!("Other root (unlocked): {other}, not mounted"),
     }
-    if !other_bootable {
-        println!(
-            "Root {other} cannot be started: it has no complete boot entry"
-        );
+    match other_bootable {
+        Some(true) => {}
+        Some(false) => println!("Root {other} cannot be started: it has no complete boot entry"),
+        None => println!(
+            "Whether root {other} can be started is not known: only root can read the boot files"
+        ),
     }
-    match boot_default {
-        Some(slot) => println!("Boot default: {slot}"),
-        None => println!("Boot default: neither root"),
+    match (boot_default, other_bootable) {
+        (Some(slot), Some(_)) => println!("Boot default: {slot}"),
+        (None, Some(_)) => println!("Boot default: neither root"),
+        (Some(slot), None) => println!("Set as boot default: {slot}"),
+        (None, None) => println!("Boot default: not known without root"),
     }
     match next_boot_once {
         Some(slot) => println!("Next boot, once: {slot}"),
@@ -743,12 +747,12 @@ fn print_status(status: &Status) {
             println!("Root {other} holds {what} (recorded {when})");
         }
         // An overwrite (copy, update) takes the boot entry away first.
-        (None, Some(when)) if !other_bootable => println!(
+        (None, Some(when)) if *other_bootable == Some(false) => println!(
             "Root {other} holds nothing recorded: a write into it began at {when} and was not recorded as finished"
         ),
         // Recipe wrote into a root recab has not recorded (a new
         // installation's other root) and finished.
-        (None, Some(when)) if other_writing.is_none() => println!(
+        (None, Some(when)) if *other_bootable == Some(true) && other_writing.is_none() => println!(
             "Root {other}: what it holds is not recorded; a write into it was recorded as finished at {when}"
         ),
         _ => println!("Root {other}: nothing recorded about what it holds"),
@@ -772,7 +776,8 @@ fn print_status(status: &Status) {
                 println!("  {problem}");
             }
         }
-        None => println!("Root {other}: not checked since this boot or the last write into it"),
+        // Nothing was checked; 'recab boot-other' checks before it starts it.
+        None => {}
     }
     for note in other_notes {
         println!("  note: {note}");
@@ -793,7 +798,10 @@ fn print_status(status: &Status) {
     );
     match settings.as_deref() {
         Some(recinit::installed::SETTINGS_SHARED) => {
-            println!("Settings in /etc: shared by both roots (stored in {upper})")
+            println!("Settings in /etc: shared by both roots (stored in {upper})");
+            if let Some(note) = settings_reason {
+                println!("  {note}");
+            }
         }
         Some(recinit::installed::SETTINGS_TEMPORARY) => {
             println!("Settings in /etc: temporary: this boot started with the settings the root ships; changes are lost at restart");
