@@ -469,7 +469,10 @@ fn copy_node(
     let xattrs = crate::filesystem::xattrs(from)?;
     let kind = meta.file_type();
     if kind.is_dir() {
-        fs::create_dir(to).with_context(|| format!("creating '{}'", to.display()))?;
+        // Closed until its own mode is set below, after its contents.
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+            .create(to)
+            .with_context(|| format!("creating '{}'", to.display()))?;
         let mut names = fs::read_dir(from)?
             .map(|e| e.map(|e| e.file_name()))
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -478,7 +481,17 @@ fn copy_node(
             if name.to_str().is_some_and(|n| skip.contains(&n)) {
                 continue;
             }
-            copy_node(&from.join(&name), &to.join(&name), links, &[])?;
+            let (from, to) = (from.join(&name), to.join(&name));
+            if let Err(err) = copy_node(&from, &to, links, &[]) {
+                let gone = fs::symlink_metadata(&from)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                if !gone {
+                    return Err(err);
+                }
+                // Another program's short-lived file: not part of the copy,
+                // and neither is what was already made of it.
+                let _ = fs::remove_dir_all(&to).or_else(|_| fs::remove_file(&to));
+            }
         }
     } else if !kind.is_symlink()
         && meta.nlink() > 1
@@ -661,7 +674,12 @@ pub(crate) fn save_upper(target: &Target, serial: u64) -> Result<Vec<String>> {
         "Saved this computer's settings as {} ('recab settings restore {name}' brings them back).",
         done.display()
     )];
+    let pending = requests(target)?;
     for old in saved(target)?.into_iter().skip(SAVED_KEPT) {
+        // One that a waiting restore names is still needed.
+        if pending.contains(&format!("restore {}", old.name)) {
+            continue;
+        }
         fs::remove_dir_all(&old.path).with_context(|| format!("removing '{}'", old.path))?;
         notes.push(format!("Removed the older saved settings {}.", old.path));
     }

@@ -80,11 +80,13 @@ trial option (REQ-6). The finished copy is the first base (REQ-10).
   root into `EFI/<ID>/`, and into the fallback `EFI/BOOT/BOOT<ARCH>.EFI` when
   that is absent or this OS's. Another system's fallback is left as it is,
   unless `--take-fallback` moves it aside (`BOOT<ARCH>.EFI.<ID>-saved`). When
-  this machine's firmware variables cannot be written and the fallback is
+  this machine's firmware variables cannot be written, or no firmware entry
+  can name the ESP (it is on an MBR disk, for example), and the fallback is
   another system's, init refuses before writing anything: nothing would start
-  this OS. With writable variables, init writes the firmware boot entries
-  (`Boot####`, this OS's loader and its previous copy) and puts them first in
-  `BootOrder`, unless this machine runs its own A/B installation.
+  this OS. Otherwise, with writable variables and an ESP on GPT, init writes
+  the firmware boot entries (`Boot####`, this OS's loader and its previous
+  copy) and puts them first in `BootOrder`, unless this machine runs its own
+  A/B installation.
 
 **REQ-5. "Copy the booted root to the other" is one action**
 (`recab copy`), and it merges. The other root becomes a copy of the booted
@@ -207,8 +209,9 @@ the boot default; REQ-6 decides what happens after the reboot.
   and a clash without an answer ends the run there (REQ-5; `--take` and
   `--fresh` as in `copy`). They are compared again after the download.
 - After step 1 and before step 2, it saves a faithful copy of the stored
-  settings (REQ-8) as `before-<serial>`; the two newest are kept, and a
-  re-run for the same serial keeps the first snapshot. The
+  settings (REQ-8) as `before-<serial>`; the two newest are kept (and one a
+  pending `restore` names), and a re-run for the same serial keeps the first
+  snapshot. The
   copy is flushed to disk before it gets its name. The
   account files are copied under the account locks: glibc's
   `/etc/.pwd.lock` (shadow-utils, LevitateOS and EmberOS; waited for at most 15
@@ -320,7 +323,7 @@ ships; recab reads it at `/run/recab/booted/etc`.
 - The other root's checks, cheapest first: mounted, else `e2fsck -n` on it
   (at most 30 seconds; a timeout has its own text); its slot marker names the
   other slot, this machine's `/var` and the booted root; its `/sbin/init`
-  resolves inside it to an executable file; `other.json` has no `writing` and
+  resolves inside it to an executable file; `other.json`, if there, can be read and has no `writing` and
   no `overwriting`. Only `boot-other`, update step 5 and `started` run them, under the lock, and cache the result for this boot in
   `/run/recab/other-health.json`; `copy`, `update` and `other-check` remove
   that file when they begin writing. `status` only reads it
@@ -513,7 +516,7 @@ belongs to the root that has it.
 | `recab changes` | REQ-10: what each root has of its own since the last copy, files changed by hand included; reads only. |
 | `recab copy [--dry-run] [--take A\|B ID]... [--fresh]` | REQ-5: copy the booted root to the other one, which keeps its own changes. `--fresh`: a clean copy that keeps none. |
 | `recab update [--take A\|B ID]... [--reinstall] [--fresh] [--allow-initramfs-without-unlock]` | REQ-7. |
-| `recab passphrase [--recovery-key] [--stdin] [--short-passphrase]` | Change the passphrase (or, with `--recovery-key`, the recovery key) of root A, root B and `/var` together, authorized by the disk key. It asks for the current passphrase or recovery key (checked against the booted root) and the new one twice; slots are killed and re-added (authorized by the disk key in slot 2), so a run that stops half way is finished by running it again. A rerun skips partitions that already take it. On a plain install it refuses. |
+| `recab passphrase [--recovery-key] [--stdin] [--short-passphrase]` | Change the passphrase (or, with `--recovery-key`, the recovery key) of root A, root B and `/var` together, authorized by the disk key. It asks for the current passphrase or recovery key (checked against the booted root) and the new one twice; slots are killed and re-added (authorized by the disk key in slot 2), with the new one in a spare slot (30 for the passphrase, 31 for the recovery key) while the old slot is replaced, so the old or the new one opens each partition at every step. A passphrase change that stops half way is finished by running it again with the same new passphrase; a rerun skips partitions that already take it. A recovery-key change that stops is run again too and makes a new key, which replaces the one shown before. On a plain install it refuses. |
 | `recab settings reset PATH...` | REQ-8: at the next boot, these settings (relative to `/etc`, or absolute below it) go back to what the root ships. |
 | `recab settings save` | REQ-8: save the settings as they are now, as `saved-<UTC time>`. |
 | `recab settings restore NAME [--yes]` | REQ-8: at the next boot, saved settings come back: `before-<serial>` (before that update) or `saved-<UTC time>`. |
@@ -533,11 +536,13 @@ Global flags:
 | Flag | What it does |
 |---|---|
 | `--json` | Print the result as JSON (below). |
-| `--machine-events` | Also print `started`, `finished` and `failed` JSON lines on stderr (`docs/event.schema.json`); stdout stays the command's result. `copy`, `changes` and `compare` add `plan`, `step`, `progress` and `output` lines. Not with `compare --roots`. |
+| `--machine-events` | Also print `started`, `finished` and `failed` JSON lines on stderr (`docs/event.schema.json`); stdout stays the command's result. `copy`, `changes` and `compare` add `plan`, `step`, `output` and `done` lines, which the schema does not describe: it covers the `started`, `finished` and `failed` lines. Not with `compare --roots`. |
 | `--stop-on-stdin-close` | `copy`, `update`, `changes` and `compare` stop at their next safe point when their standard input closes (how a front end stops a run through the root helper); only with `--machine-events` or `--json`. A stop fails with the `stopped` class. |
 
 With `--json` every command prints its result as one JSON object
-(`docs/*.schema.json`), except `update`, which prints JSON lines on stdout
+(`docs/*.schema.json`), except `init`, `passphrase` and `install-unit`, which
+have no JSON result (their output on success is as without the flag), and
+`update`, which prints JSON lines on stdout
 (`docs/update.schema.json`: `step`, `note`, `hidden_settings`, `progress`
 with `source`, ending in `done` or `failed` with `class` and `code`). A failure is also one JSON error on
 stderr (`docs/error.schema.json`; with clashes it has the copy's `plan`). Exit codes are stable per error class (13 permission, 20 firmware or

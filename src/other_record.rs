@@ -488,13 +488,16 @@ fn walk(
 }
 
 /// The other root's fingerprint where it is mounted, else mounted
-/// read-only for this call; `None` when it cannot be mounted (then there is
-/// nothing to read and nothing a copy could lose by reading).
+/// read-only for this call; `None` when it cannot be unlocked or mounted
+/// (then there is nothing to read and nothing a copy could lose by reading).
 pub(crate) fn current_fingerprint(running: &Running) -> Result<Option<String>> {
     if let Some(point) = running.other_mount()? {
         return fingerprint(&point).map(Some);
     }
     let device = crate::other::device(running.record.uuid(running.other()))?;
+    let Ok(device) = crate::luks::open_other(&device, &format!("root {}", running.other())) else {
+        return Ok(None);
+    };
     let point = Path::new(crate::other::OTHER_MOUNT).with_file_name("guard");
     match crate::other::Mounted::new(&device, &point, "ro,noload,nosuid,nodev,noexec") {
         Ok(mounted) => fingerprint(&mounted.point).map(Some),

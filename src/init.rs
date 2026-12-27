@@ -47,7 +47,8 @@ pub struct InitRequest {
     /// (`--esp-type-any`).
     pub esp_type_any: bool,
     /// A/B on an encrypted install: the disk key recpart made
-    /// (`/run/recpart/disk.key`), written into root A before it is copied.
+    /// (`/run/recpart/disk-<disk>.key`, the key_file `recpart apply` reports),
+    /// written into root A before it is copied.
     pub disk_key: Option<PathBuf>,
     /// Accept an initramfs without the unlock step on an encrypted root (a
     /// person who will replace the initramfs before the first boot).
@@ -81,7 +82,7 @@ pub(crate) fn run(target: Target, request: &InitRequest) -> Result<()> {
             }
             let esp = Esp::new(&target)?;
             let (partition, _) = esp.partition(request.esp_type_any)?;
-            let loader = loader_precheck(&target, request)?;
+            let loader = loader_precheck(&target, request, &partition)?;
             // Refuse before writing when the ESP cannot hold the one root's
             // boot files and the loader.
             esp.require_init_room(
@@ -107,18 +108,24 @@ pub(crate) fn run(target: Target, request: &InitRequest) -> Result<()> {
 }
 
 /// Before anything is written: the loader layout of the installed system,
-/// and the refusal when nothing would start it (the firmware entry cannot
-/// be written here and `EFI/BOOT/BOOT<ARCH>.EFI` belongs to another system;
-/// `--take-fallback` overrides).
-pub(crate) fn loader_precheck(target: &Target, request: &InitRequest) -> Result<recboot::loader::Layout> {
+/// and the refusal when nothing would start it (no firmware entry can be
+/// written here, or none can name the ESP, and `EFI/BOOT/BOOT<ARCH>.EFI`
+/// belongs to another system; `--take-fallback` overrides).
+pub(crate) fn loader_precheck(
+    target: &Target,
+    request: &InitRequest,
+    partition: &recboot::esp::Partition,
+) -> Result<recboot::loader::Layout> {
     let layout = recboot::loader::Layout::new(&target.esp, &target.root)
         .map_err(|err| if recboot::is_refused(&err) { refuse(format!("{err:#}")) } else { err })?;
     let host = recboot::vars::Efi::system();
-    if let Err(why) = host.can_write() {
+    let cannot_write = host.can_write().err();
+    let fix = if cannot_write.is_some() { "Fix efivarfs, or pass" } else { "Pass" };
+    if let Some(why) = cannot_write.or_else(|| recboot::firmware::cannot_name(partition)) {
         if !request.take_fallback && layout.owner(&layout.fallback_rel())? == recboot::loader::Owner::Foreign {
             return Err(refuse(format!(
                 "the firmware entry cannot be written ({why}) and {} belongs to another system, so nothing would start {}. \
-Fix efivarfs, or pass {} to move the other file to {}.{}-saved and put {}'s loader there",
+{fix} {} to move the other file to {}.{}-saved and put {}'s loader there",
                 layout.fallback_rel(),
                 layout.os.name,
                 recboot::TAKE_FALLBACK_FLAG,

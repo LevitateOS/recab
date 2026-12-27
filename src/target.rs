@@ -215,13 +215,17 @@ impl Target {
             let mut holder = String::new();
             let _ = file.read_to_string(&mut holder);
             eprintln!("recab: {}", waiting_text(holder.trim(), &self.lock));
+            // Tried again and again, not blocked in flock: a front end's
+            // stop ends the wait too.
             loop {
-                match locked(&file, libc::LOCK_EX) {
+                match locked(&file, libc::LOCK_EX | libc::LOCK_NB) {
                     Ok(true) => break,
-                    Ok(false) => continue,
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(false) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(err) => return Err(failed(err)),
                 }
+                crate::stop::check()?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
         let command = std::env::args().collect::<Vec<_>>().join(" ");

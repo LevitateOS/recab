@@ -389,6 +389,7 @@ pub fn compare(events: bool, read_all: bool) -> Result<Comparison> {
         None => {
             crate::filesystem::private_mounts()?;
             let device = crate::other::device(running.record.uuid(running.other()))?;
+            let device = crate::luks::open_other(&device, &format!("root {}", running.other()))?;
             let point = Path::new(OTHER_MOUNT).with_file_name("compare");
             let mounted = Mounted::new(&device, &point, "ro,noload,nosuid,nodev,noexec")?;
             (point, Some(mounted))

@@ -182,7 +182,10 @@ pub fn prompt_once(prompt: &str) -> Result<Vec<u8>> {
             anyhow::bail!("the terminal refuses no-echo input");
         }
         let saved = term;
-        term.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        // Ctrl-C as a signal would end recab with the echo still off: the
+        // key ends the line instead, and the read below sees it.
+        term.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ISIG);
+        term.c_cc[libc::VEOL] = saved.c_cc[libc::VINTR];
         libc::tcsetattr(fd, libc::TCSANOW, &term);
         let mut byte = [0u8; 1];
         let result = (|| -> Result<()> {
@@ -191,6 +194,10 @@ pub fn prompt_once(prompt: &str) -> Result<Vec<u8>> {
                 match tty.read(&mut byte) {
                     Ok(0) => break,
                     Ok(_) if byte[0] == b'\n' => break,
+                    Ok(_) if byte[0] != 0 && byte[0] == saved.c_cc[libc::VINTR] => {
+                        writeln!(tty).ok();
+                        anyhow::bail!("cancelled at the passphrase prompt");
+                    }
                     Ok(_) => secret.push(byte[0]),
                     Err(err) => return Err(err).context("reading the passphrase"),
                 }

@@ -277,6 +277,13 @@ fn file_id(path: &[u8]) -> String {
     format!("file:{}", shown(path))
 }
 
+/// Whether the file entry `id` is `path` or a folder above it.
+fn names(id: &str, path: &[u8]) -> bool {
+    id.strip_prefix("file:").is_some_and(|folder| {
+        folder == "/" || at_or_below(shown(path).as_bytes(), folder.as_bytes())
+    })
+}
+
 /// A program the other root changed, and the booted root too: the program,
 /// or files of it by hand.
 struct PackageClash<'a> {
@@ -665,20 +672,27 @@ impl<'a> Sorted<'a> {
             .iter()
             .copied()
             .chain(folders)
-            .map(|file| SavedFile {
-                is_there: file.now.is_some(),
-                node: file.node().clone(),
-                content: None,
-                after_programs: self
-                    .checked
-                    .other
-                    .receipt
-                    .owners(&file.path)
+            .map(|file| {
+                let owners = self.checked.other.receipt.owners(&file.path);
+                let returning = owners
                     .iter()
-                    .any(|(name, _)| programs.put_back.contains(name)),
-                program: self
-                    .given_up_with(&file.path)
-                    .map(|clash| clash.theirs.name.clone()),
+                    .find(|(name, _)| programs.put_back.contains(name));
+                SavedFile {
+                    is_there: file.now.is_some(),
+                    node: file.node().clone(),
+                    content: None,
+                    after_programs: returning.is_some(),
+                    // Leaving that program out leaves this file out. A folder
+                    // may hold other files too.
+                    program: self
+                        .given_up_with(&file.path)
+                        .map(|clash| clash.theirs.name.clone())
+                        .or_else(|| {
+                            returning
+                                .filter(|_| file.cause != Cause::Contents)
+                                .map(|(name, _)| name.to_string())
+                        }),
+                }
             })
             .collect();
         files.sort_by(|a, b| a.node.path.cmp(&b.node.path));
@@ -1243,9 +1257,27 @@ fn resume(
         }
         saved.put_back.retain(|given| given != id);
         saved.gone.push(id.clone());
-        saved
-            .files
-            .retain(|file| file.program.as_deref() != Some(name));
+        // Its files are left out with it, and the answer says so. Those of a
+        // clash were never named: the answer about the program covers them.
+        let (left_out, files): (Vec<_>, Vec<_>) = std::mem::take(&mut saved.files)
+            .into_iter()
+            .partition(|file| file.program.as_deref() == Some(name));
+        saved.files = files;
+        for file in left_out {
+            let path = &file.node.path;
+            if saved.given_up.iter().any(|given| given.covers(path)) {
+                continue;
+            }
+            // Its own entry, or a folder it was counted in, is no longer kept
+            // once nothing in there is put back.
+            saved.put_back.retain(|given| {
+                !names(given, path)
+                    || saved.files.iter().any(|file| {
+                        (file.is_there || file.node.kind != "dir") && names(given, &file.node.path)
+                    })
+            });
+            saved.gone.push(file_id(path));
+        }
         let given_up = saved.given_up.len();
         saved.given_up.retain(|file| file.program != name);
         if saved.cleared && saved.given_up.len() != given_up {

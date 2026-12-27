@@ -101,8 +101,9 @@ enum Command {
     /// Change the passphrase (or, with --recovery-key, the recovery key) of
     /// an encrypted install: root A, root B and /var together, authorized by
     /// the disk key. The current passphrase or recovery key is asked first;
-    /// the new one twice. A run that stops half way is finished by running it
-    /// again with the same new passphrase.
+    /// the new one twice. A passphrase change that stops half way is finished
+    /// by running it again with the same new passphrase; a recovery-key change
+    /// is run again too and makes a new key.
     Passphrase {
         /// Change the recovery key (shown once) instead of the passphrase.
         #[arg(long)]
@@ -220,7 +221,8 @@ enum Command {
         #[arg(long)]
         initrd: Option<PathBuf>,
         /// A/B on an encrypted install: the disk key recpart made
-        /// (`/run/recpart/disk.key`), written into root A before it is copied.
+        /// (`/run/recpart/disk-<disk>.key`, the key_file `recpart apply`
+        /// reports), written into root A before it is copied.
         #[arg(long, value_name = "FILE")]
         disk_key: Option<PathBuf>,
         /// Accept an initramfs without the unlock step on an encrypted root

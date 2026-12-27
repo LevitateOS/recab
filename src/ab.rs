@@ -29,6 +29,10 @@ use crate::Slot;
 /// Changes `boot-other` names.
 const NAMED: usize = 12;
 /// The schema of [`Status`].
+///
+/// New fields may be added without raising the number. The number goes up only
+/// together with a system release: the programs that read `status` accept
+/// exactly the number they were built for.
 pub const STATUS_SCHEMA_VERSION: u32 = 13;
 
 /// The running system as an A/B installation.
@@ -861,10 +865,14 @@ pub fn started(timeout: Duration) -> Result<Started> {
             }
             // Cut off right after this root became the default: the record is
             // still the one the other root left about this one.
-            if crate::other_record::last(&running)?.is_some_and(|last| last.slot == booted) {
-                if let Err(err) = crate::other_record::record_previous(&running) {
-                    eprintln!("recab: warning: recording that root {other} is the previous system failed: {err:#}");
+            match crate::other_record::last(&running) {
+                Ok(last) if last.as_ref().is_some_and(|last| last.slot == booted) => {
+                    if let Err(err) = crate::other_record::record_previous(&running) {
+                        eprintln!("recab: warning: recording that root {other} is the previous system failed: {err:#}");
+                    }
                 }
+                Ok(_) => {}
+                Err(err) => eprintln!("recab: warning: {err:#}"),
             }
         }
         Startup::Running | Startup::Failed => {
@@ -978,8 +986,14 @@ pub fn started(timeout: Duration) -> Result<Started> {
     }
     check_other_once(&running);
     // A copy that finished and was cut off before it removed what it saved.
-    let merging = crate::other_record::read(&running)?
-        .is_some_and(|record| record.overwriting == Some(Overwrite::Merge));
+    // With a record that cannot be read, what was saved stays.
+    let merging = match crate::other_record::read(&running) {
+        Ok(record) => record.is_some_and(|record| record.overwriting == Some(Overwrite::Merge)),
+        Err(err) => {
+            eprintln!("recab: warning: {err:#}");
+            true
+        }
+    };
     if !merging {
         if let Err(err) = crate::copy::forget(&running) {
             eprintln!("recab: warning: {err:#}");

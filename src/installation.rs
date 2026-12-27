@@ -194,7 +194,7 @@ pub(crate) fn run(
     let disk_key = if encrypted {
         let key = request.disk_key.as_deref().ok_or_else(|| {
             refuse(
-                "root A is encrypted, so recab needs the disk key recpart made. Pass `--disk-key /run/recpart/disk.key`",
+                "root A is encrypted, so recab needs the disk key recpart made. Pass `--disk-key` with the key_file `recpart apply` reported (/run/recpart/disk-<disk>.key, for example disk-sda.key)",
             )
         })?;
         // The key opens all three containers before anything is written.
@@ -282,7 +282,7 @@ pub(crate) fn run(
         )));
     }
     let verdict = crate::slot_b::check(a, b, &fs_b, &roots[0], &roots[1], recorded, slot_b_erase)?;
-    let loader = init::loader_precheck(&target, request)?;
+    let loader = init::loader_precheck(&target, request, &esp_partition)?;
     // Both roots' boot files and the loader are written below: refuse now,
     // before the record is saved and root A is copied, when the ESP cannot
     // hold them all.

@@ -329,6 +329,7 @@ fn root_b_guard_refuses_wrong_partitions_and_keeps_their_data() {
             skip_disk_checks: false,
             confirm_token: Some(recpart::types::CONFIRM_TOKEN.to_string()),
             mount_root: disk.mount_root.clone(),
+            json: false,
         },
         &recpart::cli::EncryptArgs {
             encrypt: false,

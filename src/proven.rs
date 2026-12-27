@@ -334,7 +334,10 @@ pub(crate) fn check_other(running: &Running) -> Result<OtherHealth> {
             ));
         }
     }
-    let record = crate::other_record::read(running)?;
+    let record = crate::other_record::read(running).unwrap_or_else(|err| {
+        problems.push(format!("{err:#}"));
+        None
+    });
     if let Some(half @ (Half::Copy | Half::Merge)) = half_written(record.as_ref()) {
         problems.push(half.text(other));
     }
