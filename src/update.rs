@@ -104,6 +104,10 @@ pub struct Updated {
     pub next_boot: Option<String>,
     /// The boot-menu way, with `choose-in-menu`.
     pub menu: Option<String>,
+    /// `previous` is the boot default, so the computer goes back to it on its
+    /// own.
+    #[serde(skip)]
+    pub previous_is_default: bool,
 }
 
 /// One line of `recab update --json` on stdout.
@@ -226,12 +230,17 @@ impl Reporter {
                 if updated.other_is_previous { " (the previous system)" } else { "" }
             ));
         } else {
-            let promise = format!(
-                "If it does not finish starting, the computer starts root {prev} again on its own. \
+            // Not from a root that is not the default, a held-back one.
+            let promise = if updated.previous_is_default {
+                format!(
+                    "If it does not finish starting, the computer starts root {prev} again on its own. \
 If it finishes starting with a service failing that worked on root {prev}, it stays running but is not kept: \
 the next start goes back to root {prev}, unless you choose to keep it ('recab keep').",
-                prev = updated.previous
-            );
+                    prev = updated.previous
+                )
+            } else {
+                String::new()
+            };
             match &updated.menu {
                 Some(menu) => crate::stop::output(&format!(
                     "Root {} holds release {} (serial {}). It was not picked for the next boot: {menu} {promise}",
@@ -657,6 +666,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     let other_is_previous = record
         .as_ref()
         .is_some_and(|r| r.holds == Some(Holds::Previous));
+    let previous_is_default = matches!(running.esp.default_slot(), Ok(Some(slot)) if slot == from);
     let updated = |version: String, serial: u64, picked: Option<Picked>| Updated {
         up_to_date: picked.is_none(),
         os_name: os_name.clone(),
@@ -665,6 +675,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         serial,
         root: to,
         previous: from,
+        previous_is_default,
         next_boot: picked.as_ref().map(|p| match p {
             Picked::Next(_) => "picked".to_string(),
             Picked::ChooseInMenu(_) => "choose-in-menu".to_string(),
@@ -691,7 +702,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     };
 
     // Rule 2: the other root holds that release already, untouched.
-    if !options.reinstall {
+    if !options.reinstall && !options.copy.fresh {
         if let Some(held) = record.as_ref().filter(|r| {
             r.holds == Some(Holds::Update) && r.serial == Some(wanted.serial) && !r.changed_by_hand
         }) {
@@ -824,6 +835,8 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         .esp
         .install_boot_files(from, to, &to_uuid, &boot.kernel(), &boot.initrd())
         .and_then(|()| running.esp.require_bootable(to))
+        // The written entries carry the trial option; the default's must not.
+        .and_then(|()| running.esp.reconcile_trial().map(drop))
         .map_err(|err| other_left(to, err))?;
     drop(boot);
     crate::other_record::record_written(

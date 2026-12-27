@@ -371,7 +371,7 @@ fn no_base(running: &Running) -> Result<String> {
 
 /// The same file for a person: folders and links of any age, and files of
 /// any age with the same content. A change of the time alone is none.
-fn same(a: &Node, b: &Node) -> bool {
+pub(crate) fn same(a: &Node, b: &Node) -> bool {
     a.kind == b.kind
         && a.uid == b.uid
         && a.gid == b.gid

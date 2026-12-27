@@ -41,7 +41,7 @@ use crate::changes::{
 };
 use crate::error::{classified, error_class, refuse, refuse_clashes, ErrorClass};
 use crate::filesystem::Root;
-use crate::inventory::Node;
+use crate::inventory::{Inventory, Node};
 use crate::other::OTHER_MOUNT;
 use crate::other_record::Holds;
 use crate::receipt::{Receipt, Recorded, RECEIPT as SYSTEM_RECEIPT, RELEASE};
@@ -943,6 +943,11 @@ pub(crate) struct Prepared {
     saved: Option<Saved>,
     /// The two roots `saved` was made from; none when it is on the disk.
     checked: Option<Box<Checked>>,
+    /// The other root's files as they were decided from; none when nothing
+    /// was compared, or `saved` is on the disk.
+    seen: Option<Inventory>,
+    /// The booted root's files as that look read them.
+    looked: Option<Inventory>,
     /// The release that goes, in words.
     pub release: Option<String>,
 }
@@ -961,6 +966,8 @@ pub(crate) fn prepare(running: &Running, options: &CopyOptions) -> Result<Prepar
     let mut prepared = Prepared {
         saved: None,
         checked: None,
+        seen: None,
+        looked: None,
         release,
     };
     let checked = match look {
@@ -985,6 +992,8 @@ pub(crate) fn prepare(running: &Running, options: &CopyOptions) -> Result<Prepar
     let sorted = sort(&checked);
     let plan = sorted.plan(&taken);
     require_answers(&plan, &taken)?;
+    prepared.seen = Some(checked.other.files.clone());
+    prepared.looked = Some(checked.booted.files.clone());
     if checked.other_own.is_empty() {
         return Ok(prepared);
     }
@@ -1061,6 +1070,8 @@ pub fn copy(options: &CopyOptions, quiet: bool, events: bool) -> Result<Copied> 
         .esp
         .copy_slot(from, into, running.record.uuid(into))
         .and_then(|()| running.esp.require_bootable(into))
+        // The written entries carry the trial option; the default's must not.
+        .and_then(|()| running.esp.reconcile_trial().map(drop))
         .map_err(|err| {
             classified(
                 ErrorClass::PartialUpdate,
@@ -1280,16 +1291,26 @@ impl Merge {
 pub(crate) fn fill(
     running: &Running,
     lock: &Lock,
-    prepared: Prepared,
+    mut prepared: Prepared,
     run: CopyRun,
 ) -> Result<(Copied, Fresh, Option<Merge>)> {
     let release = prepared.release.clone();
+    let seen = prepared.seen.take();
+    let looked = prepared.looked.take();
     let Some(mut saved) = begin(running, prepared, run.events)? else {
-        let (mut copied, fresh) = copy_locked(running, run)?;
+        let (mut copied, fresh) = copy_locked(running, run, seen.as_ref(), looked.as_ref())?;
         copied.notes.extend(release);
         return Ok((copied, fresh, None));
     };
-    let mut copied = put_back(running, lock, &mut saved, run).map_err(|err| {
+    let mut copied = put_back(
+        running,
+        lock,
+        &mut saved,
+        run,
+        seen.as_ref(),
+        looked.as_ref(),
+    )
+    .map_err(|err| {
         // Without the mark the copy ended before it changed the other root.
         let record = crate::other_record::read(running).ok().flatten();
         match half_written(record.as_ref()) {
@@ -1306,12 +1327,19 @@ pub(crate) fn fill(
 
 /// Every step the plan has left. The copy records the other root as being
 /// merged.
-fn put_back(running: &Running, lock: &Lock, saved: &mut Saved, run: CopyRun) -> Result<Copied> {
+fn put_back(
+    running: &Running,
+    lock: &Lock,
+    saved: &mut Saved,
+    run: CopyRun,
+    seen: Option<&Inventory>,
+    looked: Option<&Inventory>,
+) -> Result<Copied> {
     let folder = dir(running);
     let point = Path::new(OTHER_MOUNT);
     let mut copied = Copied::new(saved.from);
     if !saved.copied {
-        copied = copy_locked(running, CopyRun { merge: true, ..run })?.0;
+        copied = copy_locked(running, CopyRun { merge: true, ..run }, seen, looked)?.0;
         saved.copied = true;
         store(&folder, saved)?;
     } else if running.other_mount()?.is_none() {
@@ -1405,7 +1433,15 @@ fn replay(lock: &Lock, folder: &Path, events: bool) -> Result<()> {
     }
     let mut said = Vec::new();
     let stderr = child.stderr.take().expect("stderr is piped");
-    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+    // By bytes: a build may print some that are not UTF-8, and Recipe stops
+    // when nobody reads it any more.
+    let mut stderr = BufReader::new(stderr);
+    let mut bytes = Vec::new();
+    while stderr.read_until(b'\n', &mut bytes).is_ok_and(|read| read > 0) {
+        let line = String::from_utf8_lossy(&bytes)
+            .trim_end_matches(['\n', '\r'])
+            .to_string();
+        bytes.clear();
         if line.starts_with('{') {
             continue;
         }

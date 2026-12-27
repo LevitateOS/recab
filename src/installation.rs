@@ -221,12 +221,6 @@ pub(crate) fn run(
                     ))
                 })?;
         }
-        // Root A carries the key before it is copied, so root B gets it too.
-        crate::luks::write_key(
-            &target.root.join(crate::luks::DISK_KEY_REL),
-            &std::fs::read(key)
-                .with_context(|| format!("reading '{}'", key.display()))?,
-        )?;
     }
     let recorded = match Installation::read(&target)? {
         Some(existing) if existing.roots != roots => {
@@ -307,6 +301,13 @@ pub(crate) fn run(
     // A retried initialization finds root A read-only from the last attempt.
     if mounted.options.split(',').any(|o| o == "ro") {
         crate::other::remount_writable(&target.root)?;
+    }
+    // Root A carries the key before it is copied, so root B gets it too.
+    if let Some(key) = &disk_key {
+        crate::luks::write_key(
+            &target.root.join(crate::luks::DISK_KEY_REL),
+            &std::fs::read(key).with_context(|| format!("reading '{}'", key.display()))?,
+        )?;
     }
     homes(&target)?;
     crate::immutable::prepare(&target.root, Slot::A, &state, &roots[1])?;

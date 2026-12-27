@@ -136,6 +136,9 @@ finished starting.**
   `recab-started` service, which does nothing without the root marker) on
   the boot default, its failed services are recorded as the last good start
   (`/var/lib/recab/last-good.json`): the norm later trials are judged by.
+  On OpenRC `localmount` counts as failed when a local filesystem that
+  `/etc/fstab` mounts is not mounted (not one marked `noauto`, `nofail` or
+  `_netdev`).
 - When a root finishes starting and is not the default, its failed services
   are compared with the last good start of the default root (usable when
   its slot is the default slot and its init is this one; else the start is
@@ -153,7 +156,9 @@ finished starting.**
 - When a root did not start well (it is held back, or `started` restarts the
   machine, below), `started` writes `/var/lib/recab/fell-back.json` (0644,
   durable): which root, which one it goes back to, whether at the next start
-  or by restarting now, and what newly failed. It is on disk before the
+  or by restarting now, and what newly failed (for a restart: what had failed
+  when startup ended, on OpenRC with the services still starting when the time
+  ran out). It is on disk before the
   restart is asked for. A failure to write it is a warning and never stops
   the fall back. It stays, as the last such event, until the next one
   replaces it, or until `recab keep` keeps the root it names in the same
@@ -203,7 +208,7 @@ the boot default; REQ-6 decides what happens after the reboot.
   with exit 0, saying so (`up_to_date: true`); `--reinstall` goes on. When
   `other.json` says the other root holds that release from an update, it was
   not changed since (flag clear, fingerprint equal) and both its entries are
-  there, only step 5 runs. Otherwise both roots are compared before step 1,
+  there, only step 5 runs (not with `--reinstall` or `--fresh`). Otherwise both roots are compared before step 1,
   and a clash without an answer ends the run there (REQ-5; `--take` and
   `--fresh` as in `copy`). They are compared again after the download.
 - After step 1 and before step 2, it saves a faithful copy of the stored
@@ -446,7 +451,10 @@ belongs to the root that has it.
   entries are removed (below): from there the plan counts. A run that ends
   before that leaves the other root and its record as they were; the next copy
   looks at both roots again and replaces or removes the folder, as does
-  `started`.
+  `started`. From there on the root stays `overwriting`, also when the booted
+  root becomes the boot default, until a copy or update finishes it.
+- A file that differs in the other root from what was decided from ends the
+  copy before anything in that root is written; run it again.
 - Then everything is read and checked before the other root is written. A
   problem with the booted root, or a copy that does not fit even a new
   filesystem on the other root's partition, leaves the other root as it was. A
@@ -604,7 +612,8 @@ started the change asked it to stop).
   - `/var/lib/recab/fell-back.json` (0644): the last time a root did not
     start well (`schema_version`, `root`, `back_to`: a root, or null when the
     default is no root, `how`: `next_start` or `restarted`, `boot_id`,
-    `found_at`, `failures`: the new failures, empty when none). Written by
+    `found_at`, `failures`: the new failures, or for `restarted` what had
+    failed or was still starting, empty when none). Written by
     `started`, removed by `keep` (REQ-6), under the lock.
   - `/var/lib/recab/etc/`: the settings (REQ-8): `upper/` and `work/` (the
     overlay's), `set-aside/<boot id>/` (what a boot moved out of the upper,
@@ -621,7 +630,8 @@ started the change asked it to stop).
   the release folder recupdate fetched into (`/var/cache/recupdate/<serial>/`,
   or under `$RECUPDATE_CACHE_DIR`).
 - The recab lock, `/run/lock/recab.lock`, is held by every writer of the
-  other root, recab or Recipe. A holder writes `<pid> <started-at> <command>`
+  other root, recab or Recipe. Only root can read and write it, so no
+  other account can hold it. A holder writes `<pid> <started-at> <command>`
   into it, which a waiting process prints. It passes the lock to one child
   as descriptor 9 with `RECAB_LOCK_FD=9`; the child takes it when that
   descriptor is the lock file, closes it on exec again and never unlocks it.

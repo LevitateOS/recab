@@ -7,8 +7,8 @@ command="/sbin/openrc-run"
 command_args="/etc/init.d/recab-started run_started"
 command_background=true
 pidfile="/run/recab-started.pid"
-output_log="/dev/kmsg"
-error_log="/dev/kmsg"
+output_logger="logger -t recab -p daemon.info"
+error_logger="logger -t recab -p daemon.warning"
 extra_commands="run_started"
 
 run_started() {
@@ -34,6 +34,7 @@ run_started() {
 }
 
 depend() {
+    use logger
     # sysfs mounts efivarfs, where the boot default lives.
     after sysfs
 }

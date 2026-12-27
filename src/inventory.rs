@@ -517,6 +517,12 @@ fn scan_dir(
                         && k.ctime_nsec == st.st_ctime_nsec
                 }) {
                     node.content = Some(hit.content.clone());
+                    // Where a file with holes has its data is not known from
+                    // before, and a copy keeps the holes.
+                    if (st.st_blocks as u64) * 512 < file_size {
+                        let input = filesystem::open_file_at(dir, &name)?;
+                        node.extents = extents(&input, file_size)?;
+                    }
                 } else {
                     // Hashed in capture's parallel post-pass (grouped by inode
                     // there, so hardlinked names still hash once); the link

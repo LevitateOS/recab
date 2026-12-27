@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use crate::error::{
 };
 use crate::init_system::{Health, Startup};
 use crate::installation::Installation;
-use crate::inventory::Inventory;
+use crate::inventory::{Inventory, Node};
 use crate::other::OTHER_MOUNT;
 use crate::changes::{Change, Relation, Unfinished};
 use crate::copy::Copied;
@@ -283,11 +284,16 @@ enum Plan {
 /// has room for the boot files, remove the entries, write (creating the
 /// filesystem anew when what the other root holds stops the copy, at plan
 /// or at write time, once), apply the runtime policy to the other root and
-/// write the base. The entries and the record are the caller's. Also returns
-/// whether somebody else wrote into the other root meanwhile.
+/// write the base. The entries and the record are the caller's. `seen` is the
+/// other root as the copy was decided from: when it differs now, nothing is
+/// written. `looked` is the booted root as that look read it: a file unchanged
+/// since is not hashed again. Also returns whether somebody else wrote into
+/// the other root meanwhile.
 pub(crate) fn copy_locked(
     running: &Running,
     run: CopyRun,
+    seen: Option<&Inventory>,
+    looked: Option<&Inventory>,
 ) -> Result<(Copied, Fresh)> {
     let CopyRun { fresh, quiet, .. } = run;
     if run.events {
@@ -342,7 +348,8 @@ pub(crate) fn copy_locked(
             quiet,
             &format!("reading the booted root {from} at {}", source.display()),
         );
-        let desired = Inventory::capture(&source, &boundaries)?;
+        let known = looked.map(Inventory::known);
+        let desired = Inventory::capture_with_known(&source, &boundaries, known.as_ref())?;
         // As the booted root has it; the copy gets its own slot files.
         let booted_files = desired.clone();
         let prepared = Synchronization::prepare(
@@ -375,26 +382,35 @@ pub(crate) fn copy_locked(
                         "root {to} could not be read, so it was left as it was; run the command again, or pass --fresh to create its filesystem anew"
                     )))
                 }
-                Ok(observed) => match Synchronization::plan(&prepared, observed) {
-                    Ok(sync) => Plan::InPlace(sync),
-                    Err(err) => match destination_cause(&err) {
-                        Some(DestinationCause::Contents) => Plan::Recreate(format!("{err:#}")),
-                        Some(DestinationCause::Space) => {
-                            let fit = prepared.fits_new_filesystem(point)?;
-                            if !fit.fits {
-                                return Err(refuse(format!(
-                                    "{err:#}. The booted root needs up to {} bytes and {} inodes, more than even a new filesystem on root {to}'s partition holds ({} bytes, {} inodes), so root {to} was left as it was. \
-                                     Remove software from the system (in root {to}, then start it), or give root {to} a larger partition",
-                                    fit.bytes, fit.inodes, fit.room_bytes, fit.room_inodes
-                                )));
+                Ok(observed) => {
+                    // A file saved there since it was decided what to keep
+                    // is in no plan and would be overwritten.
+                    if seen.is_some_and(|seen| !same_files(seen, observed.inventory())) {
+                        return Err(refuse(format!(
+                            "root {to} changed while it was read, so it was left as it was; run the command again"
+                        )));
+                    }
+                    match Synchronization::plan(&prepared, observed) {
+                        Ok(sync) => Plan::InPlace(sync),
+                        Err(err) => match destination_cause(&err) {
+                            Some(DestinationCause::Contents) => Plan::Recreate(format!("{err:#}")),
+                            Some(DestinationCause::Space) => {
+                                let fit = prepared.fits_new_filesystem(point)?;
+                                if !fit.fits {
+                                    return Err(refuse(format!(
+                                        "{err:#}. The booted root needs up to {} bytes and {} inodes, more than even a new filesystem on root {to}'s partition holds ({} bytes, {} inodes), so root {to} was left as it was. \
+                                         Remove software from the system (in root {to}, then start it), or give root {to} a larger partition",
+                                        fit.bytes, fit.inodes, fit.room_bytes, fit.room_inodes
+                                    )));
+                                }
+                                Plan::Recreate(format!(
+                                    "the copy does not fit into root {to} as it is ({err:#}), but it fits a new filesystem on that partition"
+                                ))
                             }
-                            Plan::Recreate(format!(
-                                "the copy does not fit into root {to} as it is ({err:#}), but it fits a new filesystem on that partition"
-                            ))
-                        }
-                        None => return Err(err),
-                    },
-                },
+                            None => return Err(err),
+                        },
+                    }
+                }
             }
         };
         // A filesystem that is not this installation's ext4 may be someone's
@@ -548,6 +564,19 @@ pub(crate) fn copy_locked(
         ..Copied::new(from)
     };
     Ok((copied, fresh))
+}
+
+/// Both readings of a root hold the same files; a time alone is no change.
+fn same_files(before: &Inventory, now: &Inventory) -> bool {
+    fn by_path(inventory: &Inventory) -> BTreeMap<&[u8], &Node> {
+        let nodes = inventory.entries.iter();
+        nodes.map(|node| (node.path.as_slice(), node)).collect()
+    }
+    let (before, now) = (by_path(before), by_path(now));
+    before.len() == now.len()
+        && before
+            .iter()
+            .all(|(path, node)| now.get(path).is_some_and(|n| crate::changes::same(node, n)))
 }
 
 /// What `recab boot-other --json` prints.
@@ -906,7 +935,7 @@ pub fn started(timeout: Duration) -> Result<Started> {
                         _ => None,
                     };
                     // On disk before the restart is asked for.
-                    if let Err(err) = crate::proven::write_fell_back(&running, back_to, "restarted", &[]) {
+                    if let Err(err) = crate::proven::write_fell_back(&running, back_to, "restarted", &health.failed) {
                         eprintln!("recab: warning: the record of this fall back could not be written: {err:#}");
                     }
                     crate::init_system::reboot(running.target.init()?)?;

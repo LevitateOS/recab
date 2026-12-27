@@ -510,7 +510,13 @@ Make efivarfs writable, then run 'recab keep'"
         let dir = self.path(&dir_name);
         fs::create_dir_all(&dir).with_context(|| format!("creating '{}'", dir.display()))?;
         let keymap = if tailor {
-            recinit::microcode::configured_keymap(&self.target.root)
+            // The layout these options ask the prompt for, else the settings'.
+            options
+                .split_whitespace()
+                .filter_map(|word| word.strip_prefix("recinit.keymap="))
+                .next_back()
+                .map(str::to_string)
+                .unwrap_or_else(|| recinit::microcode::configured_keymap(&self.target.root))
         } else {
             String::new()
         };

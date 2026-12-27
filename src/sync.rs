@@ -304,6 +304,12 @@ pub(crate) struct Observed {
     inventory: Inventory,
 }
 
+impl Observed {
+    pub fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+}
+
 impl Synchronization {
     /// Check the source (read as `desired`, without `boundaries`) for a copy
     /// into root `slot` (PARTUUID `uuid`; `other`: the source root's

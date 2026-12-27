@@ -26,7 +26,8 @@
 //!
 //! - `overwriting`: how recab overwrites the root (`copy`, or `merge` when it
 //!   puts back what the root had of its own): set before the first write, gone with the record of the
-//!   finished root. While it is there the root is half-written.
+//!   finished root. While it is there the root is half-written: `other-written`
+//!   and `started` keep it.
 //!
 //! - `recorded`: `written` again, by every recab that keeps a base. A recab
 //!   before 0.4.0 changes only `written`, which tells its records apart.
@@ -311,7 +312,14 @@ pub(crate) fn record_previous(running: &Running) -> Result<()> {
         fp,
         false,
     );
-    after.as_copied = matches!((copied, seen), (Some(copied), Some(seen)) if seen.newest < copied);
+    // Becoming the default does not finish a cut-off copy: the root stays
+    // half-written, and what was saved of it stays until a copy puts it back.
+    after.overwriting = before.as_ref().and_then(|r| r.overwriting);
+    if after.overwriting.is_some() {
+        after.holds = None;
+    }
+    after.as_copied = after.overwriting.is_none()
+        && matches!((copied, seen), (Some(copied), Some(seen)) if seen.newest < copied);
     write_with_mark(running, &after, point.as_deref(), mark.as_ref())
 }
 

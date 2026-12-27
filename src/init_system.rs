@@ -8,10 +8,12 @@
 use anyhow::{Context, Result};
 use distro_profile::InitSystem;
 use serde::Serialize;
+use std::ffi::OsString;
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -57,7 +59,8 @@ pub struct Health {
     /// softlevel, or `timed out`.
     pub state: String,
     /// The units or services that failed (and, on OpenRC, crashed daemons),
-    /// sorted, by bare name; listed even when startup did not finish.
+    /// sorted, by bare name; listed even when startup did not finish, on
+    /// OpenRC with those still starting when the time ran out.
     pub failed: Vec<String>,
     /// Why the failed units or services could not be listed; `None` when
     /// `failed` is the whole list. An unreadable list proves nothing, so
@@ -422,6 +425,9 @@ fn openrc_startup(target: &Target, deadline: Instant) -> Result<Health> {
     let _inotify = InotifyGuard(inotify_fd);
     let mut backoff = Duration::from_millis(50);
     loop {
+        if !CANCELLED.load(Ordering::Relaxed) && Instant::now() >= deadline {
+            return Ok(openrc_timed_out(target));
+        }
         within(deadline)?;
         let level = target_root::read_optional(&dir.join("softlevel"))?.unwrap_or_default();
         let level = level.trim().to_string();
@@ -452,14 +458,6 @@ fn openrc_startup(target: &Target, deadline: Instant) -> Result<Health> {
                 } else {
                     listed(openrc_failed(target, deadline))
                 },
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Ok(Health::new(
-                init,
-                Startup::TimedOut,
-                TIMED_OUT.to_string(),
-                listed(openrc_failed(target, deadline)),
             ));
         }
         let step = if inotify_fd.is_some() {
@@ -498,6 +496,23 @@ fn openrc_startup(target: &Target, deadline: Instant) -> Result<Health> {
         }
         backoff = (backoff * 2).min(Duration::from_millis(200));
     }
+}
+
+/// Startup did not finish in time: what failed, and what is still starting.
+fn openrc_timed_out(target: &Target) -> Health {
+    // The deadline has passed: listing has a short one of its own.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (mut failed, mut unlisted) = listed(openrc_failed(target, deadline));
+    match target_root::dir_names(&target.openrc_dir.join("starting")) {
+        Ok(names) => failed.extend(names.iter().map(|n| n.to_string_lossy().into_owned())),
+        Err(err) => unlisted = unlisted.or(Some(err.to_string())),
+    }
+    Health::new(
+        InitSystem::Openrc,
+        Startup::TimedOut,
+        TIMED_OUT.to_string(),
+        (failed, unlisted),
+    )
 }
 
 /// The failed services, and why they could not be listed.
@@ -559,7 +574,62 @@ fn openrc_failed(target: &Target, deadline: Instant) -> Result<Vec<String>> {
         );
     }
     failed.extend(crashed.split_whitespace().map(str::to_string));
+    // localmount counts as started also when a mount of /etc/fstab failed
+    // (unless critical_mounts names it), so the mounts are looked at.
+    if !failed.iter().any(|name| name == "localmount") && local_mount_missing(target)? {
+        failed.push("localmount".to_string());
+    }
     Ok(failed)
+}
+
+/// The filesystem types OpenRC's localmount leaves to others, and swap.
+const NOT_LOCAL_TYPES: [&str; 18] = [
+    "afs",
+    "ceph",
+    "cifs",
+    "coda",
+    "davfs",
+    "fuse",
+    "fuse.glusterfs",
+    "fuse.sshfs",
+    "gfs",
+    "glusterfs",
+    "lustre",
+    "ncpfs",
+    "nfs",
+    "nfs4",
+    "ocfs2",
+    "shfs",
+    "smbfs",
+    "swap",
+];
+
+/// A local filesystem that /etc/fstab mounts at boot, and does not mark as
+/// one that may be missing, is not mounted.
+fn local_mount_missing(target: &Target) -> Result<bool> {
+    let fstab = target_root::read_optional(&target.root.join("etc/fstab"))?.unwrap_or_default();
+    let table = target.mount_table()?;
+    Ok(fstab.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [spec, point, fstype, rest @ ..] = fields.as_slice() else {
+            return false;
+        };
+        let optional = rest.first().is_some_and(|options| {
+            options
+                .split(',')
+                .any(|o| matches!(o, "noauto" | "nofail" | "_netdev"))
+        });
+        if spec.starts_with('#') || optional || NOT_LOCAL_TYPES.contains(fstype) {
+            return false;
+        }
+        let point = PathBuf::from(OsString::from_vec(target_root::unescape_octal(point)));
+        if !point.is_absolute() {
+            return false;
+        }
+        // The mount table names where a link points.
+        let point = std::fs::canonicalize(&point).unwrap_or(point);
+        !table.iter().any(|mount| mount.mount_point == point)
+    }))
 }
 
 /// An `openrc` process (running a runlevel) exists.

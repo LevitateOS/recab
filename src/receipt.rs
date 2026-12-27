@@ -26,7 +26,7 @@ pub(crate) const HIDDEN: &[&str] = &[EFFECTS, "previous-kernel"];
 const SELINUX: &[u8] = b"security.selinux";
 
 /// The recipes of the release's own packages, in every root.
-const RELEASE_RECIPES: &str = "/usr/lib/recipe/system-recipes/";
+const RELEASE_RECIPES: &str = "usr/lib/recipe/system-recipes";
 
 /// Which version of a package a root holds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +49,11 @@ impl PartialEq for Version {
 impl Version {
     /// Made from a recipe the release brought.
     pub fn of_release(&self) -> bool {
-        self.recipe.starts_with(RELEASE_RECIPES)
+        // By the end of the folder: an update runs them in the other root,
+        // under where that is mounted.
+        Path::new(&self.recipe)
+            .parent()
+            .is_some_and(|folder| folder.ends_with(RELEASE_RECIPES))
     }
 }
 

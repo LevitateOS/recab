@@ -5,7 +5,7 @@
       "description": "How startup of the running system ended (`recab health --json`).",
       "properties": {
         "failed": {
-          "description": "The units or services that failed (and, on OpenRC, crashed daemons),\nsorted, by bare name; listed even when startup did not finish.",
+          "description": "The units or services that failed (and, on OpenRC, crashed daemons),\nsorted, by bare name; listed even when startup did not finish, on\nOpenRC with those still starting when the time ran out.",
           "items": {
             "type": "string"
           },
