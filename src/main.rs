@@ -173,8 +173,14 @@ enum Command {
     },
 
     /// Read the booted root and the other root and say how alike they
-    /// are; changes neither.
+    /// are; changes neither. A file that is as the last copy left it is not
+    /// read again.
     Compare {
+        /// Read every file of both roots from start to end, also those that
+        /// are as the last copy left them. Takes minutes; shows damage on
+        /// the disk that changed no file's times. `--roots` always does.
+        #[arg(long, conflicts_with = "roots")]
+        read_all: bool,
         /// Compare two system trees mounted at these paths instead of this
         /// computer's two roots: the one taken as running, then the other.
         #[arg(long, num_args = 2, value_names = ["RUNNING", "OTHER"], conflicts_with = "machine_events")]
@@ -552,10 +558,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 );
             }
         }
-        Command::Compare { roots } => {
+        Command::Compare { read_all, roots } => {
             let comparison = match roots.as_deref() {
                 Some([running, other]) => recab::compare_roots(running, other)?,
-                _ => recab::compare(cli.machine_events)?,
+                _ => recab::compare(cli.machine_events, read_all)?,
             };
             if json {
                 println!("{}", serde_json::to_string(&comparison)?);

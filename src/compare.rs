@@ -3,6 +3,11 @@
 //! other root where it is mounted ([`crate::OTHER_MOUNT`]), else mounted
 //! read-only without replaying its journal, under the run lock. It also
 //! lists the settings that hide what the booted root ships.
+//!
+//! A file that is as the last copy left it has its content hash from that
+//! copy's manifest ([`crate::base`]) and is not read again, as in
+//! [`crate::changes`]. Damage on the disk itself changes no time, so it shows
+//! only when every file is read: `--read-all`.
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -346,8 +351,9 @@ pub(crate) fn set_beside(
 }
 
 /// Read the booted root and the other root and set them side by side.
-/// With `events`, each step is reported on stderr as it starts and ends.
-pub fn compare(events: bool) -> Result<Comparison> {
+/// With `read_all` every file is read, also one that is as the last copy left
+/// it. With `events`, each step is reported on stderr as it starts and ends.
+pub fn compare(events: bool, read_all: bool) -> Result<Comparison> {
     require_root("compare")?;
     let running = Running::read()?;
     let _lock = running.target.lock()?;
@@ -389,14 +395,28 @@ pub fn compare(events: bool) -> Result<Comparison> {
         }
     };
     let boundaries = crate::booted::boundaries(Some(&point))?;
+    // Without a base that can be read, every file is.
+    let last_copy = (!read_all)
+        .then(|| {
+            let base = crate::base::read(&running).ok()??;
+            let manifest = crate::base::manifest(&running.target.state_dir, &base).ok()??;
+            Some((base, manifest))
+        })
+        .flatten();
+    let read = |slot: Slot, root: &Path| {
+        let known = last_copy
+            .as_ref()
+            .and_then(|(base, manifest)| manifest.known(base, slot));
+        Inventory::capture_with_known(root, &boundaries, known.as_ref())
+    };
 
     step("running", "running");
-    let running_inventory = Inventory::capture(&source, &boundaries)?;
+    let running_inventory = read(running.booted, &source)?;
     crate::stop::check()?;
     step("running", "done");
 
     step("other", "running");
-    let other_inventory = Inventory::capture(&point, &boundaries)?;
+    let other_inventory = read(running.other(), &point)?;
     crate::stop::check()?;
     step("other", "done");
 
@@ -412,8 +432,8 @@ pub fn compare(events: bool) -> Result<Comparison> {
 }
 
 /// The same for two system trees that are mounted already, for an installer
-/// or a check: `running` is taken as the booted root. Takes no lock and
-/// mounts nothing.
+/// or a check: `running` is taken as the booted root. Reads every file, takes
+/// no lock and mounts nothing.
 pub fn compare_roots(running: &Path, other: &Path) -> Result<Comparison> {
     let side = || ComparedSystem {
         slot: None,

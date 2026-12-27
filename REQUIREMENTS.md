@@ -2,7 +2,7 @@
 
 **Version:** 2.0.0
 
-**Last Updated:** 2026-12-24
+**Last Updated:** 2026-12-27
 
 recab manages the two root filesystems of an A/B installation of LevitateOS,
 EmberOS and AcornOS: root A and root B, two ext4 partitions. `/var` is a third,
@@ -346,6 +346,13 @@ belongs to the root that has it.
   roots by letter, so it stays valid when the roots swap. A file whose inode
   number and change time are as recorded is not read again; every other file
   is, so a change that keeps size and modification time is found.
+- `recab compare` uses the hashes of the manifest in the same way, each root
+  its own. It reads a file again also when it changed less than 2 seconds
+  before the base was written (a change right after may have the same times)
+  or when the manifest has another hash for it in the other root. Without a
+  base, or with a manifest that cannot be read, it reads every file. Damage on
+  the disk changes no time, so only `recab compare --read-all`, which reads
+  every file of both roots, shows it.
 - `copy`, `update` (at its copy) and `init` write it. The manifest is on disk before `base.json` names it, and a copy that
   did not finish keeps the old base. A file somebody changes in the other root
   while it is copied, after the copy was verified, is in the base as it was
@@ -515,7 +522,7 @@ belongs to the root that has it.
 | `recab boot-other [--cancel] [--unchecked] [--older]` | Pick the other root for the next boot only after its checks (REQ-9), or clear the pick. |
 | `recab keep` | REQ-6: make the booted root the boot default now; ends a trial or a held-back start. |
 | `recab started` | REQ-6: wait for startup; finished with nothing new failing on a root that is not the default: make it the default; something new failed: hold it back; did not finish: restart into the default when there is one. On a recovery boot (shipped settings) it only reports. |
-| `recab compare [--roots RUNNING OTHER]` | How alike the two roots are, and the settings that hide what the booted root ships; reads only. With `--roots`, two system trees mounted at those paths instead of this computer's two roots. |
+| `recab compare [--read-all] [--roots RUNNING OTHER]` | How alike the two roots are, and the settings that hide what the booted root ships; reads only. A file that is as the last copy left it is not read again (REQ-10); with `--read-all` every file is. With `--roots`, two system trees mounted at those paths instead of this computer's two roots, every file read. |
 | `recab health` | How startup ended; reads only. |
 | `recab init [--slot-b-erase PARTUUID] [--take-fallback] [--esp-type-any] [--disk-key FILE] [--allow-initramfs-without-unlock]` | Set up an installed system (REQ-4), or the one entry of a mutable install. It refuses an initramfs that is not recinit's installed init for this boot protocol. |
 | `recab verify-installation` | Check an installation before the installer finishes: both roots and their boot entries with A the default, each root's slot marker, and on an encrypted install that both roots hold the same disk key, the key opens `/var` and the other root, and both fstabs name their mappings. |
