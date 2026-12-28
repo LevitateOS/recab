@@ -527,6 +527,46 @@ impl Drop for BootFiles {
     }
 }
 
+/// Cap decompressed bytes of `boot.tar.zst` before SHA-256 verification completes
+/// (prevents `/run` tmpfs OOM bomb).
+const MAX_BOOT_DECOMPRESSED: u64 = 512 * 1024 * 1024;
+
+struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read: 0,
+            limit,
+        }
+    }
+
+    fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.read = self.read.saturating_add(n as u64);
+            if self.read > self.limit {
+                return Err(std::io::Error::other(format!(
+                    "decompressed stream exceeded {} byte limit",
+                    self.limit
+                )));
+            }
+        }
+        Ok(n)
+    }
+}
+
 /// Check `boot.tar.zst` against the fetched `release.json` and unpack it.
 /// The archive holds exactly two regular files at its top level, `vmlinuz`
 /// and `initramfs.img` (a `./` prefix and a `.` directory entry are
@@ -572,7 +612,8 @@ fn unpack_boot(fetched: &Fetched) -> Result<BootFiles> {
         tee,
     ))
     .with_context(|| format!("reading '{}'", archive.display()))?;
-    let mut tar = tar::Archive::new(decoder);
+    let bounded = BoundedReader::new(decoder, MAX_BOOT_DECOMPRESSED);
+    let mut tar = tar::Archive::new(bounded);
     let mut found = Vec::new();
     for entry in tar
         .entries()
@@ -580,7 +621,11 @@ fn unpack_boot(fetched: &Fetched) -> Result<BootFiles> {
     {
         let mut entry = entry.with_context(|| format!("reading '{}'", archive.display()))?;
         let path = entry.path()?.to_string_lossy().into_owned();
-        let name = path.trim_start_matches("./").trim_end_matches('/');
+        let mut name = path.as_str();
+        while let Some(rest) = name.strip_prefix("./") {
+            name = rest;
+        }
+        let name = name.trim_end_matches('/');
         let kind = entry.header().entry_type();
         if (name.is_empty() || name == ".") && kind.is_dir() {
             continue;
@@ -603,6 +648,7 @@ fn unpack_boot(fetched: &Fetched) -> Result<BootFiles> {
     // Verify SHA-256 of the compressed stream in-flight; on mismatch, `files`
     // drops and cleans up BOOT_FILES_DIR.
     let actual = tar
+        .into_inner()
         .into_inner()
         .finish()
         .into_inner()

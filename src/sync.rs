@@ -160,8 +160,56 @@ pub(crate) fn metadata(node: &Node, entry: &Entry, report: &mut SyncReport) -> R
     if m.uid() != node.uid || m.gid() != node.gid {
         std::os::unix::fs::lchown(entry.path(), Some(node.uid), Some(node.gid))?;
     }
-    if node.kind != "link" && entry.metadata()?.unwrap().mode() & 0o7777 != node.mode {
-        fs::set_permissions(entry.path(), fs::Permissions::from_mode(node.mode))?;
+    if node.kind != "link" {
+        use std::os::unix::fs::FileTypeExt;
+        let m2 = entry.metadata()?.context("metadata target disappeared")?;
+        if m2.file_type().is_symlink() {
+            anyhow::bail!("refusing to chmod symlink '{}'", entry.path().display());
+        }
+        if m2.mode() & 0o7777 != node.mode {
+            let cpath = std::ffi::CString::new(entry.path().as_os_str().as_bytes())?;
+            if m2.is_file() || m2.is_dir() || m2.file_type().is_fifo() {
+                let mut flags =
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+                if m2.is_dir() {
+                    flags |= libc::O_DIRECTORY;
+                }
+                // SAFETY: cpath is a valid NUL-terminated path; fd is closed before returning.
+                let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!("opening '{}' for chmod", entry.path().display())
+                    });
+                }
+                // SAFETY: fd is open and owned by this scope.
+                let rc = unsafe { libc::fchmod(fd, node.mode) };
+                let err = (rc != 0).then(std::io::Error::last_os_error);
+                unsafe { libc::close(fd) };
+                if let Some(err) = err {
+                    return Err(err)
+                        .with_context(|| format!("fchmod '{}'", entry.path().display()));
+                }
+            } else {
+                // SAFETY: cpath is a valid NUL-terminated path; non-symlink special node verified above.
+                let rc = unsafe {
+                    libc::fchmodat(
+                        libc::AT_FDCWD,
+                        cpath.as_ptr(),
+                        node.mode,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EOPNOTSUPP) {
+                        fs::set_permissions(entry.path(), fs::Permissions::from_mode(node.mode))?;
+                    } else {
+                        return Err(err)
+                            .with_context(|| format!("chmod '{}'", entry.path().display()));
+                    }
+                }
+            }
+        }
     }
     // Ownership and content changes can clear capabilities. Restore xattrs last.
     filesystem::set_xattrs(&entry.path(), &node.xattrs)?;

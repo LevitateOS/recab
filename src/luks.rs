@@ -152,18 +152,52 @@ pub fn write_key(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Overwrite `buf` with zeros using volatile writes + a compiler fence so the
+/// compiler cannot dead-store-eliminate the wipe.
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a byte we own.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Sensitive bytes that are zeroized on drop.
+pub(crate) struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::ops::Deref for SecretBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+        self.0.clear();
+    }
+}
+
 /// Ask for a passphrase on the terminal twice, without echo.
-pub fn prompt_twice(first: &str, second: &str) -> Result<Vec<u8>> {
+pub(crate) fn prompt_twice(first: &str, second: &str) -> Result<SecretBytes> {
     let once = prompt_once(first)?;
     let twice = prompt_once(second)?;
-    if once != twice {
+    if *once != *twice {
         anyhow::bail!("the two passphrases differ; run the command again and type the same one twice");
     }
     Ok(once)
 }
 
 /// Ask for a passphrase on the terminal once, without echo.
-pub fn prompt_once(prompt: &str) -> Result<Vec<u8>> {
+pub(crate) fn prompt_once(prompt: &str) -> Result<SecretBytes> {
     use std::io::Write;
     use std::os::unix::io::AsRawFd;
     let mut tty = fs::OpenOptions::new()
@@ -174,7 +208,7 @@ pub fn prompt_once(prompt: &str) -> Result<Vec<u8>> {
     write!(tty, "{prompt}").ok();
     tty.flush().ok();
     // SAFETY: termios calls only touch `term` for the open descriptor.
-    let mut secret = Vec::new();
+    let mut secret = SecretBytes::new(Vec::new());
     unsafe {
         let fd = tty.as_raw_fd();
         let mut term: libc::termios = std::mem::zeroed();
@@ -198,18 +232,22 @@ pub fn prompt_once(prompt: &str) -> Result<Vec<u8>> {
                         writeln!(tty).ok();
                         anyhow::bail!("cancelled at the passphrase prompt");
                     }
-                    Ok(_) => secret.push(byte[0]),
+                    Ok(_) => secret.0.push(byte[0]),
                     Err(err) => return Err(err).context("reading the passphrase"),
                 }
             }
             Ok(())
         })();
+        zeroize_bytes(&mut byte);
         libc::tcsetattr(fd, libc::TCSANOW, &saved);
         result?;
     }
     writeln!(tty).ok();
-    while secret.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-        secret.pop();
+    while secret.0.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        if let Some(last) = secret.0.last_mut() {
+            zeroize_bytes(std::slice::from_mut(last));
+        }
+        secret.0.pop();
     }
     Ok(secret)
 }

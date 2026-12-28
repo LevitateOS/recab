@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ab::Running;
 use crate::error::refuse;
+use crate::luks::{zeroize_bytes, SecretBytes};
 
 /// How far above slot 0 or 1 its spare slot is: LUKS2's two highest slots,
 /// because cryptsetup gives the lower ones to keys a person adds.
@@ -55,6 +56,7 @@ pub fn passphrase(recovery_key: bool, from_stdin: bool, short: bool) -> Result<(
                 .map_err(|err| refuse(format!("the booted root cannot be tested: {err:#}")))?;
     }
     drop(current_file);
+    drop(current);
     if !current_ok {
         return Err(refuse(
             "The current passphrase or recovery key does not open the booted root.",
@@ -62,7 +64,7 @@ pub fn passphrase(recovery_key: bool, from_stdin: bool, short: bool) -> Result<(
     }
 
     let slot = if recovery_key { 1 } else { 0 };
-    let new: Vec<u8> = match new {
+    let new: SecretBytes = match new {
         Some(new) => {
             check_not_empty(&new)?;
             if let Some(why) = recpart::passphrase::untypeable(&new) {
@@ -79,12 +81,16 @@ pub fn passphrase(recovery_key: bool, from_stdin: bool, short: bool) -> Result<(
             new
         }
         None => {
-            let key = recpart::passphrase::new_recovery_key()
-                .map_err(|err| refuse(format!("no recovery key can be made: {err:#}")))?;
-            println!(
-                "New recovery key (type the letters without the spaces at the boot prompt):\n  {}\nWrite it down now and keep it away from the computer. It opens the disk if the passphrase is lost. It is not stored anywhere.",
-                recpart::passphrase::show_recovery_key(&key)
+            let key = SecretBytes::new(
+                recpart::passphrase::new_recovery_key()
+                    .map_err(|err| refuse(format!("no recovery key can be made: {err:#}")))?,
             );
+            let mut shown = recpart::passphrase::show_recovery_key(&key);
+            println!(
+                "New recovery key (type the letters without the spaces at the boot prompt):\n  {shown}\nWrite it down now and keep it away from the computer. It opens the disk if the passphrase is lost. It is not stored anywhere."
+            );
+            // SAFETY: wiping the temporary display string before dropping.
+            zeroize_bytes(unsafe { shown.as_bytes_mut() });
             key
         }
     };
@@ -281,26 +287,33 @@ fn put_read_only(partition: &Path) -> Result<()> {
 /// recovery-key change pipes only the current one), else asked on the
 /// terminal without echo. Returns the current secret and the new passphrase
 /// (`None`: make a recovery key).
-fn read_secrets(from_stdin: bool, recovery_key: bool) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+fn read_secrets(from_stdin: bool, recovery_key: bool) -> Result<(SecretBytes, Option<SecretBytes>)> {
     if from_stdin {
         use std::io::Read;
         let mut text = Vec::new();
-        std::io::stdin()
+        let read_res = std::io::stdin()
             .read_to_end(&mut text)
-            .context("reading the passphrases from stdin")?;
+            .context("reading the passphrases from stdin");
+        if let Err(err) = read_res {
+            zeroize_bytes(&mut text);
+            return Err(err);
+        }
         let mut lines = text.split(|b| *b == b'\n').map(|l| {
             let mut l = l.to_vec();
             while l.last() == Some(&b'\r') {
                 l.pop();
             }
-            l
+            SecretBytes::new(l)
         });
-        let current = lines.next().unwrap_or_default();
+        let current = lines.next().unwrap_or_else(|| SecretBytes::new(Vec::new()));
         if recovery_key {
+            zeroize_bytes(&mut text);
             return Ok((current, None));
         }
-        let (second, third) = (lines.next().unwrap_or_default(), lines.next().unwrap_or_default());
-        if second != third {
+        let second = lines.next().unwrap_or_else(|| SecretBytes::new(Vec::new()));
+        let third = lines.next().unwrap_or_else(|| SecretBytes::new(Vec::new()));
+        zeroize_bytes(&mut text);
+        if *second != *third {
             anyhow::bail!("the two new passphrases on stdin differ; pass the same one twice");
         }
         return Ok((current, Some(second)));
@@ -322,12 +335,34 @@ fn check_not_empty(secret: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// A 0600 temp file holding a secret for cryptsetup's `--key-file`; removed
-/// when dropped.
+/// A 0600 temp file holding a secret for cryptsetup's `--key-file`; wiped
+/// with zeros and removed when dropped.
 struct TempSecret(PathBuf);
 
 impl Drop for TempSecret {
     fn drop(&mut self) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.0)
+        {
+            if let Ok(meta) = file.metadata() {
+                if meta.is_file() && meta.len() > 0 {
+                    let zeros = [0u8; 4096];
+                    let mut rem = meta.len();
+                    while rem > 0 {
+                        let chunk = (rem as usize).min(zeros.len());
+                        if file.write_all(&zeros[..chunk]).is_err() {
+                            break;
+                        }
+                        rem -= chunk as u64;
+                    }
+                    let _ = file.sync_all();
+                }
+            }
+        }
         let _ = std::fs::remove_file(&self.0);
     }
 }

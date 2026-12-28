@@ -481,6 +481,7 @@ pub(crate) fn damaged(err: &anyhow::Error) -> bool {
 }
 
 pub(crate) fn xattrs(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    const MAX_XATTR_BUF: usize = 64 * 1024 * 1024;
     let path = CString::new(path.as_os_str().as_bytes())?;
     unsafe {
         // Fast path: 1 syscall on the common case (0 xattrs or <= 4 KiB of names).
@@ -496,18 +497,31 @@ pub(crate) fn xattrs(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             match err.raw_os_error() {
                 Some(libc::ENOTSUP) => return Ok(Vec::new()),
                 Some(libc::ERANGE) => {
-                    let size = libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0);
-                    if size < 0 {
-                        return Err(std::io::Error::last_os_error().into());
+                    let mut cap: usize = 8192;
+                    let mut actual: isize = -1;
+                    for _ in 0..16 {
+                        heap.resize(cap, 0);
+                        actual =
+                            libc::llistxattr(path.as_ptr(), heap.as_mut_ptr().cast(), heap.len());
+                        if actual >= 0 {
+                            break;
+                        }
+                        let e = std::io::Error::last_os_error();
+                        match e.raw_os_error() {
+                            Some(libc::ENOTSUP) => return Ok(Vec::new()),
+                            Some(libc::ERANGE) => {
+                                if cap > MAX_XATTR_BUF / 2 {
+                                    return Err(
+                                        std::io::Error::from_raw_os_error(libc::E2BIG).into()
+                                    );
+                                }
+                                cap *= 2;
+                            }
+                            _ => return Err(e.into()),
+                        }
                     }
-                    if size == 0 {
-                        return Ok(Vec::new());
-                    }
-                    heap.resize(size as usize, 0);
-                    let actual =
-                        libc::llistxattr(path.as_ptr(), heap.as_mut_ptr().cast(), heap.len());
                     if actual < 0 {
-                        return Err(std::io::Error::last_os_error().into());
+                        return Err(std::io::Error::from_raw_os_error(libc::ERANGE).into());
                     }
                     &heap[..actual as usize]
                 }
@@ -534,22 +548,33 @@ pub(crate) fn xattrs(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
                 if err.raw_os_error() != Some(libc::ERANGE) {
                     return Err(err.into());
                 }
-                let size =
-                    libc::lgetxattr(path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0);
-                if size < 0 {
-                    return Err(std::io::Error::last_os_error().into());
+                let mut cap: usize = 4096;
+                let mut value = Vec::new();
+                let mut actual: isize = -1;
+                for _ in 0..16 {
+                    value.resize(cap, 0);
+                    actual = libc::lgetxattr(
+                        path.as_ptr(),
+                        c_name.as_ptr(),
+                        value.as_mut_ptr().cast(),
+                        value.len(),
+                    );
+                    if actual >= 0 {
+                        value.truncate(actual as usize);
+                        break;
+                    }
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::ERANGE) {
+                        return Err(e.into());
+                    }
+                    if cap > MAX_XATTR_BUF / 2 {
+                        return Err(std::io::Error::from_raw_os_error(libc::E2BIG).into());
+                    }
+                    cap *= 2;
                 }
-                let mut value = vec![0u8; size as usize];
-                let actual = libc::lgetxattr(
-                    path.as_ptr(),
-                    c_name.as_ptr(),
-                    value.as_mut_ptr().cast(),
-                    value.len(),
-                );
                 if actual < 0 {
-                    return Err(std::io::Error::last_os_error().into());
+                    return Err(std::io::Error::from_raw_os_error(libc::ERANGE).into());
                 }
-                value.truncate(actual as usize);
                 value
             };
             result.push((name.to_vec(), value));

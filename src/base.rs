@@ -165,9 +165,13 @@ fn stored(state_dir: &Path) -> Result<Option<Base>> {
         .filter(|base| base.schema_version == SCHEMA_VERSION))
 }
 
+/// Maximum decompressed manifest size (512 MiB), matching `blood/ab/base.blood`.
+const MAX_MANIFEST_BYTES: u64 = 512 * 1024 * 1024;
+
 /// The manifest of `base`; `None` when it is gone or damaged, which counts
 /// as no base.
 pub(crate) fn manifest(state_dir: &Path, base: &Base) -> Result<Option<Manifest>> {
+    use std::io::Read;
     let path = state_dir.join(manifest_name(&base.id));
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
@@ -175,7 +179,17 @@ pub(crate) fn manifest(state_dir: &Path, base: &Base) -> Result<Option<Manifest>
         Err(err) => return Err(err).with_context(|| format!("opening '{}'", path.display())),
     };
     let decoder = zstd::stream::read::Decoder::new(file)?;
-    let read = serde_json::from_reader::<_, Manifest>(std::io::BufReader::new(decoder));
+    let mut bytes = Vec::new();
+    let Ok(_) = std::io::BufReader::new(decoder)
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+    else {
+        return Ok(None);
+    };
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Ok(None);
+    }
+    let read = serde_json::from_slice::<Manifest>(&bytes);
     Ok(read.ok().filter(|manifest| manifest.id == base.id))
 }
 
