@@ -6,15 +6,16 @@
 //!
 //! A file that is as the last copy left it has its content hash from that
 //! copy's manifest ([`crate::base`]) and is not read again, as in
-//! [`crate::changes`]. Damage on the disk itself changes no time, so it shows
-//! only when every file is read: `--read-all`.
+//! [`crate::changes`]. Damage on the disk itself changes no time, so it can
+//! show only in a file that is read: the answer says how many were not
+//! ([`NotRead`]), and `--read-all` reads them all.
 use anyhow::Result;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::ab::Running;
-use crate::inventory::{Inventory, Node};
+use crate::inventory::{Inventory, KnownFileHash, Node};
 use crate::other::{Mounted, OTHER_MOUNT};
 use crate::settings::HiddenSetting;
 use crate::target::require_root;
@@ -47,6 +48,46 @@ pub struct ComparedSystem {
 pub struct Same {
     pub files: u64,
     pub bytes: u64,
+}
+
+/// What the last copy's manifest knows of one root, by path.
+type Known = HashMap<Vec<u8>, KnownFileHash>;
+
+/// The files whose content was taken from the record of the last copy.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NotRead {
+    /// In both roots together.
+    pub files: u64,
+    pub bytes: u64,
+    /// What that means and how to read them all, for a person or an agent.
+    pub note: String,
+}
+
+impl NotRead {
+    /// The files of each root that `known` spared reading; `None` when every
+    /// file was read.
+    pub(crate) fn of(roots: [(&Inventory, Option<&Known>); 2]) -> Option<Self> {
+        let (mut files, mut bytes) = (0, 0);
+        for (inventory, known) in roots {
+            let Some(known) = known else { continue };
+            for node in &inventory.entries {
+                if !OWN.contains(&node.path.as_slice())
+                    && known.get(&node.path).is_some_and(|file| file.matches(node))
+                {
+                    files += 1;
+                    bytes += room(node);
+                }
+            }
+        }
+        (files > 0).then(|| NotRead {
+            files,
+            bytes,
+            note: format!(
+                "{files} files ({bytes} bytes) were not read again: by their times they are as the last copy left them. Damage on the disk does not show in them; 'recab compare --read-all' reads every file."
+            ),
+        })
+    }
 }
 
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
@@ -89,6 +130,9 @@ pub struct Comparison {
     pub running: ComparedSystem,
     pub other: ComparedSystem,
     pub same: Same,
+    /// Absent when every file of both roots was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_read: Option<NotRead>,
     /// Every folder down to [`FOLDER_DEPTH`] with all it holds, on both sides.
     pub folders: Vec<FolderSize>,
     /// Paths that differ by design and are not counted as differences.
@@ -335,6 +379,7 @@ pub(crate) fn set_beside(
         running,
         other,
         same,
+        not_read: None,
         folders: folders
             .into_iter()
             .map(|(path, (running_bytes, other_bytes))| FolderSize {
@@ -404,25 +449,30 @@ pub fn compare(events: bool, read_all: bool) -> Result<Comparison> {
             Some((base, manifest))
         })
         .flatten();
-    let read = |slot: Slot, root: &Path| {
-        let known = last_copy
+    let known = |slot: Slot| {
+        last_copy
             .as_ref()
-            .and_then(|(base, manifest)| manifest.known(base, slot));
-        Inventory::capture_with_known(root, &boundaries, known.as_ref())
+            .and_then(|(base, manifest)| manifest.known(base, slot))
     };
+    let (running_known, other_known) = (known(running.booted), known(running.other()));
 
     step("running", "running");
-    let running_inventory = read(running.booted, &source)?;
+    let running_inventory =
+        Inventory::capture_with_known(&source, &boundaries, running_known.as_ref())?;
     crate::stop::check()?;
     step("running", "done");
 
     step("other", "running");
-    let other_inventory = read(running.other(), &point)?;
+    let other_inventory = Inventory::capture_with_known(&point, &boundaries, other_known.as_ref())?;
     crate::stop::check()?;
     step("other", "done");
 
     step("compare", "running");
     let mut comparison = set_beside(&running_inventory, &other_inventory, booted, other);
+    comparison.not_read = NotRead::of([
+        (&running_inventory, running_known.as_ref()),
+        (&other_inventory, other_known.as_ref()),
+    ]);
     comparison.hidden_settings = crate::settings::hidden(&running.target, &source.join("etc"))?;
     crate::stop::check()?;
     step("compare", "done");

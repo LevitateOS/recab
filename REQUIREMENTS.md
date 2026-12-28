@@ -353,9 +353,13 @@ belongs to the root that has it.
   its own. It reads a file again also when it changed less than 2 seconds
   before the base was written (a change right after may have the same times)
   or when the manifest has another hash for it in the other root. Without a
-  base, or with a manifest that cannot be read, it reads every file. Damage on
-  the disk changes no time, so only `recab compare --read-all`, which reads
-  every file of both roots, shows it.
+  base, or with a manifest that cannot be read, it reads every file. The
+  answer says how many files were not read (`not_read`, with a `note` for a
+  person or an agent), in the text too; it is absent when every file was.
+  Damage on the disk changes no time, so it does not show in those files.
+  `recab compare --read-all` reads every file of both roots: a damaged file
+  then differs from the same file in the other root. What Linux still holds of
+  a file in memory is not read from the disk.
 - `copy`, `update` (at its copy) and `init` write it. The manifest is on disk before `base.json` names it, and a copy that
   did not finish keeps the old base. A file somebody changes in the other root
   while it is copied, after the copy was verified, is in the base as it was
