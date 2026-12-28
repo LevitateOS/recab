@@ -465,7 +465,12 @@ belongs to the root that has it.
   the booted root's files up in the copy, before Recipe runs; the booted root's
   answer drops the program's change. Not a question: a file in `/etc` changed
   by hand. Recipe keeps it, and puts the program's new version beside it as
-  `.recipe-new`.
+  `.recipe-new`. Nor a file of the image that no package owns, when it has the
+  image's time, the mode and owner the program gives it, and is as the last
+  copy left it: the program's version takes its place.
+- Recipe leaves out of a signed update some files that the root does not have.
+  So where a file gives way to one of a signed update, the other root's version
+  is put there before Recipe runs, not only cleared away.
 - When there is something to put back, the plan, the other root's receipt and
   the contents of its changed files are saved first in `/var/lib/recab/combine/`
   (0700, files 0600), each checked against its hash, when `/var` has the room.

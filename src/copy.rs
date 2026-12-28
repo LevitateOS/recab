@@ -45,7 +45,7 @@ use crate::filesystem::Root;
 use crate::inventory::{Inventory, Node};
 use crate::other::OTHER_MOUNT;
 use crate::other_record::Holds;
-use crate::receipt::{Receipt, Recorded, RECEIPT as SYSTEM_RECEIPT, RELEASE};
+use crate::receipt::{Receipt, Recorded, Version, RECEIPT as SYSTEM_RECEIPT, RELEASE};
 use crate::sync::SyncReport;
 use crate::target::{require_root, Lock};
 use crate::Slot;
@@ -203,6 +203,13 @@ struct GivenUp {
     path: String,
     /// A folder that stays, as the program had it.
     folder: Option<Node>,
+    /// The program's own version is put there before Recipe runs: Recipe
+    /// leaves out of a signed update some files the root does not have.
+    #[serde(default)]
+    in_place: bool,
+    /// Nobody changed it: it needs no question.
+    #[serde(skip)]
+    as_delivered: bool,
 }
 
 impl GivenUp {
@@ -298,6 +305,23 @@ struct PackageClash<'a> {
     given_up: Vec<GivenUp>,
 }
 
+/// The time every file of an image has (`IMAGE_TIMESTAMP` in LevitateOS's
+/// `distro/builder/src/artifact/rootfs.rs`): 2026-01-01 00:00:00 UTC.
+const IMAGE_TIME: (i64, i64) = (1_767_225_600, 0);
+
+/// Whether `now`, which no package of the booted root owns, is still what the
+/// image put there: it has the image's time, it is what the last copy left,
+/// and nothing but its contents gives way to `wanted`. The last copy alone
+/// does not tell: it may have been changed before that.
+fn as_delivered(checked: &Checked, now: &Node, wanted: &Recorded) -> bool {
+    let differs = |own: &Own| own.files.iter().any(|file| file.path == now.path);
+    checked.based
+        && (now.modified, now.modified_ns) == IMAGE_TIME
+        && wanted.matches_but_contents(now)
+        && !differs(&checked.booted_own)
+        && !differs(&checked.alike)
+}
+
 /// The files of the booted root that Recipe would refuse to write over, or
 /// that would silently come back, when the other root's change of `package`
 /// is made again there. A file in `etc/` that was changed by hand is not
@@ -350,6 +374,11 @@ fn in_the_way<'a>(
                     .zip(now)
                     .filter(|(held, now)| held.is_folder() && now.kind == "dir")
                     .map(|(held, now)| held.restored(now)),
+                in_place: false,
+                as_delivered: held.is_none()
+                    && now
+                        .zip(wanted)
+                        .is_some_and(|(now, wanted)| as_delivered(checked, now, wanted)),
             });
         }
     }
@@ -362,6 +391,8 @@ struct Sorted<'a> {
     /// Changes only the other root has.
     packages: Vec<&'a PackageChange>,
     files: Vec<&'a FileChange>,
+    /// Files of the image that give way to `packages`.
+    delivered: Vec<GivenUp>,
     /// Programs both roots only moved forward: name to the root with the newer
     /// version, which is taken, and the older one.
     newer: BTreeMap<&'a str, (Slot, String)>,
@@ -378,6 +409,7 @@ fn sort<'a>(checked: &'a Checked, taken: &BTreeMap<String, Slot>) -> Sorted<'a> 
         checked,
         packages: Vec::new(),
         files: Vec::new(),
+        delivered: Vec::new(),
         newer: BTreeMap::new(),
         package_clashes: Vec::new(),
         file_clashes: Vec::new(),
@@ -410,10 +442,12 @@ fn sort<'a>(checked: &'a Checked, taken: &BTreeMap<String, Slot>) -> Sorted<'a> 
                     None
                 }
             });
-        if given_up.is_empty() && (own.is_none() || newer.is_some()) {
+        let by_hand = given_up.iter().any(|file| !file.as_delivered);
+        if !by_hand && (own.is_none() || newer.is_some()) {
             let ours_is_newer = newer.as_ref().is_some_and(|(slot, _)| *slot == checked.booted.slot);
             if !ours_is_newer {
                 sorted.packages.push(package);
+                sorted.delivered.extend(given_up);
             }
             sorted.newer.extend(newer.map(|newer| (package.name.as_str(), newer)));
         } else {
@@ -509,6 +543,7 @@ impl<'a> Sorted<'a> {
             files = clash
                 .given_up
                 .iter()
+                .filter(|file| !file.as_delivered)
                 .map(|file| format!("/{}: changed by hand", file.path))
                 .collect();
         }
@@ -693,12 +728,15 @@ impl<'a> Sorted<'a> {
                     .is_some_and(|clash| theirs(&package_id(&clash.theirs.name)))
             }))
             .collect();
-        let given_up = self
+        let mut given_up: Vec<GivenUp> = self
             .package_clashes
             .iter()
             .filter(|clash| theirs(&package_id(&clash.theirs.name)))
-            .flat_map(|clash| clash.given_up.iter().cloned())
+            .flat_map(|clash| clash.given_up.iter())
+            .chain(&self.delivered)
+            .cloned()
             .collect();
+        let in_place = self.put_in_place(&mut given_up);
         // The new folders the files are in come with them.
         let needed: BTreeSet<&[u8]> = picked
             .iter()
@@ -743,6 +781,7 @@ impl<'a> Sorted<'a> {
                         }),
                 }
             })
+            .chain(in_place)
             .collect();
         files.sort_by(|a, b| a.node.path.cmp(&b.node.path));
         for (at, file) in files.iter_mut().enumerate() {
@@ -751,6 +790,43 @@ impl<'a> Sorted<'a> {
             }
         }
         (programs, files, given_up)
+    }
+
+    /// Mark what the other root's version takes the place of before Recipe
+    /// runs, and return those files. Only files of signed updates, which Recipe
+    /// makes the same again, and only as the program there brought them.
+    fn put_in_place(&self, given_up: &mut [GivenUp]) -> Vec<SavedFile> {
+        let (booted, other) = (&self.checked.booted, &self.checked.other);
+        let mut files = Vec::new();
+        for given in given_up.iter_mut().filter(|given| given.folder.is_none()) {
+            let (name, path) = (&given.program, given.path.as_bytes());
+            let version = other.receipt.versions.get(name);
+            let shared = booted
+                .receipt
+                .owners(path)
+                .iter()
+                .any(|(owner, _)| owner != name);
+            let owners = other.receipt.owners(path);
+            let brought = owners.iter().find(|(owner, _)| owner == name);
+            let node = brought
+                .filter(|(_, file)| !file.is_folder())
+                .filter(|_| !shared && version.is_some_and(Version::of_signed_update))
+                .and_then(|(_, file)| {
+                    let mut entries = other.files.entries.iter();
+                    entries.find(|node| node.path == path && file.matches(node))
+                });
+            if let Some(node) = node {
+                given.in_place = true;
+                files.push(SavedFile {
+                    node: node.clone(),
+                    is_there: true,
+                    content: None,
+                    after_programs: false,
+                    program: Some(name.clone()),
+                });
+            }
+        }
+        files
     }
 }
 
@@ -1459,7 +1535,9 @@ fn put_back(
     // Settings before the programs, which keep them. The rest comes after: a
     // release refuses to replace a file of the last one that was changed.
     place(&folder, point, &saved.files, |file| {
-        !file.after_programs && file.node.path.starts_with(b"etc/")
+        let mut given_up = saved.given_up.iter();
+        (!file.after_programs && file.node.path.starts_with(b"etc/"))
+            || given_up.any(|given| given.in_place && given.path.as_bytes() == file.node.path)
     })?;
     step(run.events, "files", "done");
     step(run.events, "programs", "running");
@@ -1574,8 +1652,9 @@ fn replay(lock: &Lock, folder: &Path, events: bool) -> Result<()> {
 /// Clear away what is given up for the other root's programs in the root at
 /// `point`, a copy of the booted one: the files go, and so does the note that
 /// the program there owns them. Recipe then finds nothing changed. A file
-/// that another program there owns too stays, for Recipe to decide. Can be
-/// done again, until Recipe has written.
+/// that another program there owns too stays, for Recipe to decide, and so
+/// does one that [`place`] writes over. Can be done again, until Recipe has
+/// written.
 fn clear(point: &Path, given_up: &[GivenUp]) -> Result<()> {
     if given_up.is_empty() {
         return Ok(());
@@ -1584,7 +1663,7 @@ fn clear(point: &Path, given_up: &[GivenUp]) -> Result<()> {
     let text = crate::receipt::text(point)?.unwrap_or_default();
     let receipt = Receipt::read(Some(&text))?;
     let mut disowned: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for file in given_up {
+    for file in given_up.iter().filter(|file| !file.in_place) {
         let path = Path::new(&file.path);
         if let Some(folder) = &file.folder {
             let mut report = SyncReport::default();

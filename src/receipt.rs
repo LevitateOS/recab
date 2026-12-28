@@ -28,6 +28,9 @@ const SELINUX: &[u8] = b"security.selinux";
 /// The recipes of the release's own packages, in every root.
 const RELEASE_RECIPES: &str = "usr/lib/recipe/system-recipes";
 
+/// The recipes of signed updates, as recupdate keeps them.
+const SIGNED_UPDATES: &str = "recupdate/app-updates";
+
 /// Which version of a package a root holds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Version {
@@ -54,6 +57,15 @@ impl Version {
         Path::new(&self.recipe)
             .parent()
             .is_some_and(|folder| folder.ends_with(RELEASE_RECIPES))
+    }
+
+    /// Made from a signed update of the program between releases.
+    pub fn of_signed_update(&self) -> bool {
+        // In a folder per release.
+        Path::new(&self.recipe)
+            .ancestors()
+            .nth(2)
+            .is_some_and(|folder| folder.ends_with(SIGNED_UPDATES))
     }
 }
 
@@ -133,6 +145,19 @@ impl Recorded {
         }
         node.xattrs.sort();
         node
+    }
+
+    /// Whether `node` is a file or link like this one, whatever it holds.
+    pub fn matches_but_contents(&self, node: &Node) -> bool {
+        let any = Self {
+            link: node
+                .link
+                .as_deref()
+                .map(|link| String::from_utf8_lossy(link).into_owned()),
+            sha256: None,
+            ..self.clone()
+        };
+        !self.is_folder() && any.matches(node)
     }
 
     /// Whether `node` is what Recipe wrote. An owner Recipe recorded by name
