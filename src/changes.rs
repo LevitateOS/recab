@@ -225,6 +225,33 @@ impl PackageChange {
             more: 0,
         }
     }
+
+    /// Both roots only moved this package forward since the last copy, and
+    /// `beside`, the other one's change of it, has the newer version. Then a
+    /// copy takes that one, and the root with it lacks nothing of this.
+    pub fn is_older_than(&self, beside: &PackageChange) -> bool {
+        let (Some(own), Some(newer)) = (&self.to, &beside.to) else {
+            return false;
+        };
+        let forward = |to: &Version| {
+            let from = self.from.as_ref();
+            from.is_none_or(|from| crate::version::is_older(&from.version, &to.version))
+        };
+        self.name == beside.name
+            && self.name != RELEASE
+            && forward(own)
+            && forward(newer)
+            && crate::version::is_older(&own.version, &newer.version)
+    }
+}
+
+/// `own` without the packages that `beside`, the changes of the other root,
+/// has in a newer version.
+fn not_older(own: &[PackageChange], beside: &[PackageChange]) -> Vec<PackageChange> {
+    own.iter()
+        .filter(|package| !beside.iter().any(|newer| package.is_older_than(newer)))
+        .cloned()
+        .collect()
 }
 
 /// What made a file differ.
@@ -294,10 +321,6 @@ pub(crate) struct Own {
 }
 
 impl Own {
-    pub fn is_empty(&self) -> bool {
-        self.packages.is_empty() && self.by_hand().next().is_none()
-    }
-
     /// The changes for a person, as those of root `slot`.
     pub fn changes(&self, slot: Slot) -> Vec<Change> {
         let mut changes = package_changes(slot, &self.packages);
@@ -327,8 +350,22 @@ pub(crate) struct Checked {
 }
 
 impl Checked {
+    /// The packages of `own` that `beside` does not have, not in a newer
+    /// version either.
+    fn lacking(&self, own: &Own, beside: &Own) -> Vec<PackageChange> {
+        // Without a base nobody knows which version came from which.
+        match self.based {
+            true => not_older(&own.packages, &beside.packages),
+            false => own.packages.clone(),
+        }
+    }
+
     pub fn relation(&self) -> Relation {
-        match Relation::of(!self.booted_own.is_empty(), !self.other_own.is_empty()) {
+        let has = |own: &Own, beside: &Own| {
+            !self.lacking(own, beside).is_empty() || own.by_hand().next().is_some()
+        };
+        let (booted, other) = (&self.booted_own, &self.other_own);
+        match Relation::of(has(booted, other), has(other, booted)) {
             Relation::Same => Relation::Same,
             _ if !self.based => Relation::Unknown,
             relation => relation,
@@ -336,8 +373,13 @@ impl Checked {
     }
 
     pub fn changes(&self) -> Vec<Change> {
-        let mut changes = self.booted_own.changes(self.booted.slot);
-        changes.extend(self.other_own.changes(self.other.slot));
+        let of = |slot: Slot, own: &Own, beside: &Own| {
+            let mut changes = package_changes(slot, &self.lacking(own, beside));
+            changes.extend(file_changes(slot, own));
+            changes
+        };
+        let mut changes = of(self.booted.slot, &self.booted_own, &self.other_own);
+        changes.extend(of(self.other.slot, &self.other_own, &self.booted_own));
         changes
     }
 
@@ -1145,7 +1187,7 @@ pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick>
         (None, Some(record)) if unsettled(record) => other.as_ref(),
         _ => None,
     };
-    let of = |slot: Slot, own: Option<&Versions>, beside: Option<&Versions>| -> Vec<Change> {
+    let of = |own: Option<&Versions>, beside: Option<&Versions>| -> Vec<PackageChange> {
         let Some(own) = own else {
             return Vec::new();
         };
@@ -1162,10 +1204,15 @@ pub(crate) fn quick(running: &Running, record: Option<&Record>) -> Result<Quick>
         if let Some(beside) = beside {
             packages.retain(|package| own.get(&package.name) != beside.get(&package.name));
         }
-        package_changes(slot, &packages)
+        packages
     };
-    let mut changes = of(running.booted, booted.as_ref(), other.as_ref());
-    changes.extend(of(running.other(), other.as_ref(), booted.as_ref()));
+    let mut ours = of(booted.as_ref(), other.as_ref());
+    let mut theirs = of(other.as_ref(), booted.as_ref());
+    if was.is_some() {
+        (ours, theirs) = (not_older(&ours, &theirs), not_older(&theirs, &ours));
+    }
+    let mut changes = package_changes(running.booted, &ours);
+    changes.extend(package_changes(running.other(), &theirs));
     if let Some(kept) = kept.filter(|_| half.is_none()) {
         changes.extend(kept.changes.changes.into_iter().filter(|c| c.by_hand));
     }

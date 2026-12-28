@@ -2,7 +2,8 @@
 //! what it had of its own.
 //!
 //! 1. Both roots are compared with the last copy. What both changed
-//!    differently is a clash, which `--take` answers.
+//!    differently is a clash, which `--take` answers. A program that both
+//!    only moved forward is none: the newer version is taken.
 //! 2. What the other root has of its own is saved in [`DIR`] (only root reads
 //!    it): the files, Recipe's receipt, and last `plan.json`, by rename.
 //! 3. The booted root is copied over the other one, without a boot entry.
@@ -88,6 +89,10 @@ pub struct CopyItem {
     /// `package:NAME` or `file:PATH`.
     pub id: String,
     pub fate: Fate,
+    /// The version of the other of the two roots, when both only moved this
+    /// program forward and this is the newer one, which is kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newer_than: Option<String>,
     #[serde(flatten)]
     pub change: Change,
 }
@@ -357,17 +362,23 @@ struct Sorted<'a> {
     /// Changes only the other root has.
     packages: Vec<&'a PackageChange>,
     files: Vec<&'a FileChange>,
+    /// Programs both roots only moved forward: name to the root with the newer
+    /// version, which is taken, and the older one.
+    newer: BTreeMap<&'a str, (Slot, String)>,
     /// Changed in both.
     package_clashes: Vec<PackageClash<'a>>,
     file_clashes: Vec<&'a FileChange>,
 }
 
-fn sort(checked: &Checked) -> Sorted<'_> {
+/// `taken` are the `--take` answers: one about a program whose newer version
+/// would be taken anyway makes it a clash with that answer.
+fn sort<'a>(checked: &'a Checked, taken: &BTreeMap<String, Slot>) -> Sorted<'a> {
     let (ours, theirs) = (&checked.booted_own, &checked.other_own);
     let mut sorted = Sorted {
         checked,
         packages: Vec::new(),
         files: Vec::new(),
+        newer: BTreeMap::new(),
         package_clashes: Vec::new(),
         file_clashes: Vec::new(),
     };
@@ -385,10 +396,26 @@ fn sort(checked: &Checked) -> Sorted<'_> {
         .map(|node| (node.path.as_slice(), node))
         .collect();
     for package in &theirs.packages {
-        let in_both = ours.packages.iter().any(|own| own.name == package.name);
+        let own = ours.packages.iter().find(|own| own.name == package.name);
         let given_up = in_the_way(checked, &booted, package);
-        if !in_both && given_up.is_empty() {
-            sorted.packages.push(package);
+        let newer = own
+            .filter(|_| checked.based && !taken.contains_key(&package_id(&package.name)))
+            .and_then(|own| {
+                let version = |of: &PackageChange| of.to.as_ref().map(|to| to.version.clone());
+                if package.is_older_than(own) {
+                    Some((checked.booted.slot, version(package)?))
+                } else if own.is_older_than(package) {
+                    Some((checked.other.slot, version(own)?))
+                } else {
+                    None
+                }
+            });
+        if given_up.is_empty() && (own.is_none() || newer.is_some()) {
+            let ours_is_newer = newer.as_ref().is_some_and(|(slot, _)| *slot == checked.booted.slot);
+            if !ours_is_newer {
+                sorted.packages.push(package);
+            }
+            sorted.newer.extend(newer.map(|newer| (package.name.as_str(), newer)));
         } else {
             sorted.package_clashes.push(PackageClash {
                 theirs: package,
@@ -439,6 +466,21 @@ fn part<'a>(
 }
 
 impl<'a> Sorted<'a> {
+    /// The other root has nothing that is put back or asked about.
+    fn is_empty(&self) -> bool {
+        self.packages.is_empty()
+            && self.files.is_empty()
+            && self.package_clashes.is_empty()
+            && self.file_clashes.is_empty()
+    }
+
+    /// The programs of the other root that give way to a newer version.
+    fn older(&self) -> impl Iterator<Item = String> + '_ {
+        let booted = self.checked.booted.slot;
+        let newer = self.newer.iter().filter(move |(_, (slot, _))| *slot == booted);
+        newer.map(|(name, _)| package_id(name))
+    }
+
     /// The clash about a program whose answer decides what is at `path`.
     fn given_up_with(&self, path: &[u8]) -> Option<&PackageClash<'a>> {
         self.package_clashes
@@ -498,9 +540,13 @@ impl<'a> Sorted<'a> {
         let (from, into) = (self.checked.booted.slot, self.checked.other.slot);
         let mut items = Vec::new();
         let mut add = |fate: Fate, change: Change| {
+            let newer = self.newer.get(change.name.as_str());
             items.push(CopyItem {
                 id: change_id(&change),
                 fate,
+                newer_than: newer
+                    .filter(|(slot, _)| change.kind == ChangeKind::Package && *slot == change.root)
+                    .map(|(_, older)| older.clone()),
                 change,
             });
         };
@@ -518,7 +564,10 @@ impl<'a> Sorted<'a> {
         let packages: Vec<PackageChange> = ours
             .packages
             .iter()
-            .filter(|package| !clashing.contains(package.name.as_str()))
+            .filter(|package| {
+                let name = package.name.as_str();
+                !clashing.contains(name) && self.newer.get(name).is_none_or(|(slot, _)| *slot == from)
+            })
             .cloned()
             .collect();
         let files = ours.by_hand().filter(|file| {
@@ -934,7 +983,7 @@ fn plan_of(running: &Running, look: &Look, taken: &BTreeMap<String, Slot>) -> Co
                 picked: taken.get(ROOT).copied(),
             });
         }
-        Look::Found(checked) => plan = sort(checked).plan(taken),
+        Look::Found(checked) => plan = sort(checked, taken).plan(taken),
     }
     plan
 }
@@ -962,6 +1011,8 @@ pub(crate) struct Prepared {
     seen: Option<Inventory>,
     /// The booted root's files as that look read them.
     looked: Option<Inventory>,
+    /// What the other root gives up when `saved` is none.
+    given_up: Vec<String>,
     /// The release that goes, in words.
     pub release: Option<String>,
 }
@@ -982,6 +1033,7 @@ pub(crate) fn prepare(running: &Running, options: &CopyOptions) -> Result<Prepar
         checked: None,
         seen: None,
         looked: None,
+        given_up: Vec::new(),
         release,
     };
     let checked = match look {
@@ -1003,12 +1055,13 @@ pub(crate) fn prepare(running: &Running, options: &CopyOptions) -> Result<Prepar
         Look::Nothing => return Ok(prepared),
         Look::Found(checked) => checked,
     };
-    let sorted = sort(&checked);
+    let sorted = sort(&checked, &taken);
     let plan = sorted.plan(&taken);
     require_answers(&plan, &taken)?;
     prepared.seen = Some(checked.other.files.clone());
     prepared.looked = Some(checked.booted.files.clone());
-    if checked.other_own.is_empty() {
+    if sorted.is_empty() {
+        prepared.given_up = sorted.older().collect();
         return Ok(prepared);
     }
     let (programs, files, given_up) = sorted.decide(&taken);
@@ -1027,8 +1080,18 @@ pub(crate) fn prepare(running: &Running, options: &CopyOptions) -> Result<Prepar
         put_back: ids(&|item| {
             item.fate == Fate::PutBack || (item.fate == Fate::Clash && theirs(item))
         }),
-        gone: ids(&|item| item.fate == Fate::Clash && !theirs(item)),
-        taken,
+        gone: ids(&|item| item.fate == Fate::Clash && !theirs(item))
+            .into_iter()
+            .chain(sorted.older())
+            .collect(),
+        // The versions taken by themselves too, for a run that is finished
+        // with one of them named.
+        taken: sorted
+            .newer
+            .iter()
+            .map(|(name, (slot, _))| (package_id(name), *slot))
+            .chain(taken.clone())
+            .collect(),
         programs,
         files,
         given_up,
@@ -1329,8 +1392,10 @@ pub(crate) fn fill(
     let release = prepared.release.clone();
     let seen = prepared.seen.take();
     let looked = prepared.looked.take();
+    let given_up = std::mem::take(&mut prepared.given_up);
     let Some(mut saved) = begin(running, prepared, run.events)? else {
         let (mut copied, fresh) = copy_locked(running, run, seen.as_ref(), looked.as_ref())?;
+        copied.given_up = given_up;
         copied.notes.extend(release);
         return Ok((copied, fresh, None));
     };
@@ -1634,6 +1699,10 @@ impl CopyItem {
             Fate::Same => "is in both",
             Fate::Clash => "both roots changed it",
         };
-        format!("{} ({fate})", self.change.line())
+        let newer = match &self.newer_than {
+            Some(older) => format!(", newer than {older} in root {}", self.change.root.other()),
+            None => String::new(),
+        };
+        format!("{} ({fate}{newer})", self.change.line())
     }
 }

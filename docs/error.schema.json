@@ -138,6 +138,13 @@
           "description": "The package, or the absolute path.",
           "type": "string"
         },
+        "newer_than": {
+          "description": "The version of the other of the two roots, when both only moved this\nprogram forward and this is the newer one, which is kept.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "paths": {
           "description": "The files of a `files` entry, and how many are not named.",
           "items": {

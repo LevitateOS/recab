@@ -115,7 +115,8 @@ written to the other root; then it says that they were not looked for since.
 - **A copy keeps both.** `recab copy` brings over what the booted root has and
   puts back what only the other root has. Where both changed the same thing
   differently nothing is written until you say which one stays:
-  `--take A package:kitty`. If it is cut off, run it again.
+  `--take A package:kitty`. Of a program both roots only updated, the newer
+  version stays without a question. If it is cut off, run it again.
 - **One warning.** `recab boot-other` says when the other root lacks something
   the booted one has, and lists it; `--older` starts it all the same.
 - **When recab cannot tell** what the other root has of its own (no copy was
@@ -230,6 +231,7 @@ cargo build --release -p recab
 | `src/base.rs`, `src/receipt.rs` | the last common state of both roots, Recipe's receipt |
 | `src/changes.rs` | which root changed what: `changes`, and what `status` says of it |
 | `src/copy.rs` | `copy`: what is kept, the clashes, putting it back |
+| `src/version.rs` | which of two versions is certainly the newer one |
 | `src/settings.rs` | the settings: status, hidden settings, saving before an update, `settings save`, `settings reset`, `settings restore` |
 | `src/time.rs` | times in files (UTC) and shown to a person (local) |
 | `src/ab.rs` | `status`, the plain copy, `boot-other`, `started`, `keep` |

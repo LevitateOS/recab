@@ -16,7 +16,7 @@ outside it is part of recab.
 2. "Copy the booted root to the other" is one action, at any time.
 3. The copy merges, as Git does: what the other root has of its own is kept.
    Only when both roots changed the same thing differently it asks which one
-   to keep.
+   to keep. Two versions of a program are no such thing: the newer one stays.
 4. There is one warning: when the other root is started and lacks changes of
    the booted one.
 5. recab tracks what was installed through Recipe and what was changed by
@@ -100,6 +100,18 @@ back: programs installed, updated or removed there, and files changed by hand.
   prints the plan (`docs/copy-plan.schema.json`): what is copied, put back and
   clashes, and for small text files everyone may read the lines that differ.
   File contents are never merged.
+- A program both roots only moved forward since the last copy (or that neither
+  had then) is no clash: the newer version is taken, whichever root has it. The
+  plan names it once, as the root with the newer version has it, with the older
+  one in `newer_than`. It stays a clash when one root removed it, when either
+  version is not newer than the one at the last copy, when the two have the same
+  version number, when their order is not certain, and when a file of it was
+  changed by hand in the booted root (REQ-11). The order is certain when the
+  first parts that differ are numbers at the same place (`2.0.9` before
+  `2.0.15`), or when one version goes on with `.` and a number (`1.2` before
+  `1.2.1`); not for `1.2` and `1.2-rc1`, letters, or a date beside a plain
+  version. The release (`base`) is not such a program. `--take` can still name
+  the program: then that root's version is taken.
 - When recab cannot tell what the other root has of its own, that is one clash
   with the ID `root`: there is no base (REQ-10) and the roots differ, the
   other root's receipt is gone or cannot be read, or a Recipe write into it did
@@ -334,7 +346,8 @@ ships; recab reads it at `/run/recab/booted/etc`.
   cannot be written it fails with class `backend_unavailable` (exit 20) and
   says how to pick the root in the boot menu.
 - The one warning: `boot-other` refuses (exit 21) when the other root lacks
-  changes the booted one has (REQ-10, after the full comparison). It lists them
+  changes the booted one has (REQ-10, after the full comparison). A program it
+  has in a newer version is none it lacks (REQ-10). It lists them
   and names `recab copy` and `--older`, which starts that root all the same.
   `--older` skips only this, and `--unchecked` does not cover it. The automatic
   way back and the boot menu never ask.
@@ -367,7 +380,8 @@ belongs to the root that has it.
   check lists it as changed by hand.
 - The relation is `same`, `ahead` (only the other root has changes),
   `behind` (only the booted root has), `both` or `unknown`. A change both
-  roots made alike is none.
+  roots made alike is none, and neither is the older version of a program both
+  only moved forward (REQ-5): the root beside it has the newer one.
 - A change is a program (by the receipts), the release (the entry `base`,
   with the programs it updated counted in it) or a file changed by hand. A
   file is not changed by hand when a program that changed explains it: it is

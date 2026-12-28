@@ -54,6 +54,7 @@ mod sync;
 mod target;
 mod time;
 mod update;
+mod version;
 mod written;
 
 use anyhow::Result;
