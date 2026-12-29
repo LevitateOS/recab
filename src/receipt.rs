@@ -28,8 +28,9 @@ const SELINUX: &[u8] = b"security.selinux";
 /// The recipes of the release's own packages, in every root.
 const RELEASE_RECIPES: &str = "usr/lib/recipe/system-recipes";
 
-/// The recipes of signed updates, as recupdate keeps them.
-const SIGNED_UPDATES: &str = "recupdate/app-updates";
+/// The recipes of signed updates: as Recipe keeps them, and as recupdate did
+/// before system release 1.4.
+const SIGNED_UPDATES: &[&str] = &["recipe/signed", "recupdate/app-updates"];
 
 /// Which version of a package a root holds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,11 +62,11 @@ impl Version {
 
     /// Made from a signed update of the program between releases.
     pub fn of_signed_update(&self) -> bool {
-        // In a folder per release.
+        // In a folder per list, or per release.
         Path::new(&self.recipe)
             .ancestors()
             .nth(2)
-            .is_some_and(|folder| folder.ends_with(SIGNED_UPDATES))
+            .is_some_and(|folder| SIGNED_UPDATES.iter().any(|kept| folder.ends_with(kept)))
     }
 }
 
