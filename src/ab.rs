@@ -19,8 +19,10 @@ use crate::inventory::{Inventory, Node};
 use crate::other::OTHER_MOUNT;
 use crate::changes::{Change, Relation, Unfinished};
 use crate::copy::Copied;
-use crate::other_record::{Holds, Overwrite, Writing};
+use crate::other_record::{Holds, NewRelease, OtherWrite, Overwrite, Record, Writing};
+use crate::proven::DidNotStart;
 use crate::settings::{SavePoint, Saved, SetAside};
+use crate::states::{BootedFacts, BootedState, OtherFacts, OtherState, Startup as StartupNow};
 use crate::sync::{SyncReport, Synchronization};
 use crate::target::{require_root, Target};
 use crate::written::Mark;
@@ -106,6 +108,12 @@ pub struct Status {
     pub booted: Slot,
     /// The other root: unlocked (read-write); changes go there.
     pub other: Slot,
+    /// The one state of the booted root, worked out from the facts below
+    /// (`docs/states.md`).
+    pub booted_state: BootedState,
+    /// The one state of the other root, worked out from the facts below
+    /// (`docs/states.md`).
+    pub other_state: OtherState,
     /// Where the other root is mounted; `None` when it is not mounted.
     pub other_mount: Option<String>,
     /// The other root has a boot entry whose files are on the ESP, so it
@@ -149,7 +157,8 @@ pub struct Status {
     /// the way forward.
     pub relation_note: Option<String>,
     /// What did not finish in the other root; `relation_note` says how to go
-    /// on. Status takes no lock, so it may also still be running.
+    /// on. Status takes no lock, so it may also still be running:
+    /// `other_write` says whether it is.
     pub unfinished: Option<Unfinished>,
     /// What the other root holds, as recorded.
     pub other_holds: Option<Holds>,
@@ -161,9 +170,14 @@ pub struct Status {
     /// read the other root.
     pub other_changed: bool,
     /// A Recipe write into the other root that began and was not recorded
-    /// as finished: still running, or interrupted (status takes no lock, so
-    /// it cannot tell which; a writer under the lock can).
+    /// as finished: still running, or interrupted (`other_write` says which).
     pub other_writing: Option<Writing>,
+    /// The copy, update or Recipe change that began writing into the other
+    /// root and was not recorded as finished, and whether it still runs.
+    pub other_write: Option<OtherWrite>,
+    /// The other root was started and did not start well, and has not started
+    /// well since: what failed, when, and how the computer went back.
+    pub other_did_not_start: Option<DidNotStart>,
     /// The booted root is the boot default ('recab keep' makes it that);
     /// `None` when the default is not known to this account.
     pub booted_is_default: Option<bool>,
@@ -187,15 +201,44 @@ pub struct Status {
 }
 
 pub fn status() -> Result<Status> {
-    status_of(&Running::read()?)
+    status_of(&Running::read()?, None)
 }
 
-pub(crate) fn status_of(running: &Running) -> Result<Status> {
+/// How often `status` looks again when the other root's record changed.
+const LOOKS: usize = 3;
+
+/// `unread`: why the other root could not be read just now, when a check tried.
+pub(crate) fn status_of(running: &Running, unread: Option<&str>) -> Result<Status> {
+    // No lock is taken, so a write can begin or end while the facts are read,
+    // and they would contradict each other. Its record changes before the first
+    // and after the last write; with the same record they are of one moment.
+    let mut record = crate::other_record::read(running)?;
+    for _ in 1..LOOKS {
+        let status = look(running, record.clone(), unread)?;
+        let after = crate::other_record::read(running)?;
+        if after == record {
+            return Ok(status);
+        }
+        record = after;
+    }
+    look(running, record, unread)
+}
+
+fn look(running: &Running, record: Option<Record>, unread: Option<&str>) -> Result<Status> {
     let settings = crate::settings::state(&running.target)?;
-    let record = crate::other_record::read(running)?;
+    let write = crate::other_record::under_way(running, record.as_ref());
+    let tried = crate::proven::did_not_start(running);
     let state = crate::proven::started_state(running);
     let health = crate::proven::cached_health(running);
-    let quick = crate::changes::quick(running, record.as_ref())?;
+    let mut quick = crate::changes::quick(running, record.as_ref())?;
+    if let Some(write) = &write {
+        quick.note = quick.note.map(|note| write.note(running.other(), &note));
+    }
+    if let Some(why) = unread {
+        quick.relation = Relation::Unknown;
+        quick.note = Some(why.to_string());
+        quick.by_hand_checked = false;
+    }
     let (boot_default, boot_files_read) = running.esp.default_for_everyone()?;
     let other_bootable = if boot_files_read {
         Some(running.esp.missing_boot_file(running.other())?.is_none())
@@ -210,10 +253,28 @@ pub(crate) fn status_of(running: &Running) -> Result<Status> {
         "none"
     }
     .to_string();
+    let booted_is_default = (other_bootable.is_some() || boot_default.is_some())
+        .then(|| boot_default == Some(running.booted));
+    let startup = state
+        .as_ref()
+        .map_or_else(|| "unknown".to_string(), |s| s.verdict.clone());
+    let other_healthy = health.as_ref().map(|h| h.healthy);
     Ok(Status {
         schema_version: STATUS_SCHEMA_VERSION,
         booted: running.booted,
         other: running.other(),
+        booted_state: crate::states::booted(BootedFacts {
+            startup: StartupNow::of(&startup),
+            is_default: booted_is_default,
+        }),
+        other_state: crate::states::other(OtherFacts {
+            write: write.as_ref(),
+            bootable: other_bootable,
+            healthy: other_healthy,
+            did_not_start: tried.as_ref(),
+            relation: quick.relation,
+            by_hand_checked: quick.by_hand_checked,
+        }),
         other_mount: running
             .other_mount()?
             .map(|point| point.display().to_string()),
@@ -236,13 +297,12 @@ pub(crate) fn status_of(running: &Running) -> Result<Status> {
         other_recorded: record.as_ref().map(|r| r.written.clone()),
         other_changed: record.as_ref().is_some_and(|r| r.changed_by_hand),
         other_writing: record.and_then(|r| r.writing),
-        booted_is_default: (other_bootable.is_some() || boot_default.is_some())
-            .then(|| boot_default == Some(running.booted)),
-        startup: state
-            .as_ref()
-            .map_or_else(|| "unknown".to_string(), |s| s.verdict.clone()),
+        other_write: write,
+        other_did_not_start: tried,
+        booted_is_default,
+        startup,
         new_failures: state.map(|s| s.new_failures).unwrap_or_default(),
-        other_healthy: health.as_ref().map(|h| h.healthy),
+        other_healthy,
         other_problems: health
             .as_ref()
             .map(|h| h.problems.clone())
@@ -258,7 +318,7 @@ fn say(quiet: bool, text: &str) {
 
 /// How [`copy_locked`] runs.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CopyRun {
+pub(crate) struct CopyRun<'a> {
     /// Create the other root's filesystem anew in any case.
     pub fresh: bool,
     pub quiet: bool,
@@ -266,6 +326,8 @@ pub(crate) struct CopyRun {
     pub events: bool,
     /// What the other root has of its own is saved, and put back after this.
     pub merge: bool,
+    /// The release an update puts into the root after this.
+    pub release: Option<&'a NewRelease>,
 }
 
 /// The other root right after a copy.
@@ -468,7 +530,7 @@ pub(crate) fn copy_locked(
         true => Overwrite::Merge,
         false => Overwrite::Copy,
     };
-    crate::other_record::begin_overwrite(running, how)?;
+    crate::other_record::begin_overwrite(running, how, run.release)?;
     running.esp.remove_entry(to)?;
     // From here root `to` has no boot entry: any failure leaves it
     // half-written and unbootable, with the booted root untouched.
@@ -985,6 +1047,10 @@ pub fn started(timeout: Duration) -> Result<Started> {
         step_back();
     }
     check_other_once(&running);
+    // How a root that did not start well is now, for later looks.
+    crate::proven::look_since(&running, || {
+        crate::other_record::current_fingerprint(&running)
+    });
     // A copy that finished and was cut off before it removed what it saved.
     // With a record that cannot be read, what was saved stays.
     let merging = match crate::other_record::read(&running) {

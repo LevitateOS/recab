@@ -667,6 +667,9 @@ fn print_status(status: &Status) {
         schema_version: _,
         booted,
         other,
+        booted_state,
+        // Said by `other_words`.
+        other_state: _,
         other_mount,
         other_bootable,
         boot_default,
@@ -688,6 +691,8 @@ fn print_status(status: &Status) {
         other_recorded,
         other_changed,
         other_writing,
+        other_write,
+        other_did_not_start,
         booted_is_default,
         startup,
         new_failures,
@@ -696,6 +701,8 @@ fn print_status(status: &Status) {
         other_notes,
         encryption,
     } = status;
+    println!("Root {booted}, in use: {}", booted_words(*booted_state, *booted, *boot_default));
+    println!("Root {other}, the other one: {}", other_words(status));
     println!("Booted root (locked, read-only): {booted}");
     match startup.as_str() {
         "starting" => println!(
@@ -767,15 +774,21 @@ fn print_status(status: &Status) {
         _ => println!("Root {other}: nothing recorded about what it holds"),
     }
     if let Some(writing) = other_writing {
-        // status takes no lock, so it cannot tell a running write from an
-        // interrupted one; the next writer, under the lock, can.
+        let how = match other_write.as_ref().and_then(|write| write.running) {
+            Some(true) => "is still running",
+            Some(false) => "was interrupted; what it wrote stays, and running the same command again finishes it",
+            None => "is not recorded as finished: it is still running, or it was interrupted; what it wrote stays, and running the same command again finishes it",
+        };
         println!(
-            "A Recipe write (process {}) into root {other} began at {} and is not recorded as finished: it is still running, or it was interrupted; what it wrote stays, and running the same command again finishes it.",
+            "A Recipe write (process {}) into root {other} began at {} and {how}.",
             writing.pid, writing.since
         );
         if let Some(by) = &writing.by {
             println!("  The write: {by}");
         }
+    }
+    if let Some(tried) = other_did_not_start {
+        println!("{}", did_not_start_text(tried, *other));
     }
     match other_healthy {
         Some(true) => println!("Root {other}: checked at this boot, no problem found"),
@@ -877,6 +890,79 @@ fn print_status(status: &Status) {
     for request in settings_requests {
         println!("At the next boot: {request}");
     }
+}
+
+/// The words under the letter of the booted root (`docs/states.md`).
+fn booted_words(
+    state: recab::BootedState,
+    booted: recab::Slot,
+    default: Option<recab::Slot>,
+) -> String {
+    let next = |start: &str| match default {
+        Some(slot) if slot != booted => format!("{start} root {slot}"),
+        _ => format!("{start} what this computer starts by default"),
+    };
+    match state {
+        recab::BootedState::Restarting => next("Going back to"),
+        recab::BootedState::Starting => "Still starting".to_string(),
+        recab::BootedState::HeldBack => "Not everything started".to_string(),
+        recab::BootedState::NotKept => match default {
+            Some(_) => next("The next start uses"),
+            None => "Neither root is started by default".to_string(),
+        },
+        recab::BootedState::Unknown | recab::BootedState::Kept => {
+            "You are using this one".to_string()
+        }
+    }
+}
+
+/// The words under the letter of the other root (`docs/states.md`).
+fn other_words(status: &Status) -> String {
+    let changes = |slot: recab::Slot| {
+        let own = status.changes.iter().filter(|change| change.root == slot);
+        match own.count() {
+            1 => "1 change".to_string(),
+            count => format!("{count} changes"),
+        }
+    };
+    let cut_off = || match status.other_write.as_ref().and_then(|write| write.running) {
+        Some(_) => "Not finished".to_string(),
+        None => "Not finished, or still being written".to_string(),
+    };
+    match status.other_state {
+        recab::OtherState::BeingWritten => "Being written".to_string(),
+        recab::OtherState::CopyCutOff | recab::OtherState::ChangeCutOff => cut_off(),
+        recab::OtherState::CannotStart => "Cannot be started".to_string(),
+        recab::OtherState::ShouldNotStart => "Should not be started".to_string(),
+        recab::OtherState::DidNotStart => "Did not start well".to_string(),
+        recab::OtherState::NotComparable => "Not compared".to_string(),
+        recab::OtherState::BothChanged => format!("{} of its own", changes(status.other)),
+        recab::OtherState::Ahead => changes(status.other),
+        recab::OtherState::Behind => format!("Missing {}", changes(status.booted)),
+        recab::OtherState::SameNotChecked => "Not looked for changes by hand".to_string(),
+        recab::OtherState::Same => "No changes".to_string(),
+    }
+}
+
+fn did_not_start_text(tried: &recab::DidNotStart, other: recab::Slot) -> String {
+    let failed = match tried.failures.as_slice() {
+        [] => String::new(),
+        failures => format!(" ({})", failures.join(", ")),
+    };
+    let back = match tried.back_to {
+        Some(slot) => format!("root {slot}"),
+        None => "what it starts by default".to_string(),
+    };
+    let how = match tried.how.as_str() {
+        "restarted" => format!("its start did not finish{failed}, and the computer restarted into {back}"),
+        _ => format!("something failed{failed}, and the computer went back to {back} at the next start"),
+    };
+    let since = if tried.changed_since {
+        " Something was written into it after that."
+    } else {
+        ""
+    };
+    format!("Root {other} did not start well at {}: {how}.{since}", tried.found_at)
 }
 
 fn relation_text(relation: recab::Relation, booted: recab::Slot, other: recab::Slot) -> String {

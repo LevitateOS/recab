@@ -1,8 +1,8 @@
 # recab Requirements
 
-**Version:** 2.0.0
+**Version:** 2.1.0
 
-**Last Updated:** 2026-12-27
+**Last Updated:** 2026-12-29
 
 recab manages the two root filesystems of an A/B installation of LevitateOS,
 EmberOS and AcornOS: root A and root B, two ext4 partitions. `/var` is a third,
@@ -531,11 +531,46 @@ belongs to the root that has it.
   refused); the header and its keyslots stay. Its fstab names it by its
   mapping.
 
+**REQ-12. `recab status` names one state of each root.** `booted_state` and
+`other_state` are one word each, from the tables in `docs/states.md`: the
+first row that fits. Every front end shows these and combines no facts of its
+own.
+- `booted_state`: `restarting`, `starting`, `held_back`, `not_kept`, `unknown`
+  or `kept`. The boot default is always `kept`, also while it starts: the
+  others are about a root that is not the default, or, for an account that
+  cannot read the default, about what `startup` says.
+- `other_state`: `being_written`, `copy_cut_off`, `change_cut_off`,
+  `cannot_start`, `should_not_start`, `did_not_start`, `not_comparable`,
+  `both_changed`, `ahead`, `behind`, `same_not_checked` or `same`.
+- They are worked out at every call from the facts in the same answer, and
+  saved nowhere. When the other root's record changes while `status` reads,
+  it reads again, at most twice, so that the facts are of one moment.
+- They refuse nothing, ask nothing and start nothing.
+- `other_write` is the copy, update or Recipe change that began writing into
+  the other root and is not recorded as finished: `what`, `since`, `by`, for an
+  update the `release`, and `running`. `status` takes no lock. The writer's
+  process is in `other.json` with its number, its start in the kernel's count
+  and the boot id; it is `running: true` only while that very process runs.
+  `running` is null, and nothing says it was cut off, when that cannot be
+  told: the account may not see the process, it is another process namespace,
+  or a recab before 0.5.0 wrote the record. The state is then `copy_cut_off`
+  or `change_cut_off`.
+- `other_did_not_start` is the last start of the other root that did not go
+  well (`fell-back.json`): `found_at`, `failures`, `how`, `back_to` and
+  `changed_since`. It is gone when that root has started well since, or was
+  kept. The state is `did_not_start` while `changed_since` is false.
+- `changed_since` follows from the order of the writes, never from a clock.
+  Every copy, update and Recipe change notes it when it begins. A change by
+  hand is noted when recab looks: `started` notes the other root's
+  fingerprint after a start that went back, and later starts and every full
+  comparison (REQ-10) compare with it. `fell-back.json` itself is not changed
+  for this: others read it as news.
+
 ## 2. Commands
 
 | Command | What it does |
 |---|---|
-| `recab status [--json]` | The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick, this boot's startup verdict and the other root's cached checks. `encryption` is `luks2` on an encrypted install, else `none`. It answers for every account. The boot files are readable by root alone: for another account `other_bootable` is null, `boot_default` is the root the firmware's `LoaderEntryDefault` names (set as default; whether it can start is not checked) or null when that does not say, and `booted_is_default` is null when `boot_default` is unknown. |
+| `recab status [--json]` | The state of each root (REQ-12), which its text begins with. The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick, this boot's startup verdict and the other root's cached checks. `encryption` is `luks2` on an encrypted install, else `none`. It answers for every account. The boot files are readable by root alone: for another account `other_bootable` is null, `boot_default` is the root the firmware's `LoaderEntryDefault` names (set as default; whether it can start is not checked) or null when that does not say, and `booted_is_default` is null when `boot_default` is unknown. |
 | `recab changes` | REQ-10: what each root has of its own since the last copy, files changed by hand included; reads only. |
 | `recab copy [--dry-run] [--take A\|B ID]... [--fresh]` | REQ-5: copy the booted root to the other one, which keeps its own changes. `--fresh`: a clean copy that keeps none. |
 | `recab update [--take A\|B ID]... [--reinstall] [--fresh] [--allow-initramfs-without-unlock]` | REQ-7. |
@@ -622,7 +657,9 @@ started the change asked it to stop).
     (REQ-11) from before the first write until the
     root is whole, absent otherwise; and `writing`: `{"pid": N, "since": "<RFC 3339>",
     "by": "<command>"}` while a Recipe write runs, absent otherwise; set by `other-check`,
-    cleared by `other-written`, `copy`, `update` and `started`; `recorded`:
+    cleared by `other-written`, `copy`, `update` and `started`; `writer` and
+    `overwriter`: the process behind `writing` and `overwriting`, the second
+    with when it began and an update's release (REQ-12); `recorded`:
     `written` again, which an older recab does not change; and `as_copied`
     (REQ-10), absent when false). Written by recab only, under its lock, by rename, and
     read back after writing; fields it does not know are kept. The
@@ -646,6 +683,10 @@ started the change asked it to stop).
     `found_at`, `failures`: the new failures, or for `restarted` what had
     failed or was still starting, empty when none). Written by
     `started`, removed by `keep` (REQ-6), under the lock.
+  - `/var/lib/recab/fell-back-since.json` (0644): what became of that root
+    after it (REQ-12): `schema_version`, `boot_id` (the one in
+    `fell-back.json`; with another one it says nothing), `changed`,
+    `started_well` and `fingerprint`. Written under the lock.
   - `/var/lib/recab/etc/`: the settings (REQ-8): `upper/` and `work/` (the
     overlay's), `set-aside/<boot id>/` (what a boot moved out of the upper,
     listed in `.recab-moved`), `before-<serial>/` (saved by `update`),

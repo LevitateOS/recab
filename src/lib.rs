@@ -44,11 +44,13 @@ mod other;
 mod other_record;
 mod package;
 mod passphrase;
+mod process;
 mod proven;
 mod receipt;
 mod runtime;
 mod settings;
 mod slot_b;
+mod states;
 pub mod stop;
 mod sync;
 mod target;
@@ -85,7 +87,9 @@ pub use init_system::{Health, Startup, STARTUP_TIMEOUT_SECS};
 pub use installation::{installation_file, verify as verify_installation, VerifiedInstallation};
 pub use luks::DISK_KEY_REL;
 pub use other::OTHER_MOUNT;
-pub use other_record::{other_check, other_written, Holds, OtherRecorded, Writing};
+pub use other_record::{
+    other_check, other_written, Holds, NewRelease, OtherRecorded, OtherWrite, WriteKind, Writing,
+};
 pub use package::{started_service_link, RECAB_BIN};
 pub use passphrase::passphrase;
 pub use settings::{
@@ -93,7 +97,8 @@ pub use settings::{
     HiddenSetting, SavePoint, Saved, SetAside, SettingsRequests, SettingsSaved,
 };
 pub use sync::SyncReport;
-pub use proven::OtherHealth;
+pub use proven::{DidNotStart, OtherHealth};
+pub use states::{BootedState, OtherState};
 pub use update::{update, Reporter, UpdateLine, UpdateOptions, Updated};
 
 /// Root identifier (A/B). Its one spelling (`A`, `B`) is used by the CLI

@@ -1,5 +1,5 @@
 //! Whether the booted root is proven, and what recab knows about this boot
-//! and the other root, in four small files:
+//! and the other root, in five small files:
 //!
 //! - `/run/recab/started.json`: this boot's startup verdict, written by
 //!   `recab started` (`starting` when it begins, then `default`,
@@ -13,6 +13,11 @@
 //!   and the machine went, or goes at the next start, back to the default.
 //!   Written by `recab started`; `recab keep` removes it when it keeps the
 //!   root it names, in the same start.
+//! - `/var/lib/recab/fell-back-since.json`: what became of that root after
+//!   it. It belongs to the start it names by its boot id, so no clock is
+//!   compared: every write into the root is noted here when it begins, and so
+//!   is a start of it that went well. recmcp reads `fell-back.json` as news,
+//!   so that file is left as it was written.
 //! - `/run/recab/other-health.json`: the other root's checks, run under the
 //!   lock by `boot-other`, update step 5 and `started` (once per boot), and
 //!   removed when a write into the other root begins. `status` only reads it.
@@ -30,6 +35,7 @@ const STARTED_FILE: &str = "/run/recab/started.json";
 const HEALTH_FILE: &str = "/run/recab/other-health.json";
 const LAST_GOOD: &str = "last-good.json";
 const FELL_BACK: &str = "fell-back.json";
+const FELL_BACK_SINCE: &str = "fell-back-since.json";
 /// Seconds `e2fsck -n` may take on the other root before its state counts
 /// as unknown.
 const OTHER_FSCK_SECS: u64 = 30;
@@ -116,7 +122,9 @@ pub(crate) fn last_good(running: &Running) -> Option<LastGood> {
 
 /// Record the booted root's start as the last good one (the caller holds
 /// the lock): its failed services are the norm later trials are judged by.
+/// What an earlier start of it did is over.
 pub(crate) fn write_last_good(running: &Running, init: &str, failed: &[String]) -> Result<()> {
+    note_since(running, running.booted, |since| since.started_well = true);
     write_json(
         &last_good_path(running),
         &LastGood {
@@ -183,6 +191,108 @@ pub(crate) fn forget_fell_back(running: &Running) -> Result<()> {
     std::fs::remove_file(&path)
         .and_then(|()| std::fs::File::open(&running.target.state_dir)?.sync_all())
         .with_context(|| format!("removing '{}'", path.display()))
+}
+
+/// `/var/lib/recab/fell-back-since.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Since {
+    schema_version: u32,
+    /// The start that [`FellBack`] tells of. With another one, this says
+    /// nothing.
+    boot_id: String,
+    /// Something was written into the root after it.
+    changed: bool,
+    /// The root started well after it.
+    started_well: bool,
+    /// The root as it was when it was first looked at after it. While it was
+    /// tried it was locked.
+    fingerprint: Option<String>,
+}
+
+/// The last start that did not go well, when it was of `root`, and what
+/// became of that root since.
+fn tried(running: &Running, root: Slot) -> Option<(FellBack, Since)> {
+    let fell = read_json::<FellBack>(&fell_back_path(running)).filter(|f| f.root == root)?;
+    let since = read_json::<Since>(&running.target.state_dir.join(FELL_BACK_SINCE))
+        .filter(|since| since.boot_id == fell.boot_id)
+        .unwrap_or_else(|| Since {
+            schema_version: 1,
+            boot_id: fell.boot_id.clone(),
+            ..Since::default()
+        });
+    Some((fell, since))
+}
+
+/// Change what is noted, when the last start that did not go well was of
+/// `root` (the caller holds the lock). It only says what happened, so a
+/// failure stops nothing.
+fn note_since(running: &Running, root: Slot, change: impl FnOnce(&mut Since)) {
+    let Some((_, before)) = tried(running, root) else {
+        return;
+    };
+    let mut after = before.clone();
+    change(&mut after);
+    if after == before {
+        return;
+    }
+    if let Err(err) = write_json(&running.target.state_dir.join(FELL_BACK_SINCE), &after) {
+        crate::stop::emit(&format!("recab: warning: {err:#}"));
+    }
+}
+
+/// A write into the other root begins (the caller holds the lock).
+pub(crate) fn note_write(running: &Running) {
+    note_since(running, running.other(), |since| since.changed = true);
+}
+
+/// Look whether the other root, which did not start well, was changed by hand
+/// since (the caller holds the lock). The first look after that start is what
+/// later ones compare with. `print` reads its fingerprint; it is asked only
+/// when that matters.
+pub(crate) fn look_since(running: &Running, print: impl FnOnce() -> Result<Option<String>>) {
+    note_since(running, running.other(), |since| {
+        if since.changed || since.started_well {
+            return;
+        }
+        match print() {
+            Ok(None) => {}
+            Ok(now) if since.fingerprint.is_none() => since.fingerprint = now,
+            Ok(now) => since.changed = now != since.fingerprint,
+            Err(err) => crate::stop::emit(&format!("recab: warning: {err:#}")),
+        }
+    });
+}
+
+/// The other root was started, did not start well, and has not started well
+/// since.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DidNotStart {
+    /// When that was found (RFC 3339, UTC).
+    pub found_at: String,
+    /// What failed there and not on the root it went back to. When the start
+    /// did not finish: what had failed, or was still starting. Can be empty.
+    pub failures: Vec<String>,
+    /// How the computer went back: `restarted` at once, because the start did
+    /// not finish, or at the `next_start`, because something failed.
+    pub how: String,
+    /// The root it went back to; `None` when no root was the boot default.
+    pub back_to: Option<Slot>,
+    /// Something was written into the root after it, so the next start may go
+    /// another way: by a copy, an update or Recipe, or by hand as far as recab
+    /// looked.
+    pub changed_since: bool,
+}
+
+pub(crate) fn did_not_start(running: &Running) -> Option<DidNotStart> {
+    let (fell, since) = tried(running, running.other())?;
+    (!since.started_well).then_some(DidNotStart {
+        found_at: fell.found_at,
+        failures: fell.failures,
+        how: fell.how,
+        back_to: fell.back_to,
+        changed_since: since.changed,
+    })
 }
 
 /// What failed at this start that did not fail at the last good start of

@@ -1012,6 +1012,9 @@ pub(crate) fn check_at(
     if !checked.based {
         checked.no_base = no_base(running)?;
     }
+    crate::proven::look_since(running, || {
+        crate::other_record::fingerprint(&point).map(Some)
+    });
     checked.mounted = mounted;
     keep(running, base.as_ref(), &checked.answer(), mark);
     step(events, "compare", "done");
@@ -1064,12 +1067,7 @@ pub fn changes(events: bool) -> Result<ChangesAnswer> {
             }
         }
     };
-    let mut status = crate::ab::status_of(&running)?;
-    if no_mount.is_some() {
-        status.relation = Relation::Unknown;
-        status.relation_note = no_mount;
-        status.by_hand_checked = false;
-    }
+    let status = crate::ab::status_of(&running, no_mount.as_deref())?;
     let by_hand_checked = found.is_some();
     let found = found.unwrap_or_else(|| Changes {
         schema_version: CHANGES_SCHEMA_VERSION,

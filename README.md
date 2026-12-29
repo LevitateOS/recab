@@ -52,7 +52,7 @@ away and makes B exactly A again.
 ## Using it
 
 ```sh
-recab status          # which root is booted, the other one, what boots next
+recab status          # the state of both roots, and what boots next
 recab changes         # what each root has that the other lacks, hand changes included
 recab copy            # copy the booted root to the other, which keeps its own changes
 recab copy --dry-run  # only say what that would do
@@ -198,7 +198,7 @@ cargo build --release -p recab
 | | |
 |---|---|
 | `/var/lib/recab/installation.json` | the partitions of root A and root B |
-| `/var/lib/recab/other.json` | what the other root holds (copy, update, previous), its fingerprint, `writing` while a Recipe write runs, and `overwriting` while a copy is unfinished |
+| `/var/lib/recab/other.json` | what the other root holds (copy, update, previous), its fingerprint, `writing` while a Recipe write runs, and `overwriting` while a copy is unfinished, each with its process |
 | `/var/lib/recab/base.json`, `base-<id>.json.zst` | what both roots were at the last copy; the second is for root only |
 | `/var/lib/recab/combine/` | what an unfinished copy saved of the other root |
 | `/var/lib/recab/etc/` | the settings: `upper/`, `work/`, `set-aside/`, `before-<serial>/`, `saved-<UTC time>/`, `requests` |
@@ -211,6 +211,7 @@ cargo build --release -p recab
 | `/run/recab/changes.json` | the last full comparison of this boot (status reads it) |
 | `/var/lib/recab/last-good.json` | the failed services of the default root's last good start |
 | `/var/lib/recab/fell-back.json` | the last time a root did not start well and the machine went back to the default |
+| `/var/lib/recab/fell-back-since.json` | whether that root was changed, or started well, after it |
 | `/usr/lib/recab/immutable` (each root) | root marker, three fields: `<A\|B> PARTUUID=<var> PARTUUID=<other root>` |
 | ESP `loader/entries/<id>-a.conf`, `<id>-b.conf` | the entry of each root, the same apart from the root and the trial option `rd.emergency=reboot` on the non-default root |
 | ESP `EFI/<id>/` | systemd-boot and its previous copy, owned by recboot (`tools/recboot`) |
@@ -236,6 +237,7 @@ cargo build --release -p recab
 | `src/time.rs` | times in files (UTC) and shown to a person (local) |
 | `src/ab.rs` | `status`, the plain copy, `boot-other`, `started`, `keep` |
 | `src/proven.rs` | `started.json`, `last-good.json`, `fell-back.json`, the other root's checks |
+| `src/states.rs`, `src/process.rs` | the one state of each root ([docs/states.md](docs/states.md)), whether a writer still runs |
 | `src/slot_b.rs` | `init`'s check that root B is root B of this install |
 | `src/update.rs` | `update` |
 | `src/installation.rs`, `src/init.rs` | the installation record, `init`, `verify-installation` |

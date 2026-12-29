@@ -56,7 +56,7 @@ use crate::copy::CopyOptions;
 use crate::entry::{INITRD_FILE, KERNEL_FILE};
 use crate::error::{classified, error_class, or_class, refuse, ErrorClass};
 use crate::other::OTHER_MOUNT;
-use crate::other_record::Holds;
+use crate::other_record::{Holds, NewRelease};
 use crate::settings::HiddenSetting;
 use crate::target::{require_root, LOCK_FD_ENV};
 use crate::Slot;
@@ -832,9 +832,14 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
     crate::stop::check()?;
     // Looked at again: the download may have taken long.
     let prepared = crate::copy::prepare(&running, &options.copy)?;
+    let release = NewRelease {
+        version: fetched.version.clone(),
+        serial: fetched.serial,
+    };
     let how = CopyRun {
         fresh: options.copy.fresh,
         quiet: report.json,
+        release: Some(&release),
         ..CopyRun::default()
     };
     let (_, _, mut merge) = crate::copy::fill(&running, &lock, prepared, how)?;

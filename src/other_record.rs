@@ -28,6 +28,10 @@
 //!   puts back what the root had of its own): set before the first write, gone with the record of the
 //!   finished root. While it is there the root is half-written: `other-written`
 //!   and `started` keep it.
+//! - `writer` and `overwriter`: the process behind `writing` and behind
+//!   `overwriting` ([`Process`]), for [`under_way`]: `status` takes no lock and
+//!   still tells a write that goes on from one that was cut off. `overwriter`
+//!   also has when it began and the release, for an update.
 //!
 //! - `recorded`: `written` again, by every recab that keeps a base. A recab
 //!   before 0.4.0 changes only `written`, which tells its records apart.
@@ -48,6 +52,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ab::Running;
 use crate::error::refuse;
+use crate::process::Process;
 use crate::target::require_root;
 use crate::Slot;
 
@@ -121,6 +126,35 @@ pub(crate) enum Overwrite {
     Merge,
 }
 
+/// A release on its way into the other root.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewRelease {
+    pub version: String,
+    pub serial: u64,
+}
+
+/// Who overwrites the other root (`other.json` `overwriter`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Overwriter {
+    process: Option<Process>,
+    since: String,
+    /// Set by `recab update`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<NewRelease>,
+}
+
+impl Overwriter {
+    /// This process, from now.
+    fn begin(running: &Running, release: Option<&NewRelease>) -> Self {
+        Overwriter {
+            process: Process::of(&running.target.proc_dir, std::process::id()),
+            since: crate::time::now(),
+            release: release.cloned(),
+        }
+    }
+}
+
 /// `/var/lib/recab/other.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Record {
@@ -140,6 +174,12 @@ pub(crate) struct Record {
     /// The root is half-written: an overwrite began and did not finish.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overwriting: Option<Overwrite>,
+    /// The process that `writing` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<Process>,
+    /// Who overwrites it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overwriter: Option<Overwriter>,
     /// `written`, from a recab that keeps a base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded: Option<String>,
@@ -208,6 +248,8 @@ pub(crate) fn record(
         changed_by_hand,
         writing: None,
         overwriting: None,
+        writer: None,
+        overwriter: None,
         as_copied: false,
         rest: before.map(|b| b.rest.clone()).unwrap_or_default(),
     }
@@ -260,15 +302,35 @@ fn write_with_mark(
 /// Mark the other root as being overwritten (the caller holds the lock):
 /// `holds`, the fingerprint, `writing` and the hand-change flag are cleared. A
 /// run that stops from here leaves the root half-written, without a boot
-/// entry. A plain copy also removes what an unfinished one saved.
-pub(crate) fn begin_overwrite(running: &Running, how: Overwrite) -> Result<()> {
+/// entry. A plain copy also removes what an unfinished one saved. `release`: what
+/// an update puts into it.
+pub(crate) fn begin_overwrite(
+    running: &Running,
+    how: Overwrite,
+    release: Option<&NewRelease>,
+) -> Result<()> {
     let before = read(running)?;
     let mut after = record(running, before.as_ref(), None, None, None, false);
     after.overwriting = Some(how);
+    after.overwriter = Some(Overwriter::begin(running, release));
     write(running, &after, None)?;
+    crate::proven::note_write(running);
     if how == Overwrite::Copy {
         crate::copy::forget(running)?;
     }
+    Ok(())
+}
+
+/// This process goes on with a cut-off copy whose files are in the other root
+/// already (the caller holds the lock).
+pub(crate) fn go_on_overwriting(running: &Running, release: Option<&NewRelease>) -> Result<()> {
+    crate::proven::forget_health();
+    let Some(mut record) = read(running)? else {
+        return Ok(());
+    };
+    record.overwriter = Some(Overwriter::begin(running, release));
+    write(running, &record, None)?;
+    crate::proven::note_write(running);
     Ok(())
 }
 
@@ -317,6 +379,7 @@ pub(crate) fn record_previous(running: &Running) -> Result<()> {
     after.overwriting = before.as_ref().and_then(|r| r.overwriting);
     if after.overwriting.is_some() {
         after.holds = None;
+        after.overwriter = before.as_ref().and_then(|r| r.overwriter.clone());
     }
     after.as_copied = after.overwriting.is_none()
         && matches!((copied, seen), (Some(copied), Some(seen)) if seen.newest < copied);
@@ -358,6 +421,102 @@ fn copied_after(running: &Running) -> Result<Option<(i64, i64)>> {
         .then_some(moment))
 }
 
+/// What writes, or wrote, into the other root.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteKind {
+    /// `recab copy` (or a copy or update by a recab before 0.5.0).
+    Copy,
+    /// `recab update`.
+    Update,
+    /// A system change by Recipe.
+    Recipe,
+}
+
+/// A write into the other root that is not recorded as finished.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OtherWrite {
+    pub what: WriteKind,
+    /// `true`: the process that writes still runs. `false`: it is gone, so the
+    /// write was cut off. `None`: that cannot be told here.
+    pub running: Option<bool>,
+    /// When it began (RFC 3339, UTC), when known.
+    pub since: Option<String>,
+    /// The command of a Recipe change, when known.
+    pub by: Option<String>,
+    /// The release an update puts into it.
+    pub release: Option<NewRelease>,
+}
+
+/// The write into the other root that `record` does not know as finished.
+/// Every account can ask.
+pub(crate) fn under_way(running: &Running, record: Option<&Record>) -> Option<OtherWrite> {
+    let record = record?;
+    let runs = |process: Option<&Process>| process?.running(&running.target.proc_dir);
+    let recipe = record.writing.as_ref().map(|writing| {
+        let writer = record.writer.as_ref().filter(|w| w.pid == writing.pid);
+        (writing, runs(writer))
+    });
+    if record.overwriting.is_some() {
+        let own = record.overwriter.as_ref();
+        // The Recipe a copy runs goes on writing when that recab is killed.
+        let running = match (runs(own.and_then(|o| o.process.as_ref())), &recipe) {
+            (Some(true), _) | (_, Some((_, Some(true)))) => Some(true),
+            (None, _) | (_, Some((_, None))) => None,
+            (Some(false), _) => Some(false),
+        };
+        let release = own.and_then(|o| o.release.clone());
+        return Some(OtherWrite {
+            what: match release {
+                Some(_) => WriteKind::Update,
+                None => WriteKind::Copy,
+            },
+            running,
+            since: own.map(|o| o.since.clone()),
+            by: None,
+            release,
+        });
+    }
+    let (writing, running) = recipe?;
+    Some(OtherWrite {
+        what: WriteKind::Recipe,
+        running,
+        since: Some(writing.since.clone()),
+        by: writing.by.clone(),
+        release: None,
+    })
+}
+
+impl OtherWrite {
+    /// What to say of it: `cut_off`, unless the write goes on or that cannot
+    /// be told.
+    pub(crate) fn note(&self, other: Slot, cut_off: &str) -> String {
+        match self.running {
+            Some(false) => cut_off.to_string(),
+            None => format!(
+                "recab cannot tell here whether the write into root {other} is still going on. If it is not: {cut_off}"
+            ),
+            Some(true) => {
+                let what = match (self.what, &self.release, &self.by) {
+                    (WriteKind::Update, Some(release), _) => {
+                        format!("Release {} is being put into root {other}", release.version)
+                    }
+                    (WriteKind::Copy | WriteKind::Update, _, _) => {
+                        format!("Root {other} is being made a copy")
+                    }
+                    (WriteKind::Recipe, _, Some(by)) => {
+                        format!("Root {other} is being changed ('{by}')")
+                    }
+                    (WriteKind::Recipe, _, None) => format!("Root {other} is being changed"),
+                };
+                format!("{what}. What it holds can be told when that is done.")
+            }
+        }
+    }
+}
+
 /// Record that process `pid` begins writing into the other root (the
 /// caller holds the lock): the record `before` with `writing` set, or, with
 /// no record, one that holds nothing recorded. The time the root was last
@@ -373,7 +532,9 @@ pub(crate) fn set_writing(
         None => record(running, None, None, None, None, false),
     };
     after.writing = Some(Writing::begin(pid, by));
+    after.writer = Process::of(&running.target.proc_dir, pid);
     write(running, &after, None)?;
+    crate::proven::note_write(running);
     Ok(after)
 }
 
@@ -622,6 +783,7 @@ pub fn other_written() -> Result<OtherRecorded> {
     );
     // Recipe also writes for a copy or a release that is not finished.
     after.overwriting = before.as_ref().and_then(|r| r.overwriting);
+    after.overwriter = before.and_then(|r| r.overwriter);
     write_with_mark(&running, &after, Some(&point), mark.as_ref())?;
     Ok(recorded(&running, Some(&after), None))
 }

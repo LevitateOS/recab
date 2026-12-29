@@ -1210,6 +1210,7 @@ pub fn copy(options: &CopyOptions, quiet: bool, events: bool) -> Result<Copied> 
         quiet,
         events,
         merge: false,
+        release: None,
     };
     let (copied, fresh, merge) = fill(&running, &lock, prepared, run)?;
 
@@ -1515,11 +1516,14 @@ fn put_back(
         copied = copy_locked(running, CopyRun { merge: true, ..run }, seen, looked)?.0;
         saved.copied = true;
         store(&folder, saved)?;
-    } else if running.other_mount()?.is_none() {
-        let device = crate::other::device(running.record.uuid(saved.into))?;
-        let device = crate::luks::open_other(&device, &format!("root {}", saved.into))?;
-        crate::other::unlock(&device)?;
-        crate::other::mount(&device, point)?;
+    } else {
+        crate::other_record::go_on_overwriting(running, run.release)?;
+        if running.other_mount()?.is_none() {
+            let device = crate::other::device(running.record.uuid(saved.into))?;
+            let device = crate::luks::open_other(&device, &format!("root {}", saved.into))?;
+            crate::other::unlock(&device)?;
+            crate::other::mount(&device, point)?;
+        }
     }
     crate::stop::check()?;
     if saved.programs_done {
