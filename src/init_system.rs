@@ -626,9 +626,19 @@ fn local_mount_missing(target: &Target) -> Result<bool> {
         if !point.is_absolute() {
             return false;
         }
-        // The mount table names where a link points.
-        let point = std::fs::canonicalize(&point).unwrap_or(point);
-        !table.iter().any(|mount| mount.mount_point == point)
+        // The mount table names where a link points; resolve relative to target.root
+        // so non-"/" targets are checked accurately.
+        let resolved = if target.root == Path::new("/") {
+            std::fs::canonicalize(&point).unwrap_or(point)
+        } else {
+            let rel = point.strip_prefix("/").unwrap_or(&point);
+            let joined = target.root.join(rel);
+            std::fs::canonicalize(&joined)
+                .ok()
+                .and_then(|p| p.strip_prefix(&target.root).ok().map(|r| Path::new("/").join(r)))
+                .unwrap_or(point)
+        };
+        !table.iter().any(|mount| mount.mount_point == resolved)
     }))
 }
 

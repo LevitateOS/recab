@@ -20,8 +20,9 @@ run_started() {
     fi
     "@RECAB@" started &
     started_pid=$!
-    # Stopping the service also stops recab.
-    trap 'kill "$started_pid" 2>/dev/null || :; wait "$started_pid" || :; exit 1' HUP INT TERM
+    # Stopping the service (e.g. during shutdown) cleanly stops recab and
+    # marks the service inactive rather than failed.
+    trap 'kill "$started_pid" 2>/dev/null || :; wait "$started_pid" || :; mark_service_inactive; exit 0' HUP INT TERM
     result=0
     wait "$started_pid" || result=$?
     trap - HUP INT TERM
