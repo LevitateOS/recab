@@ -265,6 +265,10 @@ The installed initramfs that locks and unlocks the roots at boot is recinit's
   `recab status` shows that name as if it were the path: `/etc/a.1` for
   `/etc/a`, and `/etc/upper.1` for settings moved away by a restore.
 
+## Package
+
+[recab.rhai](recab.rhai) is its Recipe package. The archive is the installed tree: `usr/bin/recab`, the program as LevitateOS builds it, and `usr/share/licenses/recab/` with `LICENSE-MIT`, `LICENSE-APACHE` and the build's `THIRD-PARTY-LICENSES.txt`.
+
 ## License
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer.
