@@ -1111,7 +1111,7 @@ impl Half {
         match self {
             Half::Copy => format!("A copy into root {other} did not finish. Run 'recab copy' again."),
             Half::Merge => format!(
-                "The last copy did not finish: root {other} does not have all of its changes back yet, and recab keeps them. Run 'recab copy' again to finish it."
+                "The last merge did not finish: root {other} does not have all of its changes back yet, and recab keeps them. 'recab merge' finishes it."
             ),
             Half::Recipe(writing) => format!(
                 "A system change into root {other} did not finish{}. Run the same command again to finish it.",

@@ -171,7 +171,7 @@ pub(crate) fn output(line: &str) {
     }
 }
 
-/// `recab copy`'s narration, silenced when a front end reads events.
+/// The narration of `recab copy` and `recab merge`, silenced when a front end reads events.
 pub(crate) fn say(quiet: bool, text: &str) {
     if !quiet {
         emit(&format!("recab: {text}"));

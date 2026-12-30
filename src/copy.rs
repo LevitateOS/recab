@@ -1,5 +1,7 @@
-//! `recab copy`: the other root becomes a copy of the booted root and keeps
-//! what it had of its own.
+//! `recab copy` makes the other root an exact copy of the booted root. When
+//! that erases something only the other root has, it names it and asks first;
+//! `--yes` answers for a run without a person. `recab merge` makes the same
+//! copy and gives the other root back what it had of its own:
 //!
 //! 1. Both roots are compared with the last copy. What both changed
 //!    differently is a clash, which `--take` answers. A program that both
@@ -18,7 +20,7 @@
 //!    folder is removed.
 //!
 //! With nothing of its own, or with `--fresh`, only the copy is made. `recab
-//! update` makes the same copy and applies the release before the last files.
+//! update` merges too, and applies the release before the last files.
 //!
 //! A run that was cut off once the other root's entries were being removed is
 //! finished by the next one from the saved plan: every step can be done again,
@@ -40,7 +42,7 @@ use crate::changes::{
     above, at_or_below, half_written, shown, Cause, Change, ChangeAction, ChangeKind, Checked,
     FileChange, Half, Own, PackageChange, Relation, Side,
 };
-use crate::error::{classified, error_class, refuse, refuse_clashes, ErrorClass};
+use crate::error::{classified, error_class, refuse, refuse_clashes, refuse_loss, ErrorClass};
 use crate::filesystem::Root;
 use crate::inventory::{Inventory, Node};
 use crate::other::OTHER_MOUNT;
@@ -136,7 +138,45 @@ pub struct CopyPlan {
     pub clashes: Vec<Clash>,
 }
 
-/// `recab copy --json`.
+/// What only the other root has, so that an exact copy erases it: `recab copy
+/// --dry-run --json`.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize)]
+pub struct CopyLoss {
+    pub schema_version: u32,
+    pub from: Slot,
+    pub into: Slot,
+    pub changes: Vec<Change>,
+    /// Why it cannot be told what the other root has of its own.
+    pub unknown: Option<String>,
+}
+
+impl CopyLoss {
+    pub fn is_nothing(&self) -> bool {
+        self.changes.is_empty() && self.unknown.is_none()
+    }
+
+    /// For a person.
+    pub fn text(&self) -> String {
+        let CopyLoss { from, into, .. } = self;
+        if let Some(why) = &self.unknown {
+            return format!(
+                "Copying root {from} to root {into} erases everything in root {into}, and recab cannot tell what it has of its own: {why}"
+            );
+        }
+        if self.changes.is_empty() {
+            return format!("Root {into} becomes an exact copy of root {from}. Nothing is lost.");
+        }
+        let lines: String = self
+            .changes
+            .iter()
+            .map(|change| format!("\n  {}", change.line()))
+            .collect();
+        format!("Copying root {from} to root {into} erases what only root {into} has:{lines}")
+    }
+}
+
+/// `recab copy --json` and `recab merge --json`.
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize)]
 pub struct Copied {
@@ -897,7 +937,7 @@ fn require_answers(plan: &CopyPlan, taken: &BTreeMap<String, Slot>) -> Result<()
         .find(|id| plan.clashes.iter().all(|c| &c.id != *id))
     {
         return Err(refuse(format!(
-            "'{id}' is not something both roots changed. 'recab copy --dry-run' lists what is."
+            "'{id}' is not something both roots changed. 'recab merge --dry-run' lists what is."
         )));
     }
     let open: Vec<&Clash> = plan.clashes.iter().filter(|c| c.picked.is_none()).collect();
@@ -912,7 +952,7 @@ fn require_answers(plan: &CopyPlan, taken: &BTreeMap<String, Slot>) -> Result<()
         };
         return Err(refuse_clashes(
             format!(
-                "What root {into} has of its own cannot be told: {}. 'recab copy --take {from} root' overwrites it.",
+                "What root {into} has of its own cannot be told: {}. 'recab copy' makes it an exact copy of root {from}.",
                 words(side)
             ),
             plan.clone(),
@@ -954,19 +994,35 @@ enum Look {
     Found(Box<Checked>),
 }
 
-/// Look at the other root (the caller holds the lock). Also says that a
-/// release waits in it, which is no change of its own.
+/// Look at the other root for a merge (the caller holds the lock). Also says
+/// that a release waits in it, which is no change of its own.
 fn look(running: &Running, fresh: bool) -> Result<(Look, Option<String>)> {
     if fresh {
         return Ok((Look::Nothing, None));
     }
     let record = crate::other_record::read(running)?;
-    match half_written(record.as_ref()) {
-        Some(Half::Copy) => return Ok((Look::Nothing, None)),
-        Some(Half::Merge) => return Ok((Look::Saved(load(running)?), None)),
-        Some(half @ Half::Recipe(_)) => {
-            return Ok((Look::Unknown(half.text(running.other())), None))
-        }
+    let mut look = match half_written(record.as_ref()) {
+        Some(Half::Merge) => Look::Saved(load(running)?),
+        half => look_at(running, half)?,
+    };
+    let dropped = match &mut look {
+        Look::Found(checked) => drop_release(checked),
+        _ => false,
+    };
+    let release = dropped.then(|| {
+        format!(
+            "The release waiting in root {} was removed; 'recab update' puts it in again.",
+            running.other()
+        )
+    });
+    Ok((look, release))
+}
+
+/// Look at the other root itself. `half`: what is not whole about it.
+fn look_at(running: &Running, half: Option<Half>) -> Result<Look> {
+    match half {
+        Some(Half::Copy) => return Ok(Look::Nothing),
+        Some(half) => return Ok(Look::Unknown(half.text(running.other()))),
         None => {}
     }
     let other = running.other();
@@ -983,24 +1039,20 @@ fn look(running: &Running, fresh: bool) -> Result<(Look, Option<String>)> {
     let receipt = crate::receipt::text(&at.0).map_err(unreadable)?;
     let missing = receipt.is_none() && crate::receipt::text(&running.bare_root()?)?.is_some();
     match Receipt::read(receipt.as_deref()) {
-        Err(err) => return Ok((Look::Unknown(format!("{err:#}")), None)),
+        Err(err) => return Ok(Look::Unknown(format!("{err:#}"))),
         Ok(_) if missing => {
-            return Ok((
-                Look::Unknown(format!("/{SYSTEM_RECEIPT}, the list of its programs, is gone")),
-                None,
-            ))
+            return Ok(Look::Unknown(format!(
+                "/{SYSTEM_RECEIPT}, the list of its programs, is gone"
+            )))
         }
         Ok(_) => {}
     }
-    let mut checked = crate::changes::check_at(running, at, false).map_err(unreadable)?;
+    let checked = crate::changes::check_at(running, at, false).map_err(unreadable)?;
     if checked.relation() == Relation::Unknown {
         let why = "recab has no record of the last copy".to_string();
-        return Ok((Look::Unknown(why), None));
+        return Ok(Look::Unknown(why));
     }
-    let release = drop_release(&mut checked).then(|| {
-        format!("The release waiting in root {other} was removed; 'recab update' puts it in again.")
-    });
-    Ok((Look::Found(Box::new(checked)), release))
+    Ok(Look::Found(Box::new(checked)))
 }
 
 /// Take a release waiting in the other root, and what it did to the programs,
@@ -1064,10 +1116,45 @@ fn plan_of(running: &Running, look: &Look, taken: &BTreeMap<String, Slot>) -> Co
     plan
 }
 
-/// `recab copy --dry-run`: what a run would do. An unfinished copy, which has
-/// its answers, is finished without a question.
-pub fn copy_plan(options: &CopyOptions) -> Result<CopyPlan> {
+/// `recab copy --dry-run`: what only the other root has, which an exact copy
+/// erases.
+pub fn copy_loss() -> Result<CopyLoss> {
     require_root("copy")?;
+    let running = Running::read()?;
+    let _lock = running.target.lock()?;
+    Ok(loss(&running)?.0)
+}
+
+/// What an exact copy erases, and the roots it was read from (the caller holds
+/// the lock).
+fn loss(running: &Running) -> Result<(CopyLoss, Option<Box<Checked>>)> {
+    let mut loss = CopyLoss {
+        schema_version: COPY_SCHEMA_VERSION,
+        from: running.booted,
+        into: running.other(),
+        changes: Vec::new(),
+        unknown: None,
+    };
+    let record = crate::other_record::read(running)?;
+    let checked = match look_at(running, half_written(record.as_ref()))? {
+        Look::Found(checked) => {
+            loss.changes = checked.changes();
+            loss.changes.retain(|change| change.root == loss.into);
+            Some(checked)
+        }
+        Look::Unknown(why) => {
+            loss.unknown = Some(why);
+            None
+        }
+        Look::Nothing | Look::Saved(_) => None,
+    };
+    Ok((loss, checked))
+}
+
+/// `recab merge --dry-run`: what a run would do. An unfinished merge, which
+/// has its answers, is finished without a question.
+pub fn merge_plan(options: &CopyOptions) -> Result<CopyPlan> {
+    require_root("merge")?;
     let running = Running::read()?;
     let _lock = running.target.lock()?;
     let (look, _) = look(&running, options.fresh)?;
@@ -1077,6 +1164,7 @@ pub fn copy_plan(options: &CopyOptions) -> Result<CopyPlan> {
 // ---- running ----
 
 /// A copy that is decided: nothing was written for it yet.
+#[derive(Default)]
 pub(crate) struct Prepared {
     /// What is put back after it.
     saved: Option<Saved>,
@@ -1105,12 +1193,8 @@ pub(crate) fn prepare(running: &Running, options: &CopyOptions) -> Result<Prepar
     let taken = answers(&options.take)?;
     let (look, release) = look(running, options.fresh)?;
     let mut prepared = Prepared {
-        saved: None,
-        checked: None,
-        seen: None,
-        looked: None,
-        given_up: Vec::new(),
         release,
+        ..Prepared::default()
     };
     let checked = match look {
         Look::Saved(saved) => {
@@ -1142,7 +1226,7 @@ pub(crate) fn prepare(running: &Running, options: &CopyOptions) -> Result<Prepar
     }
     let (programs, files, given_up) = sorted.decide(&taken);
     if !programs.is_empty() {
-        crate::update::resolve("recipe", "recab copy")?;
+        crate::update::resolve("recipe", "recab merge")?;
     }
     let ids = |wanted: &dyn Fn(&CopyItem) -> bool| -> Vec<String> {
         let items = plan.items.iter().filter(|item| wanted(item));
@@ -1179,10 +1263,85 @@ pub(crate) fn prepare(running: &Running, options: &CopyOptions) -> Result<Prepar
     Ok(prepared)
 }
 
-/// `recab copy`: see the module documentation. `events`: tell the steps on
-/// stderr.
-pub fn copy(options: &CopyOptions, quiet: bool, events: bool) -> Result<Copied> {
+/// How `recab copy` runs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExactCopy {
+    /// Do not ask before something only the other root has is erased.
+    pub yes: bool,
+    /// Do not look at the other root, and create its filesystem anew.
+    pub fresh: bool,
+    /// Nobody is there to ask: refuse instead, with what would be erased.
+    pub quiet: bool,
+    /// Tell the steps on stderr.
+    pub events: bool,
+}
+
+/// `recab copy`: the other root becomes exactly the booted root.
+pub fn copy(how: ExactCopy) -> Result<Copied> {
     require_root("copy")?;
+    let ExactCopy {
+        yes,
+        fresh,
+        quiet,
+        events,
+    } = how;
+    write(quiet, events, fresh, |running| {
+        let mut prepared = Prepared::default();
+        if fresh {
+            return Ok(prepared);
+        }
+        let (loss, checked) = loss(running)?;
+        if !yes && !loss.is_nothing() {
+            agree(&loss, quiet || events)?;
+        }
+        prepared.given_up = loss.changes.iter().map(change_id).collect();
+        if let Some(checked) = checked {
+            prepared.seen = Some(checked.other.files);
+            prepared.looked = Some(checked.booted.files);
+        }
+        Ok(prepared)
+    })
+}
+
+/// Ask whether what `loss` names may be erased. An error: no, or nobody could
+/// be asked; nothing was written.
+fn agree(loss: &CopyLoss, quiet: bool) -> Result<()> {
+    let text = loss.text();
+    // SAFETY: isatty only reads the descriptor's state.
+    if quiet || unsafe { libc::isatty(0) } != 1 {
+        return Err(refuse_loss(
+            format!(
+                "{text}\nNothing was copied. 'recab copy --yes' copies without asking, and 'recab merge' keeps what root {} has.",
+                loss.into
+            ),
+            loss.clone(),
+        ));
+    }
+    eprint!(
+        "{text}\n'recab merge' keeps it instead. Copy and erase it? [y/N] "
+    );
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(()),
+        _ => Err(refuse("Nothing was copied.")),
+    }
+}
+
+/// `recab merge`: the other root becomes the booted root with its own changes;
+/// see the module documentation. `events`: tell the steps on stderr.
+pub fn merge(options: &CopyOptions, quiet: bool, events: bool) -> Result<Copied> {
+    require_root("merge")?;
+    write(quiet, events, options.fresh, |running| prepare(running, options))
+}
+
+/// Write the other root as `decide` says, and make it ready to start.
+fn write(
+    quiet: bool,
+    events: bool,
+    fresh: bool,
+    decide: impl FnOnce(&Running) -> Result<Prepared>,
+) -> Result<Copied> {
     let running = Running::read()?;
     let lock = running.target.lock()?;
     if events {
@@ -1193,7 +1352,7 @@ pub fn copy(options: &CopyOptions, quiet: bool, events: bool) -> Result<Copied> 
         ]);
     }
     step(events, "check", "running");
-    let prepared = prepare(&running, options)?;
+    let prepared = decide(&running)?;
     if events && prepared.puts_back() {
         crate::stop::plan(&[
             ("check", "Look at both roots"),
@@ -1206,7 +1365,7 @@ pub fn copy(options: &CopyOptions, quiet: bool, events: bool) -> Result<Copied> 
     }
     step(events, "check", "done");
     let run = CopyRun {
-        fresh: options.fresh,
+        fresh,
         quiet,
         events,
         merge: false,
@@ -1229,7 +1388,7 @@ pub fn copy(options: &CopyOptions, quiet: bool, events: bool) -> Result<Copied> 
         .map_err(|err| {
             classified(
                 ErrorClass::PartialUpdate,
-                format!("root {into} holds the copy, but its boot entries could not be written; run 'recab copy' again: {err:#}"),
+                format!("root {into} holds the copy, but its boot entries could not be written; run the command again: {err:#}"),
             )
         })?;
     crate::other_record::record_written(&running, Holds::Copy, None).map_err(|err| {
@@ -1365,7 +1524,7 @@ fn load(running: &Running) -> Result<Saved> {
     read.filter(|saved| saved.into == running.other())
         .ok_or_else(|| {
             refuse(format!(
-                "The last copy did not finish, and its plan '{}' cannot be read. What it saved of root {} is still in that folder: take what you need from it, then run 'recab copy --fresh'.",
+                "The last merge did not finish, and its plan '{}' cannot be read. What it saved of root {} is still in that folder: take what you need from it, then run 'recab copy --fresh'.",
                 path.display(),
                 running.other()
             ))
@@ -1392,7 +1551,7 @@ fn resume(
         }
         if programs.put_back.len() + programs.remove.len() == held {
             return Err(refuse(format!(
-                "The last copy is not finished, and '--take {slot} {id}' does not fit what it saved. Run it without that to finish it first."
+                "The last merge is not finished, and '--take {slot} {id}' does not fit what it saved. Run it without that to finish it first."
             )));
         }
         saved.put_back.retain(|given| given != id);
@@ -1588,7 +1747,7 @@ fn not_put_back(saved: &Saved, err: anyhow::Error) -> anyhow::Error {
 /// Run `recipe replay` with the saved receipt and plan. Its own events are
 /// about its own steps; what it says in words is passed on.
 fn replay(lock: &Lock, folder: &Path, events: bool) -> Result<()> {
-    let program = crate::update::resolve("recipe", "recab copy")?;
+    let program = crate::update::resolve("recipe", "recab merge")?;
     let mut command = Command::new(program);
     lock.pass_to(&mut command);
     let mut child = command

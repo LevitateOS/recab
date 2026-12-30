@@ -34,30 +34,34 @@ its commands for two roots refuse and name `recupdate apply` instead.
 
 Root A is running and is the default.
 
-1. `recab copy` copies root A to root B, so the change starts from the system
-   you are running now. Changes B already has of its own stay in it. You can do this
-   at any time, or not at all.
+1. `recab copy` makes root B an exact copy of root A, so the change starts from the
+   system you are running now. When B has something of its own, it says what would be
+   lost and asks first; `recab merge` keeps it instead. You can do this at any time,
+   or not at all.
 2. The agent, or you, changes root B. Root A keeps running, untouched.
 3. `recab boot-other` and a restart start root B, once.
 4. If B does not finish starting, the computer goes back to A. If B finishes and
    nothing newly fails, B becomes the default. B is now locked and A is unlocked.
 5. Root A still holds the previous system. As long as it does, it is the way back:
    `recab boot-other` and a restart.
-6. You decide when to give that up: `recab copy` brings A up to date with B.
-   `recab update` makes the same copy before it installs a release.
+6. You decide when to give that up: `recab copy` makes A the same as B.
+   `recab update` merges B into A before it installs a release.
 
-If the change broke B, you are back in A: `recab copy --fresh` throws the change
-away and makes B exactly A again.
+If the change broke B, you are back in A: `recab copy` throws the change away and
+makes B exactly A again.
 
 ## Using it
 
 ```sh
 recab status          # the state of both roots, and what boots next
 recab changes         # what each root has that the other lacks, hand changes included
-recab copy            # copy the booted root to the other, which keeps its own changes
-recab copy --dry-run  # only say what that would do
-recab copy --take A package:kitty   # both changed it: keep root A's
-recab copy --fresh    # clean copy: whatever the other root had of its own is gone
+recab copy            # make the other root an exact copy of the booted one; asks before it erases something
+recab copy --yes      # the same without asking, for an agent or a script
+recab copy --dry-run  # only say what it would erase
+recab copy --fresh    # make the other root's filesystem anew, whatever is in it; never asks
+recab merge           # copy the booted root to the other, which keeps its own changes
+recab merge --dry-run # only say what that would do
+recab merge --take A package:kitty  # both changed it: keep root A's
 recab boot-other      # start the other root at the next boot, once
 recab boot-other --cancel
 recab boot-other --unchecked   # pick it although its checks found a problem
@@ -112,7 +116,11 @@ written to the other root; then it says that they were not looked for since.
 
 - **The other root is open.** Change it by hand or with Recipe whenever you
   like. Nothing asks and nothing refuses.
-- **A copy keeps both.** `recab copy` brings over what the booted root has and
+- **A copy is exact.** `recab copy` makes the other root the same as the booted
+  one. When that erases something only the other root has, it lists it and asks
+  once; `--yes` copies without asking. Where nobody can be asked (no terminal,
+  `--json`), it changes nothing and answers with the list.
+- **A merge keeps both.** `recab merge` brings over what the booted root has and
   puts back what only the other root has. Where both changed the same thing
   differently nothing is written until you say which one stays:
   `--take A package:kitty`. Of a program both roots only updated, the newer
@@ -120,8 +128,8 @@ written to the other root; then it says that they were not looked for since.
 - **One warning.** `recab boot-other` says when the other root lacks something
   the booted one has, and lists it; `--older` starts it all the same.
 - **When recab cannot tell** what the other root has of its own (no copy was
-  made since recab keeps track, or its list of programs is damaged), it asks one
-  question: `--take A root` overwrites root B.
+  made since recab keeps track, or its list of programs is damaged), `recab
+  copy` says so and asks, and `recab merge` changes nothing.
 
 ## Updates
 
@@ -136,8 +144,8 @@ the booted root already runs it. A release the booted root holds only in part
 (the first update from 1.0 installs the new base and leaves the programs) is
 not "already": the same command finishes it in the other root. When the other root already holds it from an
 update and was not changed since, it only picks it. Otherwise it fetches the
-release, saves the settings (`/var/lib/recab/etc/before-<serial>`), makes the
-same copy as `recab copy`, applies the release to it with Recipe
+release, saves the settings (`/var/lib/recab/etc/before-<serial>`), merges as
+`recab merge` does, applies the release to it with Recipe
 (passing it the recab lock), lists the settings that hide what the release
 ships, writes its boot files, checks the other root and picks it for the next
 boot, once. When the firmware variables cannot be changed, it says how to pick

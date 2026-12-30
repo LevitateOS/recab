@@ -14,7 +14,8 @@ outside it is part of recab.
 1. The booted root is locked. The other root is just open: no gate, no
    warning and no pause when it is changed, by hand or by Recipe.
 2. "Copy the booted root to the other" is one action, at any time.
-3. The copy merges, as Git does: what the other root has of its own is kept.
+3. A copy is exact, and asks before it erases what only the other root has. A
+   merge, as Git does it, keeps what the other root has of its own.
    Only when both roots changed the same thing differently it asks which one
    to keep. Two versions of a program are no such thing: the newer one stays.
 4. There is one warning: when the other root is started and lacks changes of
@@ -89,11 +90,29 @@ trial option (REQ-6). The finished copy is the first base (REQ-10).
   A/B installation.
 
 **REQ-5. "Copy the booted root to the other" is one action**
-(`recab copy`), and it merges. The other root becomes a copy of the booted
-one, its boot files on the ESP included, and what it had of its own is put
-back: programs installed, updated or removed there, and files changed by hand.
+(`recab copy`), and it is exact: the other root becomes the booted one, its boot
+files on the ESP included. `recab merge` is the same copy with what the other
+root had of its own put back: programs installed, updated or removed there, and
+files changed by hand.
+
+`recab copy`:
+- When it erases something only the other root has (REQ-10), a release that
+  waits there included, it lists it and asks once. The same when recab cannot
+  tell what the other root has of its own. When nothing is lost it asks nothing.
+- `--yes` copies without asking, for an agent or a script. Without `--yes`, and
+  without a terminal or with `--json` or `--machine-events`, nothing is written:
+  it refuses (exit 21), names `--yes` and `recab merge`, and the error and the
+  `failed` line carry the list under `loss`.
+- `--dry-run` prints that list (`docs/copy-loss.schema.json`).
+- `--fresh` does not look at the other root and does not ask: its filesystem is
+  made anew, whatever is in it. That is the way out of one that is damaged. It
+  also removes what an unfinished merge had saved.
+- A root that cannot be mounted or read at all is left as it is, naming
+  `--fresh`.
+
+`recab merge`:
 - Something both roots changed differently is a clash. recab never picks:
-  without an answer for each, nothing is written, and the copy refuses (exit
+  without an answer for each, nothing is written, and the merge refuses (exit
   21) and lists them. `--take A|B ID` answers one, with the ID `package:NAME`
   or `file:/PATH`. With `--json` the error carries the whole plan under
   `plan`, and so does the `failed` line of `--machine-events`. `--dry-run`
@@ -115,17 +134,15 @@ back: programs installed, updated or removed there, and files changed by hand.
 - When recab cannot tell what the other root has of its own, that is one clash
   with the ID `root`: there is no base (REQ-10) and the roots differ, the
   other root's receipt is gone or cannot be read, or a Recipe write into it did
-  not finish. `--take <booted root> root` overwrites it. A root that cannot be
-  mounted or read at all is left as it is, naming `--fresh`.
-- A release that waits in the other root is no change of its own. The copy
+  not finish. `--take <booted root> root` overwrites it, as `recab copy` does. A
+  root that cannot be mounted or read at all is left as it is, naming
+  `recab copy --fresh`.
+- A release that waits in the other root is no change of its own. The merge
   drops it, says so in one line and names `recab update`, which puts it in
   again.
-- `--fresh` is the clean copy. It never merges and never asks: the other root
-  becomes exactly the booted root, on a new filesystem, whatever is in it. This
-  is how a bad change is thrown away. It also removes what an unfinished copy
-  had saved, so nothing writes such a change again. Not together with `--take`.
-- A copy that was cut off is finished by running it again. REQ-11 says how it
-  is made.
+
+A copy or merge that was cut off is finished by running it again. REQ-11 says
+how it is made.
 
 **REQ-6. The boot default is the root that last
 finished starting.**
@@ -203,7 +220,7 @@ finished starting.**
 - Not covered: a kernel that hangs without panicking, before the initramfs
   runs, needs a power cycle; only a hardware watchdog would cover that.
 
-**REQ-7. An update is a copy plus a release, started once** (`recab update`).
+**REQ-7. An update is a merge plus a release, started once** (`recab update`).
 It runs as root, on A/B only. It installs the newest release into the other
 root and picks the other root for the next boot only. Mutable installs use
 `recupdate apply`. Nothing in it touches the booted root, its boot entry or
@@ -218,8 +235,8 @@ the boot default; REQ-6 decides what happens after the reboot.
   `other.json` says the other root holds that release from an update, it was
   not changed since (flag clear, fingerprint equal) and both its entries are
   there, only step 5 runs (not with `--reinstall` or `--fresh`). Otherwise both roots are compared before step 1,
-  and a clash without an answer ends the run there (REQ-5; `--take` and
-  `--fresh` as in `copy`). They are compared again after the download.
+  and a clash without an answer ends the run there (REQ-5; `--take` as in
+  `merge`, `--fresh` as in `copy`). They are compared again after the download.
 - After step 1 and before step 2, it saves a faithful copy of the stored
   settings (REQ-8) as `before-<serial>`; the two newest are kept (and one a
   pending `restore` names), and a re-run for the same serial keeps the first
@@ -247,7 +264,7 @@ the boot default; REQ-6 decides what happens after the reboot.
   root would not boot.
 - Steps:
   1. fetch (`recupdate fetch`);
-  2. the copy of `recab copy` (REQ-5, REQ-11), without its last files, its
+  2. the copy of `recab merge` (REQ-5, REQ-11), without its last files, its
      boot entries and its record: the programs the other root had of its own
      are back before the release, which updates those it has recipes for. The
      base (REQ-10) is written here, so the release counts as a change of the
@@ -268,7 +285,7 @@ the boot default; REQ-6 decides what happens after the reboot.
   so it cannot be started. A failure there ends with class `partial_update`
   (exit 22): the booted root, its boot entry and the boot default did not change; system
   accounts the release needs may already be added to this computer's
-  settings. Running `recab update` or `recab copy` again begins again with the
+  settings. Running `recab update` or `recab merge` again begins again with the
   copy; what the other root had of its own stays saved until it is done.
 - After step 3 the release's own recab writes the runtime policy and its
   services into the other root (its `install-unit`), so a release with a newer
@@ -348,7 +365,7 @@ ships; recab reads it at `/run/recab/booted/etc`.
 - The one warning: `boot-other` refuses (exit 21) when the other root lacks
   changes the booted one has (REQ-10, after the full comparison). A program it
   has in a newer version is none it lacks (REQ-10). It lists them
-  and names `recab copy` and `--older`, which starts that root all the same.
+  and names `recab merge` and `--older`, which starts that root all the same.
   `--older` skips only this, and `--unchecked` does not cover it. The automatic
   way back and the boot menu never ask.
 
@@ -412,7 +429,7 @@ belongs to the root that has it.
     `behind`: the other root was written before `started` recorded it, no
     settings were saved, the clock was behind at this start, or the record is
     another one, as on a computer that already runs the update by default.
-    `recab copy` then asks its one question (`root`), and starts the record.
+    `recab copy` then asks its one question, and starts the record.
 - An older recab that runs again (its root was started) leaves the base as it
   is. After a copy or update it makes, the base says nothing any more and is
   removed.
@@ -519,8 +536,8 @@ belongs to the root that has it.
   saved file and removal.
 - Then the boot entries, `other.json` (the other root holds a copy), and last
   the saved folder is removed.
-- A run that was stopped, cut off or failed once the other root's entries were
-  being removed is finished by the next one from the saved plan, without asking
+- A merge that was stopped, cut off or failed once the other root's entries were
+  being removed is finished by the next merge or update from the saved plan, without asking
   again. A program that cannot be put back is named (exit 22), and
   `--take <booted root> package:NAME` leaves it out.
 - On an encrypted install the other root is opened with this root's disk
@@ -572,7 +589,8 @@ own.
 |---|---|
 | `recab status [--json]` | The state of each root (REQ-12), which its text begins with. The booted root, the other root, where it is mounted and whether it can be started, the boot default, any one-time pick, this boot's startup verdict and the other root's cached checks. `encryption` is `luks2` on an encrypted install, else `none`. It answers for every account. The boot files are readable by root alone: for another account `other_bootable` is null, `boot_default` is the root the firmware's `LoaderEntryDefault` names (set as default; whether it can start is not checked) or null when that does not say, and `booted_is_default` is null when `boot_default` is unknown. |
 | `recab changes` | REQ-10: what each root has of its own since the last copy, files changed by hand included; reads only. |
-| `recab copy [--dry-run] [--take A\|B ID]... [--fresh]` | REQ-5: copy the booted root to the other one, which keeps its own changes. `--fresh`: a clean copy that keeps none. |
+| `recab copy [--dry-run] [--yes] [--fresh]` | REQ-5: make the other root an exact copy of the booted one; it asks before it erases what only the other root has. `--yes`: without asking. `--fresh`: on a new filesystem, without looking or asking. |
+| `recab merge [--dry-run] [--take A\|B ID]...` | REQ-5: copy the booted root to the other one, which keeps its own changes. |
 | `recab update [--take A\|B ID]... [--reinstall] [--fresh] [--allow-initramfs-without-unlock]` | REQ-7. |
 | `recab passphrase [--recovery-key] [--stdin] [--short-passphrase]` | Change the passphrase (or, with `--recovery-key`, the recovery key) of root A, root B and `/var` together, authorized by the disk key. It asks for the current passphrase or recovery key (checked against the booted root) and the new one twice; slots are killed and re-added (authorized by the disk key in slot 2), with the new one in a spare slot (30 for the passphrase, 31 for the recovery key) while the old slot is replaced, so the old or the new one opens each partition at every step. A passphrase change that stops half way is finished by running it again with the same new passphrase; a rerun skips partitions that already take it. A recovery-key change that stops is run again too and makes a new key, which replaces the one shown before. On a plain install it refuses. |
 | `recab settings reset PATH...` | REQ-8: at the next boot, these settings (relative to `/etc`, or absolute below it) go back to what the root ships. |
@@ -603,7 +621,7 @@ have no JSON result (their output on success is as without the flag), and
 `update`, which prints JSON lines on stdout
 (`docs/update.schema.json`: `step`, `note`, `hidden_settings`, `progress`
 with `source`, ending in `done` or `failed` with `class` and `code`). A failure is also one JSON error on
-stderr (`docs/error.schema.json`; with clashes it has the copy's `plan`). Exit codes are stable per error class (13 permission, 20 firmware or
+stderr (`docs/error.schema.json`; with clashes it has the merge's `plan`, and when `copy` would erase something its `loss`). Exit codes are stable per error class (13 permission, 20 firmware or
 profile unavailable, 21 refused, 22 partly done, 23 stopped: the window that
 started the change asked it to stop).
 

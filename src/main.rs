@@ -20,7 +20,8 @@ starting, so a root that does not finish starting is not booted again by default
 /etc is this computer's settings, shared by both roots and kept on /var.\n\n\
 Common tasks:\n  recab status        Which root is booted, which is the other, what boots next\n  \
 recab changes       What each root has that the other lacks, hand changes included\n  \
-recab copy          Copy the booted root to the other, which keeps its own changes\n  \
+recab copy          Make the other root an exact copy of the booted one\n  \
+recab merge         The same, but the other root keeps its own changes\n  \
 recab update        Install the newest release into the other root and start it once\n  \
 recab boot-other    Start the other root at the next boot, once\n  \
 recab keep          Make the booted root the boot default now"
@@ -35,8 +36,8 @@ struct Cli {
     /// Stop a changing command at its next safe point when its standard
     /// input closes: how a graphical front end stops a run through the root
     /// helper, which cannot signal it. Bytes read on standard input are
-    /// reserved and thrown away. Only `copy`, `update`, `changes`
-    /// and `compare` take it, and only with `--machine-events` or `--json`, so the front end
+    /// reserved and thrown away. Only `copy`, `merge`, `update`,
+    /// `changes` and `compare` take it, and only with `--machine-events` or `--json`, so the front end
     /// can tell a stop from a failure; a stop fails with the `stopped`
     /// class and exit 23.
     #[arg(long, global = true)]
@@ -56,12 +57,28 @@ enum Command {
     /// neither.
     Changes,
 
-    /// Copy the booted root to the other one, boot files included. What the
-    /// other root has of its own is kept: programs installed or removed there
-    /// and files changed by hand. Something both roots changed differently
-    /// must be answered with --take; without that nothing is written. A copy
-    /// that was cut off is finished by running it again.
+    /// Make the other root an exact copy of the booted one, boot files
+    /// included. When that erases something only the other root has, it is
+    /// listed and you are asked first. 'recab merge' keeps it instead.
     Copy {
+        /// Only say what would be erased.
+        #[arg(long)]
+        dry_run: bool,
+        /// Copy without asking, for scripts and agents.
+        #[arg(long, short)]
+        yes: bool,
+        /// Create the other root's filesystem anew first, for one that is
+        /// damaged or cannot be read. Does not look at it and does not ask.
+        #[arg(long)]
+        fresh: bool,
+    },
+
+    /// Copy the booted root to the other one, which keeps its own changes:
+    /// programs installed or removed there, and files changed by hand.
+    /// Something both roots changed differently must be answered with --take;
+    /// without that nothing is written. A merge that was cut off is finished
+    /// by running it again.
+    Merge {
         /// Only say what would happen.
         #[arg(long)]
         dry_run: bool,
@@ -70,22 +87,18 @@ enum Command {
         /// Can be given again for each.
         #[arg(long, num_args = 2, value_names = ["A|B", "ID"], action = clap::ArgAction::Append)]
         take: Vec<String>,
-        /// Clean copy: the other root becomes exactly the booted root, and
-        /// whatever it had of its own is gone.
-        #[arg(long, conflicts_with = "take")]
-        fresh: bool,
     },
 
     /// Install the newest release into the other root and start it at the
-    /// next boot, once. It begins with the same copy as 'recab copy', so the
-    /// other root keeps its own changes. The booted root is not touched.
+    /// next boot, once. It begins with 'recab merge', so the other
+    /// root keeps its own changes. The booted root is not touched.
     Update {
         /// Apply the newest release also when the booted root has all of it.
         #[arg(long)]
         reinstall: bool,
-        /// For something both roots changed (ID as --dry-run names it, such
-        /// as package:kitty or file:/etc/hosts), keep root A's or root B's.
-        /// Can be given again for each.
+        /// For something both roots changed (ID as 'recab merge --dry-run'
+        /// names it, such as package:kitty or file:/etc/hosts), keep root A's
+        /// or root B's. Can be given again for each.
         #[arg(long, num_args = 2, value_names = ["A|B", "ID"], action = clap::ArgAction::Append)]
         take: Vec<String>,
         /// Keep nothing of the other root, whatever is in it.
@@ -301,11 +314,12 @@ fn main() -> ExitCode {
     if cli.stop_on_stdin_close {
         match &cli.cmd {
             Command::Copy { .. }
+            | Command::Merge { .. }
             | Command::Update { .. }
             | Command::Changes
             | Command::Compare { .. } => {}
             _ => usage(
-                "--stop-on-stdin-close is for `copy`, `update`, `changes` and `compare`",
+                "--stop-on-stdin-close is for `copy`, `merge`, `update`, `changes` and `compare`",
             ),
         }
         if !json && !events {
@@ -317,6 +331,7 @@ fn main() -> ExitCode {
         Command::Status => "status",
         Command::Changes => "changes",
         Command::Copy { .. } => "copy",
+        Command::Merge { .. } => "merge",
         Command::Update { .. } => "update",
         Command::Passphrase { .. } => "passphrase",
         Command::Settings {
@@ -339,7 +354,7 @@ fn main() -> ExitCode {
         Command::VerifyInstallation { .. } => "verify-installation",
         Command::InstallUnit { .. } => "install-unit",
     };
-    let event = |kind: &str, message: String, code: Option<u8>, plan| {
+    let event = |kind: &str, message: String, code: Option<u8>, plan, loss| {
         if events {
             let line = recab::Event {
                 schema_version: 1,
@@ -348,6 +363,7 @@ fn main() -> ExitCode {
                 message,
                 code,
                 plan,
+                loss,
             };
             eprintln!(
                 "{}",
@@ -355,10 +371,10 @@ fn main() -> ExitCode {
             );
         }
     };
-    event("started", format!("Starting {operation}"), None, None);
+    event("started", format!("Starting {operation}"), None, None, None);
     match run(cli) {
         Ok(()) => {
-            event("finished", format!("Completed {operation}"), Some(0), None);
+            event("finished", format!("Completed {operation}"), Some(0), None, None);
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -368,6 +384,7 @@ fn main() -> ExitCode {
                 format!("{err:#}"),
                 Some(stable_exit_code(&err)),
                 recab::stopped_plan(&err),
+                recab::stopped_loss(&err),
             );
             if operation == "update" {
                 recab::Reporter { json }.failed(&err);
@@ -407,45 +424,56 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Command::Copy {
-            dry_run: true,
-            take,
+            dry_run: true, ..
+        } => {
+            let loss = recab::copy_loss()?;
+            if json {
+                println!("{}", serde_json::to_string(&loss)?);
+            } else {
+                println!("{}", loss.text());
+            }
+        }
+        Command::Copy {
+            dry_run: false,
+            yes,
             fresh,
         } => {
-            let plan = recab::copy_plan(&copy_options(&take, fresh))?;
+            let copied = recab::copy(recab::ExactCopy {
+                yes,
+                fresh,
+                quiet: json || cli.machine_events,
+                events: cli.machine_events,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string(&copied)?);
+            } else {
+                print_copied(&copied);
+            }
+        }
+        Command::Merge {
+            dry_run: true,
+            take,
+        } => {
+            let plan = recab::merge_plan(&copy_options(&take, false))?;
             if json {
                 println!("{}", serde_json::to_string(&plan)?);
             } else {
                 print_plan(&plan);
             }
         }
-        Command::Copy {
+        Command::Merge {
             dry_run: false,
             take,
-            fresh,
         } => {
-            let copied = recab::copy(
-                &copy_options(&take, fresh),
+            let copied = recab::merge(
+                &copy_options(&take, false),
                 json || cli.machine_events,
                 cli.machine_events,
             )?;
             if json {
                 println!("{}", serde_json::to_string(&copied)?);
             } else {
-                let kept = !copied.put_back.is_empty();
-                println!(
-                    "Root {} is now a copy of root {}{}.",
-                    copied.into,
-                    copied.from,
-                    if kept { ", with its own changes" } else { "" }
-                );
-                for (what, ids) in [("Kept", &copied.put_back), ("Given up", &copied.given_up)] {
-                    if !ids.is_empty() {
-                        println!("{what}: {}", ids.join(", "));
-                    }
-                }
-                for note in &copied.notes {
-                    println!("{note}");
-                }
+                print_copied(&copied);
             }
         }
         Command::Update {
@@ -642,7 +670,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The options of `copy`, which `update` begins with.
+/// The options of `merge`, which `update` begins with.
 fn copy_options(take: &[String], fresh: bool) -> recab::CopyOptions {
     let take = take
         .chunks(2)
@@ -652,6 +680,25 @@ fn copy_options(take: &[String], fresh: bool) -> recab::CopyOptions {
         })
         .collect();
     recab::CopyOptions { take, fresh }
+}
+
+fn print_copied(copied: &recab::Copied) {
+    let kept = !copied.put_back.is_empty();
+    println!(
+        "Root {} is now {} of root {}{}.",
+        copied.into,
+        if kept { "a copy" } else { "an exact copy" },
+        copied.from,
+        if kept { ", with its own changes" } else { "" }
+    );
+    for (what, ids) in [("Kept", &copied.put_back), (if kept { "Given up" } else { "Erased" }, &copied.given_up)] {
+        if !ids.is_empty() {
+            println!("{what}: {}", ids.join(", "));
+        }
+    }
+    for note in &copied.notes {
+        println!("{note}");
+    }
 }
 
 /// A command-line usage error, reported the way clap reports its own (exit 2).
@@ -971,7 +1018,7 @@ fn relation_text(relation: recab::Relation, booted: recab::Slot, other: recab::S
         recab::Relation::Ahead => format!("Root {other} has changes that root {booted} does not have yet"),
         recab::Relation::Behind => format!("Root {other} is behind root {booted}"),
         recab::Relation::Both => format!(
-            "Roots {booted} and {other} each have changes the other lacks ('recab copy' brings them together in root {other})"
+            "Roots {booted} and {other} each have changes the other lacks ('recab merge' brings them together in root {other})"
         ),
         recab::Relation::Unknown => format!("What root {other} has and root {booted} lacks cannot be told"),
     }

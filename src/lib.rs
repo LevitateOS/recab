@@ -76,12 +76,13 @@ pub use compare::{
     NotRead, Same, COMPARISON_SCHEMA_VERSION,
 };
 pub use copy::{
-    copy, copy_plan, Clash, ClashSide, Copied, CopyItem, CopyOptions, CopyPlan, Fate,
+    copy, copy_loss, merge, merge_plan, Clash, ClashSide, Copied, CopyItem, CopyLoss, CopyOptions,
+    CopyPlan, ExactCopy, Fate,
     COPY_SCHEMA_VERSION,
 };
 pub use distro_profile::InitSystem;
 pub use entry::{entry_name, layout_name, shipped_entry_name, ENTRIES_DIR};
-pub use error::{error_text, stable_exit_code, stopped_plan, ErrorClass, ErrorPayload};
+pub use error::{error_text, stable_exit_code, stopped_loss, stopped_plan, ErrorClass, ErrorPayload};
 pub use init::{InitLayout, InitRequest};
 pub use init_system::{Health, Startup, STARTUP_TIMEOUT_SECS};
 pub use installation::{installation_file, verify as verify_installation, VerifiedInstallation};
@@ -154,10 +155,14 @@ pub struct Event {
     pub message: String,
     /// The exit status, once the command ended.
     pub code: Option<u8>,
-    /// On `failed`, with clashes in the way of a copy: what `recab copy
+    /// On `failed`, with clashes in the way of a merge: what `recab merge
     /// --dry-run --json` prints.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<CopyPlan>,
+    /// On `failed`, when a copy erases something and nobody said yes: what
+    /// `recab copy --dry-run --json` prints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss: Option<CopyLoss>,
 }
 
 /// Set up a freshly installed system: for A/B, root B becomes a copy of

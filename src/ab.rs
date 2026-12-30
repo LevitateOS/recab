@@ -617,7 +617,7 @@ pub(crate) fn copy_locked(
         classified(
             ErrorClass::PartialUpdate,
             format!(
-                "root {to} is half-written and has no boot entry, so it cannot be started; nothing on the booted root, its entry or the boot default changed; run 'recab copy' again: {err:#}"
+                "root {to} is half-written and has no boot entry, so it cannot be started; nothing on the booted root, its entry or the boot default changed; run the command again: {err:#}"
             ),
         )
     })?;
@@ -742,7 +742,7 @@ fn require_not_older(running: &Running) -> Result<()> {
         return Ok(());
     }
     Err(refuse(format!(
-        "Root {other} is older: it does not have these changes of root {booted}:{}\n'recab copy' brings them over and keeps what only root {other} has, and 'recab boot-other --older' starts it as it is.",
+        "Root {other} is older: it does not have these changes of root {booted}:{}\n'recab merge' brings them over and keeps what only root {other} has, and 'recab boot-other --older' starts it as it is.",
         crate::changes::list(&missing, NAMED)
     )))
 }

@@ -7,7 +7,7 @@
 
 use serde::Serialize;
 
-use crate::copy::CopyPlan;
+use crate::copy::{CopyLoss, CopyPlan};
 
 /// The exit status of an error without a class.
 const EXIT_CODE_GENERIC: u8 = 1;
@@ -70,8 +70,10 @@ struct ClassifiedError {
     /// Set on a copy's refusal that a new filesystem on the other root can
     /// remove; `None` for every other error.
     destination: Option<DestinationCause>,
-    /// The copy that clashes stopped.
+    /// The merge that clashes stopped.
     plan: Option<Box<CopyPlan>>,
+    /// What a copy would erase, which nobody agreed to.
+    loss: Option<Box<CopyLoss>>,
 }
 
 /// Why a copy refused because of what the other root holds, so that
@@ -100,6 +102,7 @@ pub(crate) fn classified(class: ErrorClass, message: impl Into<String>) -> anyho
         message: message.into(),
         destination: None,
         plan: None,
+        loss: None,
     })
 }
 
@@ -114,20 +117,40 @@ pub(crate) fn refuse_destination(
         message: message.into(),
         destination: Some(cause),
         plan: None,
+        loss: None,
     })
 }
 
-/// A copy's refusal because of clashes (exit 21): `plan` names them.
+/// A merge's refusal because of clashes (exit 21): `plan` names them.
 pub(crate) fn refuse_clashes(message: String, plan: CopyPlan) -> anyhow::Error {
     anyhow::Error::new(ClassifiedError {
         class: ErrorClass::StateOrDetection,
         message,
         destination: None,
         plan: Some(Box::new(plan)),
+        loss: None,
     })
 }
 
-/// The copy that clashes stopped, when `err` is that.
+/// A copy's refusal because it erases `loss` and nobody said yes (exit 21).
+pub(crate) fn refuse_loss(message: String, loss: CopyLoss) -> anyhow::Error {
+    anyhow::Error::new(ClassifiedError {
+        class: ErrorClass::StateOrDetection,
+        message,
+        destination: None,
+        plan: None,
+        loss: Some(Box::new(loss)),
+    })
+}
+
+/// What the copy that was not agreed to would erase, when `err` is that.
+pub fn stopped_loss(err: &anyhow::Error) -> Option<CopyLoss> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<ClassifiedError>())
+        .and_then(|classified| classified.loss.as_deref().cloned())
+}
+
+/// The merge that clashes stopped, when `err` is that.
 pub fn stopped_plan(err: &anyhow::Error) -> Option<CopyPlan> {
     err.chain()
         .find_map(|cause| cause.downcast_ref::<ClassifiedError>())
@@ -196,10 +219,14 @@ pub struct ErrorPayload {
     /// The exit status.
     pub code: u8,
     pub message: String,
-    /// With clashes in the way of a copy: what `recab copy --dry-run --json`
+    /// With clashes in the way of a merge: what `recab merge --dry-run --json`
     /// prints.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<CopyPlan>,
+    /// When a copy erases something and nobody said yes: what `recab copy
+    /// --dry-run --json` prints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss: Option<CopyLoss>,
 }
 
 impl ErrorPayload {
@@ -210,6 +237,7 @@ impl ErrorPayload {
             code: stable_exit_code(err),
             message: format!("{err:#}"),
             plan: stopped_plan(err),
+            loss: stopped_loss(err),
         }
     }
 

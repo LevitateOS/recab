@@ -106,7 +106,7 @@ For U5 and U6, the usual case:
 | O5 | B should not be started | What the checks found. | Copy A to B | Copy for agent, Start B... |
 | O6 | B did not start well | What failed, and when. You are back on A. | Copy for agent | Start B again, Copy A to B, Open the files of B |
 | O7 | recab cannot tell how A and B compare | Why, and what makes it possible again. | Copy A to B | Start B..., Open the files of B |
-| O8 | A and B each have changes the other does not | Copying A to B keeps what only B has. | Copy A to B | Start B..., Open the files of B |
+| O8 | A and B each have changes the other does not | Copying A to B erases what only B has. | Copy A to B | Start B..., Open the files of B |
 | O9 | B has 3 changes to try | If B does not start, this computer starts A again by itself. | **Restart into B**, red | Copy A to B, Open the files of B |
 | O10 | B is older than A | It is your way back, until you copy A to it. | Copy A to B | Start B..., Open the files of B |
 | O11 | A and B have the same programs | Changes made by hand were not looked for. | Look | Copy A to B, Open the files of B |
@@ -149,7 +149,8 @@ What leads the page. "B leads" means the table of the usual case.
 | A change by Recipe in B | O1 while Recipe writes, then O9, or O8 when A has changes too |
 | A change by hand in B | O12 becomes O11 at once; O9, or O8 when A has changes too, after a look |
 | That change is cut off | O3 |
-| Copy A to B finishes | O12, or O9 when B had changes of its own, which come back; O11 or O9 when somebody wrote into B meanwhile |
+| Copy A to B finishes | O12; O11 or O9 when somebody wrote into B meanwhile |
+| `recab merge` finishes | O12, or O9 when B had changes of its own, which come back |
 | Copy or update is stopped or fails | the state before it when nothing was written yet, else O2 |
 | An update finishes | O9, with the release as a change |
 | Restart into B, and B starts well | the letters change places: B is U2, then U6, and A is O10 |

@@ -67,7 +67,7 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "`recab copy --json`.",
+  "description": "`recab copy --json` and `recab merge --json`.",
   "properties": {
     "from": {
       "$ref": "#/$defs/Slot"

@@ -13,7 +13,7 @@
 //!    `/var/cache/recupdate/<serial>/`; it must be the serial `check` named.
 //!    recab checks `boot.tar.zst` against
 //!    its `release.json` and unpacks the kernel and initramfs.
-//! 2. The copy of `recab copy`: the other root becomes a copy of the booted
+//! 2. The copy of `recab merge`: the other root becomes a copy of the booted
 //!    root and gets the programs it had of its own back. It has no boot entry
 //!    until step 4.
 //! 3. `recipe --system apply-release <folder>` writes the release into the
@@ -34,7 +34,7 @@
 //!
 //! Nothing before step 5 touches the booted root, its entry or the boot
 //! default. A failure leaves the other root without a boot entry; the next
-//! `recab update` or `recab copy` begins again with the copy, and what the
+//! `recab update` or `recab merge` begins again with the copy, and what the
 //! other root had of its own stays saved until then.
 //!
 //! `recupdate` and `recipe` are found on `PATH` before any program starts,
@@ -684,7 +684,7 @@ fn other_left(to: Slot, err: anyhow::Error) -> anyhow::Error {
             "{err:#}; the booted root, its boot entry and the boot default did not change; \
 system accounts the release needs may already be added to this computer's settings. \
 Root {to} is half-written and has no boot entry, so it cannot be started; \
-run 'recab update' again, or 'recab copy' to go on without the release"
+run 'recab update' again, or 'recab merge' to go on without the release"
         ),
     )
 }
