@@ -267,7 +267,7 @@ the boot default; REQ-6 decides what happens after the reboot.
   is written, unless `--allow-initramfs-without-unlock` is given: the other
   root would not boot.
 - Steps:
-  1. fetch (`recupdate fetch`);
+  1. fetch (`recupdate fetch --json --serial <N>`, passing `--stop-on-stdin-close` when armed; reads `folder` from `done`; retries once with `--full` if Recipe reports `RECUPDATE_TAIL_MISMATCH`);
   2. the copy of `recab merge` (REQ-5, REQ-11), without its last files, its
      boot entries and its record: the programs the other root had of its own
      are back before the release, which updates those it has recipes for. The

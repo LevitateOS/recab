@@ -44,29 +44,67 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::ab::{pick_other, CopyRun, Picked, Running};
 use crate::copy::CopyOptions;
-use crate::entry::{INITRD_FILE, KERNEL_FILE};
 use crate::error::{classified, error_class, or_class, refuse, ErrorClass};
 use crate::other::OTHER_MOUNT;
 use crate::other_record::{Holds, NewRelease};
 use crate::settings::HiddenSetting;
 use crate::target::{require_root, LOCK_FD_ENV};
 use crate::Slot;
+use recboot::boot_archive::BootFiles;
 
 /// The number of steps `update` reports.
 const STEPS: u32 = 5;
 /// Where recupdate puts a fetched release, one folder per serial.
 const RECUPDATE_CACHE: &str = "/var/cache/recupdate";
-/// Where the kernel and initramfs of `boot.tar.zst` are unpacked.
-const BOOT_FILES_DIR: &str = "/run/recab/boot-files";
+/// Prefix for randomized `0700` staging directory under `/run`.
+const BOOT_FILES_PREFIX: &str = "/run/recab/boot-files";
+/// Marker emitted by Recipe when a split `base.tar.zst` tail does not match the target root.
+const TAIL_MISMATCH_MARKER: &str = "RECUPDATE_TAIL_MISMATCH";
+
+struct Inhibitor(Option<std::process::Child>);
+
+impl Inhibitor {
+    fn acquire(why: &str) -> Self {
+        if !Path::new("/run/systemd/system").exists() {
+            return Self(None);
+        }
+        let Ok(bin) = find_on_path("systemd-inhibit") else {
+            return Self(None);
+        };
+        let child = Command::new(bin)
+            .args([
+                "--what=shutdown:sleep:idle",
+                "--who=recab",
+                &format!("--why={why}"),
+                "--mode=block",
+                "cat",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+        Self(child)
+    }
+}
+
+impl Drop for Inhibitor {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            drop(child.stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 /// The flags of `recab update`.
 #[derive(Debug, Clone, Default)]
@@ -338,10 +376,14 @@ fn run(
     // The child's `failed` line, when it printed one. Read in a closure so
     // the pid slot below is cleared whatever the read says: a later stop
     // must never signal a reused pid.
-    let read: Result<Option<String>> = (|| {
+    let read: Result<(Option<String>, bool)> = (|| {
         let mut failure = None;
+        let mut tail_mismatch = false;
         for line in BufReader::new(stdout).lines() {
             let line = line.with_context(|| format!("reading the output of {shown}"))?;
+            if line.contains(TAIL_MISMATCH_MARKER) {
+                tail_mismatch = true;
+            }
             let parsed = serde_json::from_str::<serde_json::Value>(&line)
                 .ok()
                 .filter(serde_json::Value::is_object);
@@ -365,7 +407,15 @@ fn run(
                             }
                         }
                     }
+                    Some("note") => {
+                        if let Some(text) = value["text"].as_str() {
+                            report.note(text);
+                        }
+                    }
                     Some("failed") => {
+                        if value["class"].as_str() == Some("tail_mismatch") {
+                            tail_mismatch = true;
+                        }
                         failure = value["error"].as_str().map(str::to_string);
                     }
                     _ => event(&value),
@@ -374,10 +424,10 @@ fn run(
                 None => crate::stop::output(&line),
             }
         }
-        Ok(failure)
+        Ok((failure, tail_mismatch))
     })();
     crate::stop::set_child(None);
-    let failure = read?;
+    let (failure, tail_mismatch) = read?;
     // A stop asked while the child was silent ends here, with the `stopped`
     // class rather than the child's signal.
     crate::stop::check()?;
@@ -387,9 +437,14 @@ fn run(
     if status.success() {
         return Ok(());
     }
+    let marker = if tail_mismatch {
+        format!(" {TAIL_MISMATCH_MARKER}")
+    } else {
+        String::new()
+    };
     Err(anyhow::anyhow!(match failure {
-        Some(error) => format!("{shown} failed: {error}"),
-        None => format!("{shown} failed ({status})"),
+        Some(error) => format!("{shown} failed{marker}: {error}"),
+        None => format!("{shown} failed ({status}){marker}"),
     }))
 }
 
@@ -465,15 +520,26 @@ fn check(recupdate: &Path) -> Result<Checked> {
     })
 }
 
-/// Step 1: `recupdate fetch --json`; its `done` line names the release. The fetched serial
-/// must be the one `check` reported (`wanted`): the check and the fetch are two independent
-/// channel downloads, and a fetched release at or below the installed serial would overwrite
-/// the other root with nothing newer.
-fn fetch(report: Reporter, recupdate: &Path, wanted: u64, reinstall: bool) -> Result<Fetched> {
+/// Step 1: `recupdate fetch --json --serial <wanted>`; its `done` line names the release and folder.
+fn fetch(
+    report: Reporter,
+    recupdate: &Path,
+    wanted: u64,
+    reinstall: bool,
+    full: bool,
+) -> Result<Fetched> {
     let mut command = Command::new(recupdate);
-    command.args(["fetch", "--json"]).env_remove(LOCK_FD_ENV);
+    command
+        .args(["fetch", "--json", "--serial", &wanted.to_string()])
+        .env_remove(LOCK_FD_ENV);
     if reinstall {
         command.arg("--reinstall");
+    }
+    if full {
+        command.arg("--full");
+    }
+    if crate::stop::is_armed() {
+        command.arg("--stop-on-stdin-close");
     }
     let mut done = None;
     run(report, command, |value| {
@@ -496,81 +562,24 @@ fn fetch(report: Reporter, recupdate: &Path, wanted: u64, reinstall: bool) -> Re
             "recupdate fetch returned release serial {serial}, but the check named serial {wanted}; refusing to write the other root with a release the check did not name"
         )));
     }
-    let cache = std::env::var_os("RECUPDATE_CACHE_DIR")
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| PathBuf::from(RECUPDATE_CACHE), PathBuf::from);
+    let folder = done["folder"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let cache = std::env::var_os("RECUPDATE_CACHE_DIR")
+                .filter(|value| !value.is_empty())
+                .map_or_else(|| PathBuf::from(RECUPDATE_CACHE), PathBuf::from);
+            cache.join(serial.to_string())
+        });
     Ok(Fetched {
         version,
         serial,
-        folder: cache.join(serial.to_string()),
+        folder,
     })
 }
 
-/// The unpacked kernel and initramfs; the folder is removed when dropped.
-struct BootFiles {
-    dir: PathBuf,
-}
-
-impl BootFiles {
-    fn kernel(&self) -> PathBuf {
-        self.dir.join(KERNEL_FILE)
-    }
-
-    fn initrd(&self) -> PathBuf {
-        self.dir.join(INITRD_FILE)
-    }
-}
-
-impl Drop for BootFiles {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// Cap decompressed bytes of `boot.tar.zst` before SHA-256 verification completes
-/// (prevents `/run` tmpfs OOM bomb).
-const MAX_BOOT_DECOMPRESSED: u64 = 512 * 1024 * 1024;
-
-struct BoundedReader<R> {
-    inner: R,
-    read: u64,
-    limit: u64,
-}
-
-impl<R> BoundedReader<R> {
-    fn new(inner: R, limit: u64) -> Self {
-        Self {
-            inner,
-            read: 0,
-            limit,
-        }
-    }
-
-    fn into_inner(self) -> R {
-        self.inner
-    }
-}
-
-impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n > 0 {
-            self.read = self.read.saturating_add(n as u64);
-            if self.read > self.limit {
-                return Err(std::io::Error::other(format!(
-                    "decompressed stream exceeded {} byte limit",
-                    self.limit
-                )));
-            }
-        }
-        Ok(n)
-    }
-}
-
-/// Check `boot.tar.zst` against the fetched `release.json` and unpack it.
-/// The archive holds exactly two regular files at its top level, `vmlinuz`
-/// and `initramfs.img` (a `./` prefix and a `.` directory entry are
-/// allowed); anything else is refused.
+/// Check `boot.tar.zst` against the fetched `release.json` and unpack it via `recboot::boot_archive`.
 fn unpack_boot(fetched: &Fetched) -> Result<BootFiles> {
     let manifest_path = fetched.folder.join("release.json");
     let manifest: serde_json::Value = serde_json::from_slice(
@@ -587,88 +596,15 @@ fn unpack_boot(fetched: &Fetched) -> Result<BootFiles> {
     }
     let expected = manifest["boot"]["sha256"]
         .as_str()
-        .ok_or_else(|| refuse(format!("'{}' has no boot.sha256", manifest_path.display())))?
-        .to_ascii_lowercase();
+        .ok_or_else(|| refuse(format!("'{}' has no boot.sha256", manifest_path.display())))?;
     let archive = fetched.folder.join("boot.tar.zst");
-
-    let files = BootFiles {
-        dir: PathBuf::from(BOOT_FILES_DIR),
-    };
-    match fs::remove_dir_all(&files.dir) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            return Err(
-                anyhow::Error::from(err).context(format!("removing '{}'", files.dir.display()))
-            );
+    recboot::boot_archive::unpack(&archive, expected, BOOT_FILES_PREFIX).map_err(|err| {
+        if recboot::is_refused(&err) {
+            refuse(format!("{err:#}"))
+        } else {
+            err
         }
-        _ => {}
-    }
-    fs::create_dir_all(&files.dir)
-        .with_context(|| format!("creating '{}'", files.dir.display()))?;
-    let file =
-        fs::File::open(&archive).with_context(|| format!("opening '{}'", archive.display()))?;
-    let tee = TeeSha256::new(file);
-    let decoder = zstd::stream::read::Decoder::with_buffer(std::io::BufReader::with_capacity(
-        256 * 1024,
-        tee,
-    ))
-    .with_context(|| format!("reading '{}'", archive.display()))?;
-    let bounded = BoundedReader::new(decoder, MAX_BOOT_DECOMPRESSED);
-    let mut tar = tar::Archive::new(bounded);
-    let mut found = Vec::new();
-    for entry in tar
-        .entries()
-        .with_context(|| format!("reading '{}'", archive.display()))?
-    {
-        let mut entry = entry.with_context(|| format!("reading '{}'", archive.display()))?;
-        let path = entry.path()?.to_string_lossy().into_owned();
-        let mut name = path.as_str();
-        while let Some(rest) = name.strip_prefix("./") {
-            name = rest;
-        }
-        let name = name.trim_end_matches('/');
-        let kind = entry.header().entry_type();
-        if (name.is_empty() || name == ".") && kind.is_dir() {
-            continue;
-        }
-        if !(kind.is_file() && [KERNEL_FILE, INITRD_FILE].contains(&name))
-            || found.contains(&name.to_string())
-        {
-            return Err(refuse(format!(
-                "'{}' holds '{path}'; it must hold exactly the two files {KERNEL_FILE} and {INITRD_FILE}",
-                archive.display()
-            )));
-        }
-        let dest = files.dir.join(name);
-        let mut out =
-            fs::File::create(&dest).with_context(|| format!("creating '{}'", dest.display()))?;
-        std::io::copy(&mut entry, &mut out)
-            .with_context(|| format!("unpacking '{name}' from '{}'", archive.display()))?;
-        found.push(name.to_string());
-    }
-    // Verify SHA-256 of the compressed stream in-flight; on mismatch, `files`
-    // drops and cleans up BOOT_FILES_DIR.
-    let actual = tar
-        .into_inner()
-        .into_inner()
-        .finish()
-        .into_inner()
-        .drain_and_finish()
-        .with_context(|| format!("hashing '{}'", archive.display()))?;
-    if actual != expected {
-        return Err(refuse(format!(
-            "'{}' has SHA-256 {actual}, but release.json says {expected}",
-            archive.display()
-        )));
-    }
-    for name in [KERNEL_FILE, INITRD_FILE] {
-        if !found.iter().any(|f| f == name) {
-            return Err(refuse(format!(
-                "'{}' has no {name}; it must hold exactly the two files {KERNEL_FILE} and {INITRD_FILE}",
-                archive.display()
-            )));
-        }
-    }
-    Ok(files)
+    })
 }
 
 /// A failure after the other root was changed: the booted root, its entry
@@ -795,6 +731,7 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         &programs.recupdate,
         wanted.serial,
         options.reinstall,
+        false,
     )
     .map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
     let boot = unpack_boot(&fetched).map_err(|err| or_class(err, ErrorClass::StateOrDetection))?;
@@ -828,6 +765,10 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         report.note(&note);
     }
 
+    let _inhibit = Inhibitor::acquire(&format!(
+        "Updating root {to} to {} (serial {})",
+        fetched.version, fetched.serial
+    ));
     report.step(2, "Making the other root a copy of the booted root");
     crate::stop::check()?;
     // Looked at again: the download may have taken long.
@@ -855,15 +796,33 @@ pub fn update(report: Reporter, options: UpdateOptions) -> Result<Updated> {
         ),
     );
     crate::stop::check()?;
-    let mut command = Command::new(&programs.recipe);
-    command
-        .args(["--system", "apply-release"])
-        .arg(&fetched.folder);
-    if options.reinstall {
-        command.arg("--reinstall");
+    let run_recipe = |folder: &Path| {
+        let mut command = Command::new(&programs.recipe);
+        command.args(["--system", "apply-release"]).arg(folder);
+        if options.reinstall {
+            command.arg("--reinstall");
+        }
+        lock.pass_to(&mut command);
+        run(report, command, |_| {})
+    };
+    if let Err(err) = run_recipe(&fetched.folder) {
+        if format!("{err:#}").contains(TAIL_MISMATCH_MARKER) {
+            report.note(
+                "The other root's compiler image no longer matches the release tail; fetching the rest of base.tar.zst and retrying.",
+            );
+            let full_fetched = fetch(
+                report,
+                &programs.recupdate,
+                wanted.serial,
+                options.reinstall,
+                true,
+            )
+            .map_err(|e| other_left(to, e))?;
+            run_recipe(&full_fetched.folder).map_err(|e| other_left(to, e))?;
+        } else {
+            return Err(other_left(to, err));
+        }
     }
-    lock.pass_to(&mut command);
-    run(report, command, |_| {}).map_err(|err| other_left(to, err))?;
     if let Some(merge) = &merge {
         merge.place_all()?;
     }
@@ -946,39 +905,4 @@ fn start_once(
             "picking it failed ({err:#}); run 'recab boot-other'"
         ))
     })
-}
-
-struct TeeSha256<R> {
-    inner: R,
-    hasher: Sha256,
-}
-
-impl<R: Read> TeeSha256<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            hasher: Sha256::new(),
-        }
-    }
-
-    fn drain_and_finish(mut self) -> std::io::Result<String> {
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = self.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-        }
-        Ok(format!("{:x}", self.hasher.finalize()))
-    }
-}
-
-impl<R: Read> Read for TeeSha256<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n > 0 {
-            self.hasher.update(&buf[..n]);
-        }
-        Ok(n)
-    }
 }

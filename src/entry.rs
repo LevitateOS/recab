@@ -5,12 +5,11 @@
 
 use crate::Slot;
 
-/// systemd-boot's loader configuration and entries, relative to the ESP.
-pub const LOADER_CONF: &str = "loader/loader.conf";
-pub const ENTRIES_DIR: &str = "loader/entries";
-/// The kernel and initramfs file names in an entry's directory on the ESP.
-pub const KERNEL_FILE: &str = "vmlinuz";
-pub const INITRD_FILE: &str = "initramfs.img";
+/// systemd-boot's loader configuration and entries, relative to the ESP (shared with `recupdate`).
+pub use recboot::entry::{
+    cmdline_root_text, key_value, loader_default, loader_with_default, ENTRIES_DIR, INITRD_FILE,
+    KERNEL_FILE, LOADER_CONF,
+};
 
 /// Every root starts read-only. A mutable install remounts it writable
 /// through fstab; an A/B root stays read-only.
@@ -20,10 +19,7 @@ const ROOT_OPTIONS: &[&str] = &["ro", "rootwait", "panic=10"];
 /// console takes seconds of synchronous output. A `loglevel=` in the extra
 /// options wins. The safe-graphics entry is the one without them, so one
 /// entry shows the whole boot.
-const QUIET_OPTIONS: &[&str] = &["quiet", "loglevel=3"];
-
-/// The keys whose value is a file the entry loads from the ESP.
-const BOOT_FILE_KEYS: &[&str] = &["linux", "efi", "initrd", "devicetree"];
+const QUIET_OPTIONS: &[&str] = recboot::entry::QUIET_OPTIONS;
 
 /// Kernel options recab sets itself; caller-supplied extra options never
 /// carry them.
@@ -119,18 +115,6 @@ pub(crate) fn slot_of_entry(prefix: &str, id: &str) -> Option<Slot> {
         .find(|slot| stem == layout_name(prefix, Some(*slot)))
 }
 
-/// A line's key and value, or `None` for a blank line or a comment.
-fn key_value(line: &str) -> Option<(&str, &str)> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return None;
-    }
-    Some(
-        line.split_once(char::is_whitespace)
-            .map_or((line, ""), |(key, value)| (key, value.trim())),
-    )
-}
-
 /// A partition's PARTUUID as a `root=` names it, lower-cased.
 fn root_partuuid(value: &str) -> Option<String> {
     let value = value.trim().trim_matches(['"', '\'']);
@@ -140,14 +124,6 @@ fn root_partuuid(value: &str) -> Option<String> {
             (value.len() > prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix))
                 .then(|| value[prefix.len()..].to_ascii_lowercase())
         })
-}
-
-/// The raw `root=` of a command line (the kernel uses the last one).
-pub(crate) fn cmdline_root_text(cmdline: &str) -> Option<&str> {
-    cmdline
-        .split_whitespace()
-        .filter_map(|word| word.strip_prefix("root="))
-        .next_back()
 }
 
 /// The kernel command line's root partition, when it names one by PARTUUID.
@@ -265,7 +241,7 @@ impl Entry {
 
     /// The entry's `title` line.
     pub fn title(&self) -> Option<String> {
-        self.values("title").next().map(str::to_string)
+        recboot::entry::Entry::from_lines(self.lines.clone()).title()
     }
 
     /// This A/B root's entry as its normal entry (`shipped` false) or its
@@ -302,105 +278,36 @@ impl Entry {
         Self { lines }
     }
 
-    /// This A/B root's entry as its safe-graphics entry: the safe title and
-    /// sort key, and the kernel options with `nomodeset` (a `nomodeset`
-    /// already there stays a single one) and without [`QUIET_OPTIONS`]. The
-    /// same kernel, initramfs and other options, so it boots like the normal
-    /// entry on any display.
+    /// This A/B root's entry as its safe-graphics entry: delegates to `recboot::entry`.
     pub fn as_safe(&self, title: &str, prefix: &str) -> Self {
-        use recinit::installed::SETTINGS_TEMPORARY_OPTION;
-        let mut options = self
-            .options()
-            .split_whitespace()
-            .filter(|o| {
-                *o != SETTINGS_TEMPORARY_OPTION && *o != "nomodeset" && !QUIET_OPTIONS.contains(o)
-            })
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        options.push("nomodeset".to_string());
-        let mut lines = vec![
-            format!("title {title}"),
-            format!("sort-key {}", safe_sort_key(prefix)),
-        ];
-        lines.extend(
-            self.lines
-                .iter()
-                .filter(|line| {
-                    !key_value(line)
-                        .is_some_and(|(key, _)| matches!(key, "title" | "sort-key" | "options"))
-                })
-                .cloned(),
-        );
-        lines.push(format!("options {}", options.join(" ")));
-        Self { lines }
+        let safe = recboot::entry::Entry::from_lines(self.lines.clone())
+            .as_safe(title, &safe_sort_key(prefix));
+        Self {
+            lines: safe.lines().to_vec(),
+        }
     }
 
     pub fn render(&self) -> String {
-        self.lines.join("\n") + "\n"
-    }
-
-    fn values<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.lines
-            .iter()
-            .filter_map(move |line| key_value(line).filter(|(k, _)| *k == key).map(|(_, v)| v))
+        recboot::entry::Entry::from_lines(self.lines.clone()).render()
     }
 
     /// The kernel options, all `options` lines joined (as systemd-boot does).
     pub fn options(&self) -> String {
-        self.values("options").collect::<Vec<_>>().join(" ")
+        recboot::entry::Entry::from_lines(self.lines.clone()).options()
     }
 
     /// The files the entry loads from the ESP, relative to it.
     pub fn boot_files(&self) -> Vec<String> {
-        BOOT_FILE_KEYS
-            .iter()
-            .flat_map(|key| self.values(key))
-            .filter_map(|v| v.split_whitespace().next())
-            .map(|v| v.trim_start_matches('/').to_string())
-            .collect()
+        recboot::entry::Entry::from_lines(self.lines.clone()).boot_files()
     }
 
     /// The kernel and the initramfs the entry loads, relative to the ESP.
     pub fn kernel_and_initrd(&self) -> (Option<String>, Option<String>) {
-        let first = |key| {
-            self.values(key)
-                .next()
-                .and_then(|v| v.split_whitespace().next())
-                .map(|v| v.trim_start_matches('/').to_string())
-        };
-        (first("linux"), first("initrd"))
+        recboot::entry::Entry::from_lines(self.lines.clone()).kernel_and_initrd()
     }
 
     /// The PARTUUID of the root the entry boots, if it names one so.
     pub fn root_partuuid(&self) -> Option<String> {
         cmdline_root(&self.options())
     }
-}
-
-/// loader.conf's default entry: systemd-boot uses the last `default` line.
-pub(crate) fn loader_default(text: &str) -> Option<String> {
-    text.lines()
-        .filter_map(key_value)
-        .filter(|(key, value)| *key == "default" && !value.is_empty())
-        .map(|(_, value)| value.split_whitespace().next().unwrap_or(value).to_string())
-        .next_back()
-}
-
-/// loader.conf with `entry` as its only `default`. A file recab creates
-/// (`text` is `None`) also gets a menu timeout; an existing one keeps the
-/// operator's other settings. One without an `editor` line gets `editor 0`.
-pub(crate) fn loader_with_default(text: Option<&str>, entry: &str) -> String {
-    let mut lines = vec![format!("default {entry}")];
-    match text {
-        Some(text) => lines.extend(
-            text.lines()
-                .filter(|line| !key_value(line).is_some_and(|(key, _)| key == "default"))
-                .map(str::to_string),
-        ),
-        None => lines.push("timeout 1".to_string()),
-    }
-    if !lines.iter().any(|line| key_value(line).is_some_and(|(key, _)| key == "editor")) {
-        lines.push("editor 0".to_string());
-    }
-    lines.join("\n") + "\n"
 }

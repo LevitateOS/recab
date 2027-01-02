@@ -28,6 +28,7 @@ use crate::error::{ErrorClass, classified, error_class};
 pub(crate) const MESSAGE: &str = "stopped: what started it asked it to stop";
 
 static STOPPED: AtomicBool = AtomicBool::new(false);
+static ARMED: AtomicBool = AtomicBool::new(false);
 /// The pid of the child running now, if any (`update`'s fetch and apply
 /// children): whoever sets the latch signals it at once, so a child that is
 /// silent still ends and the check after it takes effect. An atomic, so the
@@ -47,6 +48,10 @@ pub fn or_stopped(err: anyhow::Error) -> anyhow::Error {
         return classified(ErrorClass::Stopped, format!("{MESSAGE} ({err:#})"));
     }
     err
+}
+
+pub(crate) fn is_armed() -> bool {
+    ARMED.load(Ordering::Relaxed)
 }
 
 /// Whether a stop was asked.
@@ -92,7 +97,6 @@ pub fn arm_signals() {
 /// closed standard input sets it too. At most one watcher runs per process;
 /// install once, before the command runs.
 pub fn arm() {
-    static ARMED: AtomicBool = AtomicBool::new(false);
     if ARMED.swap(true, Ordering::Relaxed) {
         return;
     }
