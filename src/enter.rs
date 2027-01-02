@@ -47,9 +47,37 @@ enum ResolvMode {
     EtcFile,
 }
 
+/// Resolve a bare command name inside `other_point` across the sanitized
+/// PATH so the child can call async-signal-safe `execve` instead of `execvpe`.
+fn resolve_program(other_point: &Path, name: &str) -> Result<String> {
+    if name.contains('/') {
+        return Ok(name.to_string());
+    }
+    let root = Root::open(other_point)?;
+    for dir in ["usr/sbin", "usr/bin", "sbin", "bin"] {
+        let rel = Path::new(dir).join(name);
+        let is_exec = root
+            .open_resolved(&rel)
+            .ok()
+            .flatten()
+            .and_then(|file| file.metadata().ok())
+            .is_some_and(|meta| {
+                use std::os::unix::fs::PermissionsExt;
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            });
+        if is_exec {
+            return Ok(format!("/{dir}/{name}"));
+        }
+    }
+    Err(refuse(format!(
+        "command '{name}' was not found in /usr/sbin, /usr/bin, /sbin or /bin of the other root"
+    )))
+}
+
 /// Pre-allocated C strings and flags prepared in the parent before `fork` so
 /// the child runs only async-signal-safe syscalls.
 struct ChildPlan {
+    parent_pid: libc::pid_t,
     other: CString,
     other_dev: CString,
     other_proc: CString,
@@ -192,6 +220,12 @@ unsafe fn do_mount(
 }
 
 unsafe fn run_child(plan: &ChildPlan) -> ! {
+    // Die immediately if the parent dies so recab.lock is never dropped while
+    // this child still holds access to the unlocked other root.
+    let _ = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
+    if unsafe { libc::getppid() } != plan.parent_pid {
+        unsafe { libc::_exit(126) };
+    }
     if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
         unsafe { write_err(b"recab enter: unshare(CLONE_NEWNS) failed\n") };
         unsafe { libc::_exit(126) };
@@ -399,9 +433,9 @@ unsafe fn run_child(plan: &ChildPlan) -> ! {
     for (i, var) in plan.envp.iter().enumerate() {
         envp_ptrs[i] = var.as_ptr();
     }
-    // Use execvpe when command has no slash so PATH lookup happens inside the chroot.
+    // `plan.program` was resolved inside the other root by the parent.
     unsafe {
-        libc::execvpe(
+        libc::execve(
             plan.program.as_ptr(),
             argv_ptrs.as_ptr().cast(),
             envp_ptrs.as_ptr().cast(),
@@ -446,7 +480,8 @@ pub fn enter(options: EnterOptions) -> Result<i32> {
         let shell = pick_shell(&other_point);
         (shell.clone(), vec![shell])
     } else {
-        (options.command[0].clone(), options.command.clone())
+        let resolved = resolve_program(&other_point, &options.command[0])?;
+        (resolved, options.command.clone())
     };
     if argv_strs.len() >= 256 {
         return Err(refuse("too many arguments for 'recab enter' (max 255)"));
@@ -467,6 +502,7 @@ pub fn enter(options: EnterOptions) -> Result<i32> {
         .collect::<Result<Vec<_>>>()?;
 
     let plan = ChildPlan {
+        parent_pid: unsafe { libc::getpid() },
         other: c_path(&other_point)?,
         other_dev: c_path(&other_point.join("dev"))?,
         other_proc: c_path(&other_point.join("proc"))?,
@@ -484,16 +520,23 @@ pub fn enter(options: EnterOptions) -> Result<i32> {
         envp,
     };
 
-    // Ignore SIGINT/SIGQUIT in the parent while waiting so terminal signals go
+    // Invalidate cached health upfront on writable entry so even a SIGKILL
+    // mid-session cannot leave a stale healthy result behind.
+    if !options.read_only {
+        crate::proven::forget_health();
+    }
+    // Ignore SIGINT/SIGQUIT/SIGTERM in the parent while waiting so signals go
     // to the entered process without dropping the lock early.
     let old_int = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
     let old_quit = unsafe { libc::signal(libc::SIGQUIT, libc::SIG_IGN) };
+    let old_term = unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         let err = std::io::Error::last_os_error();
         unsafe {
             libc::signal(libc::SIGINT, old_int);
             libc::signal(libc::SIGQUIT, old_quit);
+            libc::signal(libc::SIGTERM, old_term);
         }
         return Err(err).context("forking child for 'recab enter'");
     }
@@ -501,6 +544,7 @@ pub fn enter(options: EnterOptions) -> Result<i32> {
         unsafe {
             libc::signal(libc::SIGINT, old_int);
             libc::signal(libc::SIGQUIT, old_quit);
+            libc::signal(libc::SIGTERM, old_term);
             run_child(&plan);
         }
     }
@@ -516,6 +560,7 @@ pub fn enter(options: EnterOptions) -> Result<i32> {
             unsafe {
                 libc::signal(libc::SIGINT, old_int);
                 libc::signal(libc::SIGQUIT, old_quit);
+                libc::signal(libc::SIGTERM, old_term);
             }
             return Err(err).context("waiting for 'recab enter' child");
         }
@@ -524,12 +569,12 @@ pub fn enter(options: EnterOptions) -> Result<i32> {
     unsafe {
         libc::signal(libc::SIGINT, old_int);
         libc::signal(libc::SIGQUIT, old_quit);
+        libc::signal(libc::SIGTERM, old_term);
     }
 
     if !options.read_only {
         let wrote = before_mark.is_none_or(|m| !m.holds(&other_point));
         if wrote {
-            crate::proven::forget_health();
             crate::proven::note_write(&running);
         }
     }
