@@ -209,7 +209,11 @@ finished starting.**
   `set-aside/`, and runs the other root's checks (REQ-9) once.
 - `/run/recab/started.json` holds this boot's verdict: `starting` while
   `started` waits, then `default`, `made_default`, `held_back`, `restarting`
-  or `inconclusive`. `recab status` reads it (`startup`, `new_failures`).
+  or `inconclusive`. When `started` ends in `made_default` or `held_back`, it
+  also counts settings in `/var/lib/recab/etc/upper` that hide files the
+  booted root ships (`hidden_settings_count`, count only so no `/etc` paths
+  leak to non-root callers) and logs the paths to the journal. `recab status`
+  reads it (`startup`, `new_failures`, `hidden_settings_count`).
 - A boot from a shipped-settings entry (`recab.settings=temporary` on the
   kernel command line) is a recovery boot. There `recab started` only
   reports how startup ended (`recovery: true`, and the line "This boot uses
@@ -296,7 +300,8 @@ the boot default; REQ-6 decides what happens after the reboot.
 - The whole run holds the recab lock.
 - recab reads three environment variables: `PATH`, to find `recupdate` and
   `recipe`, `RECUPDATE_CACHE_DIR`, the folder recupdate fetches into, and
-  `RECAB_LOCK_FD`, a lock passed down (section 3).
+  `RECAB_LOCK_FD`, a lock passed down (section 3). `recab enter` additionally
+  forwards `TERM` and `LANG` into the entered environment when set.
   It runs both programs by the paths it found, names those paths in the step 1
   and step 3 lines, and passes them its environment unchanged. No variable
   names a program for recab.
@@ -593,6 +598,7 @@ own.
 | `recab merge [--dry-run] [--take A\|B ID]...` | REQ-5: copy the booted root to the other one, which keeps its own changes. |
 | `recab update [--take A\|B ID]... [--reinstall] [--fresh] [--allow-initramfs-without-unlock]` | REQ-7. |
 | `recab passphrase [--recovery-key] [--stdin] [--short-passphrase]` | Change the passphrase (or, with `--recovery-key`, the recovery key) of root A, root B and `/var` together, authorized by the disk key. It asks for the current passphrase or recovery key (checked against the booted root) and the new one twice; slots are killed and re-added (authorized by the disk key in slot 2), with the new one in a spare slot (30 for the passphrase, 31 for the recovery key) while the old slot is replaced, so the old or the new one opens each partition at every step. A passphrase change that stops half way is finished by running it again with the same new passphrase; a rerun skips partitions that already take it. A recovery-key change that stops is run again too and makes a new key, which replaces the one shown before. On a plain install it refuses. |
+| `recab settings hidden [--root booted\|other]` | REQ-8: list settings in `/var/lib/recab/etc/upper` that hide files shipped by the booted or other root (reads only the upper and that root's shipped `/etc`; does not compare both roots in full). |
 | `recab settings reset PATH...` | REQ-8: at the next boot, these settings (relative to `/etc`, or absolute below it) go back to what the root ships. |
 | `recab settings save` | REQ-8: save the settings as they are now, as `saved-<UTC time>`. |
 | `recab settings restore NAME [--yes]` | REQ-8: at the next boot, saved settings come back: `before-<serial>` (before that update) or `saved-<UTC time>`. |
@@ -601,6 +607,7 @@ own.
 | `recab boot-other [--cancel] [--unchecked] [--older]` | Pick the other root for the next boot only after its checks (REQ-9), or clear the pick. |
 | `recab keep` | REQ-6: make the booted root the boot default now; ends a trial or a held-back start. |
 | `recab started` | REQ-6: wait for startup; finished with nothing new failing on a root that is not the default: make it the default; something new failed: hold it back; did not finish: restart into the default when there is one. On a recovery boot (shipped settings) it only reports. |
+| `recab enter [--read-only] [--net] [-- COMMAND [ARGS...]]` | Run a shell (`/bin/bash` if executable, else `/bin/sh`) or command inside the already-mounted other root (`/run/recab/other`) in a private mount namespace (`CLONE_NEWNS`, `MS_REC \| MS_PRIVATE`) so all mounts vanish on exit. Binds `/dev`, `/proc`, `/sys` (RO), mounts fresh tmpfs `/run` and `/tmp`, leaves the root's shipped `/etc` untouched, and does not mount `/var` or `/home`. Forwards `TERM` and `LANG` when set. `--net` binds host `/etc/resolv.conf` RO (into `/run/NetworkManager/resolv.conf` when `etc/resolv.conf` symlinks there). Writable by default: holds the recab lock, sets `HISTFILE=/dev/null` and `LESSHISTFILE=-`, and invalidates cached checks and `fell-back-since` only when the ext4 journal mark moved. `--read-only` takes no lock and remounts the private bind read-only. Does not take `--json`, `--machine-events` or `--stop-on-stdin-close`. |
 | `recab compare [--read-all] [--roots RUNNING OTHER]` | How alike the two roots are, and the settings that hide what the booted root ships; reads only. A file that is as the last copy left it is not read again (REQ-10); with `--read-all` every file is. With `--roots`, two system trees mounted at those paths instead of this computer's two roots, every file read. |
 | `recab health` | How startup ended; reads only. |
 | `recab init [--slot-b-erase PARTUUID] [--take-fallback] [--esp-type-any] [--disk-key FILE] [--allow-initramfs-without-unlock]` | Set up an installed system (REQ-4), or the one entry of a mutable install. It refuses an initramfs that is not recinit's installed init for this boot protocol. |
@@ -733,6 +740,12 @@ started the change asked it to stop).
   longer writes (the drop-ins for `systemd-sysusers` and `sshd-keygen@`, the
   `# recab immutable clock` block in OpenRC's `conf.d/hwclock`) are removed
   when their text is recab's, and left and named otherwise.
+- Built-in on-disk layout migrations live in `src/migrate.rs` as an
+  idempotent, detect-from-disk table (no separate applied-migrations state
+  file): rewriting 1.0 ESP options to `umask=0077` (`esp-private-umask`),
+  removing retired runtime policy files when unchanged
+  (`retired-runtime-policy`), and seeding `base.json` after an update by a
+  recab before 0.4.0 (`seed-initial-base`).
 - recab's own service (`recab-started`) is written by `install-unit` and, into the other root, by every `copy` and
   `update`. So a root gets a newer recab's files with the first copy or update
   after that recab arrived. No release carries them, because a mutable install

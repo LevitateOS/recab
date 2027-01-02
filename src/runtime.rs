@@ -31,18 +31,7 @@ const SKIP_UNITS: &[&str] = &[
     "ldconfig.service",
     "systemd-hwdb-update.service",
 ];
-/// Drop-ins recab wrote earlier, removed when their text is [`DROPIN`]:
-/// these units write machine state, which `/etc` now holds.
-const RETIRED_DROPINS: &[&str] = &["systemd-sysusers.service", "sshd-keygen@.service"];
-/// The block recab appended to OpenRC's `conf.d/hwclock` earlier, cut out
-/// again; the clock's drift file is a setting now.
-const RETIRED_CLOCK: &str = "# recab immutable clock\nclock_adjfile=\"NO\"\n";
-const RETIRED_CLOCK_MARK: &str = "# recab immutable clock";
 pub(crate) const HWCLOCK: &str = "etc/conf.d/hwclock";
-
-fn dropin(unit: &str) -> String {
-    format!("etc/systemd/system/{unit}.d/90-recab-immutable.conf")
-}
 
 enum Action {
     /// Write this text.
@@ -138,43 +127,17 @@ impl Policy {
                 )?;
             }
         }
-        let mut notes = Vec::new();
-        for unit in RETIRED_DROPINS {
-            let p = dropin(unit);
-            match opened.file_type(Path::new(&p)) {
-                Ok(Some(libc::S_IFREG)) => {
-                    if opened.optional_text(Path::new(&p))?.as_deref() == Some(DROPIN) {
-                        changes.push(Change {
-                            path: p,
-                            action: Action::Remove,
-                        });
-                    } else {
-                        notes.push(format!(
-                            "/{p} is not the text recab wrote, so it was left as it is; recab no longer skips {unit} on a locked root. Remove the file if you did not make it."
-                        ));
-                    }
-                }
-                Ok(Some(_)) => notes.push(format!(
-                    "/{p} is not a regular file, so it was left as it is; recab no longer skips {unit} on a locked root."
-                )),
-                Ok(None) => {}
-                // A folder on the way is not a folder: nothing recab wrote.
-                Err(_) => {}
-            }
-        }
-        if let Some(text) = opened.optional_text(Path::new(HWCLOCK))? {
-            if text.contains(RETIRED_CLOCK_MARK) {
-                if text.contains(RETIRED_CLOCK) {
-                    changes.push(Change {
-                        path: HWCLOCK.into(),
-                        action: Action::Write(text.replacen(RETIRED_CLOCK, "", 1)),
-                    });
-                } else {
-                    notes.push(format!(
-                        "/{HWCLOCK} holds a changed '{RETIRED_CLOCK_MARK}' block, so it was left as it is; recab no longer turns the clock's drift file off. Remove the block if you did not make it."
-                    ));
-                }
-            }
+        let (retired, notes) =
+            crate::migrate::check_retired_runtime_policy(&opened, DROPIN, HWCLOCK)?;
+        for one in retired {
+            let action = match one.action {
+                crate::migrate::RetiredAction::RemoveFile => Action::Remove,
+                crate::migrate::RetiredAction::Rewrite(text) => Action::Write(text),
+            };
+            changes.push(Change {
+                path: one.path,
+                action,
+            });
         }
         Ok(Self { changes, notes })
     }
@@ -213,7 +176,7 @@ impl Policy {
 /// `dir` (never followed on the host: the root may be mounted elsewhere),
 /// names `wanted`. Absolute and relative spellings (`/proc/self/mounts`,
 /// `../proc/self/mounts`) are both the distributions' own.
-fn names_target(link: &Path, dir: &str, wanted: &str) -> bool {
+pub(crate) fn names_target(link: &Path, dir: &str, wanted: &str) -> bool {
     use std::path::Component;
     let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
     let start = if link.is_absolute() { "" } else { dir };
@@ -281,9 +244,14 @@ fn init_of(root: &Path) -> Result<InitSystem> {
 /// policy cut recab's old block out of it; `None` when there is none.
 pub(crate) fn clock_without_block(root: &Path) -> Result<Option<String>> {
     let text = Root::open(root)?.optional_text(Path::new(HWCLOCK))?;
-    Ok(text.filter(|text| text.contains(RETIRED_CLOCK)).map(|text| {
-        crate::inventory::digest(text.replacen(RETIRED_CLOCK, "", 1).as_bytes())
-    }))
+    Ok(text
+        .filter(|text| text.contains(crate::migrate::RETIRED_CLOCK))
+        .map(|text| {
+            crate::inventory::digest(
+                text.replacen(crate::migrate::RETIRED_CLOCK, "", 1)
+                    .as_bytes(),
+            )
+        }))
 }
 
 /// Apply the policy, retired list included, to the other root at `root` and

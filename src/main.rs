@@ -186,6 +186,22 @@ enum Command {
         timeout: u64,
     },
 
+    /// Run a shell or command inside the already-mounted other root
+    /// (/run/recab/other) in a private mount namespace. All mounts vanish on
+    /// exit. Writable by default (holds recab.lock and disables shell
+    /// history); --read-only takes no lock and remounts read-only.
+    Enter {
+        /// Remount the private bind read-only and take no lock.
+        #[arg(long)]
+        read_only: bool,
+        /// Bind the host's /etc/resolv.conf read-only into the private view.
+        #[arg(long)]
+        net: bool,
+        /// Command and arguments to run; defaults to /bin/bash (or /bin/sh).
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+
     /// Read the booted root and the other root and say how alike they
     /// are; changes neither. A file that is as the last copy left it is not
     /// read again.
@@ -285,6 +301,13 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SettingsAction {
+    /// List settings in /var/lib/recab/etc/upper that hide files shipped by
+    /// the booted or other root (fast: does not compare both roots in full).
+    Hidden {
+        /// Which root's shipped /etc to compare against.
+        #[arg(long, value_enum, default_value_t = recab::HiddenRoot::Booted)]
+        root: recab::HiddenRoot,
+    },
     /// Save the settings in /etc as they are now, to restore later. The 5
     /// newest save points are kept.
     Save,
@@ -327,6 +350,27 @@ fn main() -> ExitCode {
         }
         recab::stop::arm();
     }
+    if let Command::Enter {
+        read_only,
+        net,
+        command,
+    } = cli.cmd
+    {
+        if json || events || cli.stop_on_stdin_close {
+            usage("`recab enter` does not take --json, --machine-events or --stop-on-stdin-close");
+        }
+        return match recab::enter(recab::EnterOptions {
+            read_only,
+            net,
+            command,
+        }) {
+            Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+            Err(err) => {
+                eprintln!("recab: {}", recab::error_text(&err));
+                ExitCode::from(stable_exit_code(&err))
+            }
+        };
+    }
     let operation = match &cli.cmd {
         Command::Status => "status",
         Command::Changes => "changes",
@@ -334,6 +378,9 @@ fn main() -> ExitCode {
         Command::Merge { .. } => "merge",
         Command::Update { .. } => "update",
         Command::Passphrase { .. } => "passphrase",
+        Command::Settings {
+            action: SettingsAction::Hidden { .. },
+        } => "settings hidden",
         Command::Settings {
             action: SettingsAction::Save,
         } => "settings save",
@@ -348,6 +395,7 @@ fn main() -> ExitCode {
         Command::BootOther { .. } => "boot-other",
         Command::Keep => "keep",
         Command::Started { .. } => "started",
+        Command::Enter { .. } => "enter",
         Command::Compare { .. } => "compare",
         Command::Health { .. } => "health",
         Command::Init { .. } => "init",
@@ -495,6 +543,33 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Settings { action } => {
             let (answer, notes) = match action {
+                SettingsAction::Hidden { root } => {
+                    let found = recab::settings_hidden(root)?;
+                    let notes = if found.entries.is_empty() {
+                        vec![format!(
+                            "No settings hide files root {} ships.",
+                            found.root
+                        )]
+                    } else {
+                        let mut lines = vec![format!(
+                            "Settings that hide what root {} ships:",
+                            found.root
+                        )];
+                        for hidden in &found.entries {
+                            let how = match hidden.kind {
+                                recab::HiddenKind::File => "your version replaces the shipped file",
+                                recab::HiddenKind::Whiteout => "removed in your settings",
+                                recab::HiddenKind::Opaque => "your folder hides every shipped file in it",
+                            };
+                            lines.push(format!(
+                                "  {}: {how}; 'recab settings reset {}' brings back the shipped one",
+                                hidden.path, hidden.path
+                            ));
+                        }
+                        lines
+                    };
+                    (serde_json::to_string(&found)?, notes)
+                }
                 SettingsAction::Save => {
                     let saved = recab::settings_save()?;
                     (serde_json::to_string(&saved)?, saved.notes)
@@ -665,6 +740,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 );
             }
         }
+        Command::Enter { .. } => unreachable!("handled before event framing"),
         Command::InstallUnit { root, init, bin } => recab::install_unit(&root, init, &bin)?,
     }
     Ok(())
@@ -747,18 +823,25 @@ fn print_status(status: &Status) {
         other_problems,
         other_notes,
         encryption,
+        hidden_settings_count,
     } = status;
     println!("Root {booted}, in use: {}", booted_words(*booted_state, *booted, *boot_default));
     println!("Root {other}, the other one: {}", other_words(status));
     println!("Booted root (locked, read-only): {booted}");
+    let newest_saved = settings_saved.first().map(|s| s.name.as_str());
     match startup.as_str() {
         "starting" => println!(
             "Startup: root {booted} has not finished starting; it is not the boot default yet"
         ),
-        "held_back" => println!(
-            "Startup: root {booted} finished starting, but {} failed, which did not fail on the default root. It is not the boot default: the next start goes back to it. 'recab keep' keeps root {booted}.",
-            new_failures.join(", ")
-        ),
+        "held_back" => {
+            let hint = newest_saved
+                .map(|name| format!(" If a setting change caused it, 'recab settings restore {name}' restores the settings from before that release."))
+                .unwrap_or_default();
+            println!(
+                "Startup: root {booted} finished starting, but {} failed, which did not fail on the default root. It is not the boot default: the next start goes back to it. 'recab keep' keeps root {booted}.{hint}",
+                new_failures.join(", ")
+            );
+        }
         "restarting" => println!("Startup: did not finish; restarting into the boot default"),
         "unknown" => println!("Startup: not reported at this boot"),
         word => println!("Startup: {}", word.replace('_', " ")),
@@ -836,6 +919,13 @@ fn print_status(status: &Status) {
     }
     if let Some(tried) = other_did_not_start {
         println!("{}", did_not_start_text(tried, *other));
+        if !tried.changed_since {
+            if let Some(name) = newest_saved {
+                println!(
+                    "  If a setting change caused it or clashes after going back, 'recab settings restore {name}' restores the settings from before that release."
+                );
+            }
+        }
     }
     match other_healthy {
         Some(true) => println!("Root {other}: checked at this boot, no problem found"),
@@ -920,6 +1010,16 @@ fn print_status(status: &Status) {
                 rest.join(", "),
                 aside.folder
             );
+        }
+    }
+    if matches!(startup.as_str(), "made_default" | "held_back") {
+        if let Some(count) = *hidden_settings_count {
+            if count > 0 {
+                let word = if count == 1 { "setting hides" } else { "settings hide" };
+                println!(
+                    "{count} of your {word} files root {booted} ships ('recab settings hidden' lists them)."
+                );
+            }
         }
     }
     for saved in settings_saved {

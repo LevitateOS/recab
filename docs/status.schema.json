@@ -547,6 +547,15 @@
       "description": "Disk encryption: `luks2` when the booted root is a LUKS container,\nelse `none`.",
       "type": "string"
     },
+    "hidden_settings_count": {
+      "description": "Number of settings in `/var/lib/recab/etc/upper` hiding what the booted\nroot ships, when `recab started` recorded it on `made_default` or\n`held_back` (count only; `recab settings hidden` lists the paths).",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "new_failures": {
       "description": "What failed at this start that did not fail at the last good start\nof the default root (a held-back start names them here).",
       "items": {

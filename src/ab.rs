@@ -198,6 +198,11 @@ pub struct Status {
     /// Disk encryption: `luks2` when the booted root is a LUKS container,
     /// else `none`.
     pub encryption: String,
+    /// Number of settings in `/var/lib/recab/etc/upper` hiding what the booted
+    /// root ships, when `recab started` recorded it on `made_default` or
+    /// `held_back` (count only; `recab settings hidden` lists the paths).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden_settings_count: Option<usize>,
 }
 
 pub fn status() -> Result<Status> {
@@ -301,7 +306,10 @@ fn look(running: &Running, record: Option<Record>, unread: Option<&str>) -> Resu
         other_did_not_start: tried,
         booted_is_default,
         startup,
-        new_failures: state.map(|s| s.new_failures).unwrap_or_default(),
+        new_failures: state
+            .as_ref()
+            .map(|s| s.new_failures.clone())
+            .unwrap_or_default(),
         other_healthy,
         other_problems: health
             .as_ref()
@@ -309,6 +317,7 @@ fn look(running: &Running, record: Option<Record>, unread: Option<&str>) -> Resu
             .unwrap_or_default(),
         other_notes: health.map(|h| h.notes).unwrap_or_default(),
         encryption,
+        hidden_settings_count: state.and_then(|s| s.hidden_settings_count),
     })
 }
 
@@ -578,7 +587,7 @@ pub(crate) fn copy_locked(
             }
             Err(err) => return Err(err),
         };
-        for note in crate::runtime::apply_to_other(point) {
+        for note in crate::migrate::apply_to_other_root(point) {
             say(quiet, &note);
             notes.push(note);
         }
@@ -957,8 +966,18 @@ pub fn started(timeout: Duration) -> Result<Started> {
                 (None, None) => Vec::new(),
             };
             if !new.is_empty() && !kept {
+                let restore_hint = crate::settings::saved(&running.target)
+                    .ok()
+                    .and_then(|s| s.into_iter().next())
+                    .map(|s| {
+                        format!(
+                            " If a setting change caused it, 'recab settings restore {}' restores the settings from before that release at the next start.",
+                            s.name
+                        )
+                    })
+                    .unwrap_or_default();
                 eprintln!(
-                    "recab: root {booted} finished starting, but {} failed, which started on root {other}. Root {booted} stays running until the next start, which goes back to root {other}. To keep root {booted}, run 'recab keep'.",
+                    "recab: root {booted} finished starting, but {} failed, which started on root {other}. Root {booted} stays running until the next start, which goes back to root {other}. To keep root {booted}, run 'recab keep'.{restore_hint}",
                     new.join(", ")
                 );
                 if let Err(err) = crate::proven::write_fell_back(&running, default_slot, "next_start", &new) {
@@ -1033,6 +1052,32 @@ pub fn started(timeout: Duration) -> Result<Started> {
         }
         _ => verdict = finished(verdict, &health),
     }
+    if matches!(verdict.verdict.as_str(), "made_default" | "held_back") {
+        let count = match running
+            .bare_root()
+            .and_then(|bare| crate::settings::hidden(&running.target, &bare.join("etc")))
+        {
+            Ok(entries) => {
+                if !entries.is_empty() {
+                    let paths = entries
+                        .iter()
+                        .map(|e| e.path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    eprintln!(
+                        "recab: {} of your settings hide files root {booted} ships: {paths}. 'recab settings reset <path>' brings back the shipped file at the next boot.",
+                        entries.len()
+                    );
+                }
+                Some(entries.len())
+            }
+            Err(err) => {
+                eprintln!("recab: warning: settings that hide files root {booted} ships could not be listed: {err:#}");
+                None
+            }
+        };
+        verdict.hidden_settings_count = count;
+    }
     if let Err(err) = write_started_state(&verdict) {
         eprintln!("recab: warning: {err:#}");
     }
@@ -1071,7 +1116,7 @@ pub fn started(timeout: Duration) -> Result<Started> {
         let settled = running
             .target
             .lock()
-            .and_then(|_lock| crate::changes::settle(&running));
+            .and_then(|_lock| crate::migrate::run_machine(&running));
         if let Err(err) = settled {
             eprintln!("recab: warning: the two roots were not compared after the update; the next change or 'recab changes' does that: {err:#}");
         }

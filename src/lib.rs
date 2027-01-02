@@ -31,6 +31,7 @@ mod compare;
 pub mod contract;
 mod copy;
 mod entry;
+mod enter;
 mod error;
 mod filesystem;
 mod fstab;
@@ -40,6 +41,7 @@ mod init_system;
 mod installation;
 mod inventory;
 mod luks;
+mod migrate;
 mod other;
 mod other_record;
 mod package;
@@ -81,6 +83,7 @@ pub use copy::{
     COPY_SCHEMA_VERSION,
 };
 pub use distro_profile::InitSystem;
+pub use enter::{enter, EnterOptions};
 pub use entry::{entry_name, layout_name, shipped_entry_name, ENTRIES_DIR};
 pub use error::{error_text, stable_exit_code, stopped_loss, stopped_plan, ErrorClass, ErrorPayload};
 pub use init::{InitLayout, InitRequest};
@@ -94,8 +97,9 @@ pub use other_record::{
 pub use package::{started_service_link, RECAB_BIN};
 pub use passphrase::passphrase;
 pub use settings::{
-    reset as settings_reset, restore as settings_restore, save as settings_save, HiddenKind,
-    HiddenSetting, SavePoint, Saved, SetAside, SettingsRequests, SettingsSaved,
+    reset as settings_reset, restore as settings_restore, save as settings_save, settings_hidden,
+    HiddenKind, HiddenRoot, HiddenSetting, SavePoint, Saved, SetAside, SettingsHidden,
+    SettingsRequests, SettingsSaved, SETTINGS_HIDDEN_SCHEMA_VERSION,
 };
 pub use sync::SyncReport;
 pub use proven::{DidNotStart, OtherHealth};

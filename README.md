@@ -68,9 +68,11 @@ recab boot-other --unchecked   # pick it although its checks found a problem
 recab boot-other --older       # pick it although it lacks changes of the booted root
 recab keep            # make the booted root the boot default now
 recab update          # install the newest release into the other root, start it once
+recab settings hidden [--root booted|other]  # list /etc files hiding what a root ships (fast)
 recab settings reset ssh/sshd_config      # at the next boot, back to what the root ships
 recab settings restore before-3           # at the next boot, the settings from before update 3
 recab settings save                       # keep the settings as they are now, to restore later
+recab enter [--read-only] [--net] [-- COMMAND]  # run /bin/bash (or /bin/sh) or a command inside /run/recab/other
 ```
 
 Settings are changed in `/etc` as on any system; they apply to both roots.
@@ -252,7 +254,8 @@ cargo build --release -p recab
 | `src/boot.rs`, `src/entry.rs` | the ESP, entries, loader.conf and the boot default (variables through recboot) |
 | `src/other.rs` | finding, unlocking, mounting and recreating the other root |
 | `src/sync.rs`, `src/inventory.rs` | the exact file-level copy |
-| `src/immutable.rs`, `src/runtime.rs`, `src/fstab.rs` | what a root needs for the locked boot |
+| `src/immutable.rs`, `src/runtime.rs`, `src/fstab.rs`, `src/migrate.rs` | what a root needs for the locked boot, and built-in idempotent layout migrations |
+| `src/enter.rs` | `enter`: private mount namespace inside `/run/recab/other` |
 | `src/init_system.rs` | how startup ended (systemd, OpenRC) |
 | `src/compare.rs` | `compare` |
 | `src/stop.rs` | the safe stop and the progress lines of long runs |

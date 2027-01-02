@@ -1001,6 +1001,63 @@ pub fn reset(paths: &[String]) -> Result<SettingsRequests> {
     write_requests(target, &lines, notes)
 }
 
+/// What `recab settings hidden` returns (`--json`).
+pub const SETTINGS_HIDDEN_SCHEMA_VERSION: u32 = 1;
+
+/// Which root's shipped `/etc` to compare the stored upper against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HiddenRoot {
+    Booted,
+    Other,
+}
+
+/// The settings in `/var/lib/recab/etc/upper` that hide what a root ships.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsHidden {
+    pub schema_version: u32,
+    pub root: crate::Slot,
+    pub entries: Vec<HiddenSetting>,
+}
+
+/// `recab settings hidden [--root booted|other]`: compare only the stored
+/// overlay upper against one root's shipped `/etc` (no full two-root scan).
+pub fn settings_hidden(which: HiddenRoot) -> Result<SettingsHidden> {
+    require_root("settings hidden")?;
+    let running = Running::read()?;
+    match which {
+        HiddenRoot::Booted => {
+            let bare = running.bare_root()?;
+            let entries = hidden(&running.target, &bare.join("etc"))?;
+            Ok(SettingsHidden {
+                schema_version: SETTINGS_HIDDEN_SCHEMA_VERSION,
+                root: running.booted,
+                entries,
+            })
+        }
+        HiddenRoot::Other => {
+            let other = running.other();
+            let (point, _mounted) = match running.other_mount()? {
+                Some(point) => (point, None),
+                None => {
+                    let device = crate::other::device(running.record.uuid(other))?;
+                    let fsdev = crate::luks::open_other(&device, &format!("root {other}"))?;
+                    let at = Path::new(crate::other::OTHER_MOUNT).with_file_name("settings-hidden");
+                    let mounted =
+                        crate::other::Mounted::new(&fsdev, &at, "ro,noload,nosuid,nodev,noexec")?;
+                    (mounted.point.clone(), Some(mounted))
+                }
+            };
+            let entries = hidden(&running.target, &point.join("etc"))?;
+            Ok(SettingsHidden {
+                schema_version: SETTINGS_HIDDEN_SCHEMA_VERSION,
+                root: other,
+                entries,
+            })
+        }
+    }
+}
+
 /// `recab settings restore NAME` (`before-<serial>` or `saved-<UTC time>`): at
 /// the next boot the saved upper is copied over the current one, which is moved to the set-aside
 /// folder; the saved copy stays, so it can be restored again. Asks first;

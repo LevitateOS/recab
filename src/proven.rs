@@ -69,6 +69,11 @@ pub(crate) struct StartedState {
     pub failed_unlisted: Option<String>,
     #[serde(default)]
     pub init: Option<String>,
+    /// Number of settings in `/var/lib/recab/etc/upper` that hide what this
+    /// root ships, recorded when `started` ends in `made_default` or
+    /// `held_back`. Count only (no `/etc` paths leak to non-root callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_settings_count: Option<usize>,
 }
 
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
